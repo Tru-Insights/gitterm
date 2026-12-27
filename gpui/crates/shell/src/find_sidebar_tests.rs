@@ -669,6 +669,9 @@ pub(crate) fn attach_find_fixture(
         fixture.publish();
     }
     cx.update(|_, cx| {
+        cx.set_global(crate::content::client::FixtureFolders(
+            base.parent().unwrap().into(),
+        ));
         cx.set_global(crate::repo_client::FixtureScope(
             gitterm_core::remote::repo::Scope {
                 backend: fixture.backend.clone(),

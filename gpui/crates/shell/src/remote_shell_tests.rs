@@ -184,6 +184,7 @@ pub(crate) fn fixture_with(
     cx.update(gpui_component::init);
     cx.update(install_app_menus);
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    cx.update(|cx| cx.set_global(crate::content::client::FixtureFolders(root.path().into())));
     let source = root.path().join("iced");
     let work = root.path().join("work");
     let boxdir = root.path().join("box");

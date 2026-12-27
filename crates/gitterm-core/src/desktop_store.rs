@@ -151,6 +151,20 @@ impl RepoKeys {
         let _ = self.changes.send(Arc::new(update));
     }
 
+    pub fn canonical_path(&self, configured: &str) -> Option<std::path::PathBuf> {
+        let state = self.state.lock().unwrap();
+        let bytes = state.values.get(configured)?.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Some(std::ffi::OsString::from_vec(bytes).into())
+        }
+        #[cfg(not(unix))]
+        {
+            String::from_utf8(bytes).ok().map(Into::into)
+        }
+    }
+
     pub fn subscribe(
         &self,
     ) -> (

@@ -221,6 +221,7 @@ impl gpui::Render for Surfaces {
         inputs.directories = Rc::new(DirectorySnapshot::resolve(
             store.map(TaskStore::revision),
             paths,
+            &HashMap::new(),
         ));
         inputs.presence = Rc::new(std::cell::RefCell::new(
             store
@@ -2004,7 +2005,7 @@ fn tru274_directory_snapshot_preserves_same_dir_results() {
         PathBuf::from("."),
         std::env::current_dir().unwrap(),
     ];
-    let snapshot = DirectorySnapshot::resolve(None, paths.clone());
+    let snapshot = DirectorySnapshot::resolve(None, paths.clone(), &HashMap::new());
     for a in &paths {
         for b in &paths {
             assert_eq!(snapshot.same_dir(a, b), same_dir(a, b), "{a:?} vs {b:?}");

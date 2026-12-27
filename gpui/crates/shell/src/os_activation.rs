@@ -315,6 +315,19 @@ fn installed_at(home: &Path) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) async fn audit_fake_activation(home: &Path, fake: &Path) {
+    let installation = Installation::new(home.to_owned());
+    let (status, _) = run(
+        fake,
+        installation.arguments(Operation::Kickstart),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};

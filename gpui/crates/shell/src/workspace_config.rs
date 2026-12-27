@@ -19,6 +19,7 @@ struct Folders {
     parked_workspaces: Vec<crate::park::SavedPark>,
 }
 
+#[cfg(test)]
 pub fn local_folder(path: &Path) -> Result<PathBuf> {
     let path = path
         .canonicalize()

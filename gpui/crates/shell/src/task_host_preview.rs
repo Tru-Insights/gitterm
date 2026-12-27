@@ -1,4 +1,7 @@
-use crate::preview_launch::Launcher;
+use crate::{
+    chat::preview_agent::{Compatibility, spawn_compatibility},
+    preview_launch::Launcher,
+};
 use anyhow::{Context as _, Result, ensure};
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, RemoteAgentClientError},
@@ -9,13 +12,11 @@ use std::{
     net::SocketAddr,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
-    process::Command,
     sync::{oneshot, watch},
 };
 
@@ -162,7 +163,7 @@ async fn compatibility(
     mut closing: watch::Receiver<bool>,
 ) -> Result<()> {
     let setup = compatibility_seed(roots, source);
-    let (executable, scratch) = match setup {
+    let scratch = match setup {
         Ok(setup) => setup,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -170,7 +171,6 @@ async fn compatibility(
         }
     };
     supervise(
-        &executable,
         scratch.path(),
         roots,
         ready,
@@ -185,15 +185,8 @@ async fn compatibility(
 fn compatibility_seed(
     roots: &gitterm_core::preview::Preview,
     source: &Path,
-) -> Result<(PathBuf, tempfile::TempDir)> {
-    #[cfg(not(test))]
-    let executable = crate::preview_launch::bundled_binary()?;
-    #[cfg(test)]
-    let executable = crate::chat::agent_fixture::fixture_binary();
-    ensure!(
-        executable.is_file(),
-        "Preview task agent executable is unavailable"
-    );
+) -> Result<tempfile::TempDir> {
+    // STAGE9-FLOOR: P2 seeds the bundled compatibility child.
     let scratch = tempfile::Builder::new()
         .prefix("task-agent-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -211,7 +204,7 @@ fn compatibility_seed(
                 .with_context(|| format!("copy Preview tasks from {}", seed.display()));
         }
     }
-    Ok((executable, scratch))
+    Ok(scratch)
 }
 
 fn task_link(
@@ -264,35 +257,18 @@ fn task_link(
 }
 
 async fn supervise(
-    executable: &Path,
     scratch: &Path,
     roots: &gitterm_core::preview::Preview,
     ready: std::sync::mpsc::SyncSender<Result<crate::local_agent::PreviewTaskLink>>,
     stopping: impl std::future::Future<Output = ()>,
     launcher: Launcher,
 ) -> Result<()> {
-    let mut command = Command::new(executable);
-    command.env_clear();
-    for name in [
-        "HOME",
-        "PATH",
-        "GITTERM_V6_CONFIG_DIR",
-        "GITTERM_V6_AGENT_CONFIG_DIR",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    let mut child = command
-        .args(["serve", "--preview-tasks"])
-        .arg(scratch)
-        .env("TMPDIR", scratch)
-        .current_dir(scratch)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start Preview task agent")?;
+    let mut child = spawn_compatibility(
+        Compatibility::Tasks { scratch },
+        #[cfg(test)]
+        Some(crate::chat::agent_fixture::fixture_binary()),
+    )
+    .context("start Preview task agent")?;
     // Child::wait closes its stdin, which the task agent watches for EOF.
     let stdin = child.stdin.take();
     let stdout = child

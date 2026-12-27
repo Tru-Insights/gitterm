@@ -64,6 +64,7 @@ impl OwnerAgent {
                 let backend = session.stage7_backend(None);
                 let capabilities = [
                     content::CAPABILITY,
+                    content::FOLDER_FACTS_CAPABILITY,
                     "artifacts_v1",
                     "logs_v1",
                     gitterm_core::remote::IMAGE_STREAM_CAPABILITY,
@@ -89,6 +90,108 @@ impl OwnerAgent {
                 })
             }
         }
+    }
+}
+
+/// A folder query uses the existing owner connection. Missing rows or fields
+/// carry no evidence that a directory has disappeared.
+#[derive(Clone)]
+pub(crate) enum FolderQuery {
+    Owner {
+        owner: OwnerAgent,
+        runtime: tokio::runtime::Handle,
+    },
+    #[cfg(test)]
+    Fixture(FixtureFolders),
+}
+
+// The headless legacy desktop fixtures have no owner process. Limit their
+// synthetic responses to paths provisioned by the fixture.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct FixtureFolders(pub(crate) PathBuf);
+
+#[cfg(test)]
+impl gpui::Global for FixtureFolders {}
+
+#[cfg(test)]
+impl FixtureFolders {
+    pub(crate) fn read(
+        &self,
+        paths: Vec<PathBuf>,
+        list_entries: Option<PathBuf>,
+    ) -> HashMap<PathBuf, pb::FolderFact> {
+        use std::os::unix::ffi::OsStrExt;
+        paths
+            .into_iter()
+            .filter(|path| path.starts_with(&self.0))
+            .map(|path| {
+                let dir = path.is_dir();
+                let canonical = path.canonicalize().ok();
+                let git_root = dir
+                    .then(|| path.ancestors().find(|dir| dir.join(".git").exists()))
+                    .flatten();
+                let listed = list_entries.as_ref() == Some(&path);
+                let entries = listed
+                    .then(|| std::fs::read_dir(&path).ok())
+                    .flatten()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().as_bytes().to_vec())
+                    .collect();
+                let fact = pb::FolderFact {
+                    is_directory: Some(dir),
+                    canonical_path: canonical.map(|path| path.to_string_lossy().into_owned()),
+                    git_root: git_root.map(|path| path.to_string_lossy().into_owned()),
+                    git_directory: path.join(".git").exists(),
+                    ignores_case: Some(false),
+                    entries_known: listed,
+                    entries,
+                    ..Default::default()
+                };
+                (path, fact)
+            })
+            .collect()
+    }
+}
+
+impl FolderQuery {
+    pub(crate) fn for_app(cx: &App) -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(fixture) = cx.try_global::<FixtureFolders>()
+            && cx.try_global::<HealthHub>().is_none()
+        {
+            return Ok(Self::Fixture(fixture.clone()));
+        }
+        Ok(Self::Owner {
+            owner: OwnerAgent::for_app(cx)?,
+            runtime: cx
+                .try_global::<HealthHub>()
+                .ok_or(AGENT_DOWN)?
+                .owner_transport()
+                .0,
+        })
+    }
+
+    pub(crate) async fn read(
+        self,
+        paths: Vec<PathBuf>,
+        list_entries: Option<PathBuf>,
+    ) -> Result<HashMap<PathBuf, pb::FolderFact>, String> {
+        let (owner, runtime) = match self {
+            Self::Owner { owner, runtime } => (owner, runtime),
+            #[cfg(test)]
+            Self::Fixture(fixture) => return Ok(fixture.read(paths, list_entries)),
+        };
+        run(&runtime, async move {
+            owner
+                .connect()
+                .await?
+                .folder_facts(paths, list_entries)
+                .await
+        })
+        .await
     }
 }
 
@@ -150,6 +253,42 @@ impl Agent {
         ContentClient::new(self.backend.clone(), scoped)
             .await
             .map_err(message)
+    }
+
+    pub(crate) async fn folder_facts(
+        &self,
+        paths: Vec<PathBuf>,
+        list_entries: Option<PathBuf>,
+    ) -> Result<HashMap<PathBuf, pb::FolderFact>, String> {
+        if !self.has(content::FOLDER_FACTS_CAPABILITY) {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let paths: Vec<_> = paths
+            .into_iter()
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| path.into_os_string().into_string().ok())
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        let list_entries = list_entries.and_then(|path| path.into_os_string().into_string().ok());
+        let mut client = ContentClient::new(self.backend.clone(), true)
+            .await
+            .map_err(message)?;
+        let mut results = HashMap::new();
+        for batch in paths.chunks(content::MAX_FOLDER_FACT_PATHS) {
+            let response = client
+                .folder_facts(pb::FolderFactsRequest {
+                    paths: batch.to_owned(),
+                    list_entries: list_entries
+                        .as_ref()
+                        .filter(|path| batch.contains(path))
+                        .cloned(),
+                })
+                .await
+                .map_err(message)?;
+            results.extend(batch.iter().map(PathBuf::from).zip(response.rows));
+        }
+        Ok(results)
     }
 
     pub(crate) async fn open_terminal_logs(&self) -> Result<url::Url, String> {

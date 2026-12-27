@@ -1239,16 +1239,42 @@ impl crate::Shell {
             .filter_map(|task| task.worktree.path.clone())
             .collect::<std::collections::HashSet<_>>()
             .into();
+        let query = crate::content::client::FolderQuery::for_app(cx);
         let job = agent::Job(executor.spawn(async move {
-            let filter = move |folders: Vec<std::path::PathBuf>| {
-                gitterm_core::work::catalog::new_work_recent_repos(
-                    folders.into_iter().filter(|dir| {
-                        !dir.ancestors().any(|ancestor| task_dirs.contains(ancestor))
+            use crate::content::client::Agent;
+            use gitterm_core::work::catalog::new_work_recent_repos;
+            let owner_agent = match backend.as_ref() {
+                Some(backend) => Agent::from_backend(backend.clone())
+                    .await
+                    .ok()
+                    .filter(|agent| {
+                        agent.has(gitterm_core::remote::content::FOLDER_FACTS_CAPABILITY)
                     }),
-                    |dir| dir.join(".git").is_dir(),
-                )
+                None => None,
             };
-            let mut folders = vec![];
+            let filter = move |folders: Vec<std::path::PathBuf>| {
+                let query = query.clone();
+                let owner_agent = owner_agent.clone();
+                let task_dirs = task_dirs.clone();
+                async move {
+                    let candidates: Vec<_> = folders
+                        .into_iter()
+                        .filter(|dir| !dir.ancestors().any(|ancestor| task_dirs.contains(ancestor)))
+                        .collect();
+                    let rows = if let Some(agent) = owner_agent {
+                        agent.folder_facts(candidates.clone(), None).await
+                    } else if let Ok(query) = query {
+                        query.read(candidates.clone(), None).await
+                    } else {
+                        return Vec::new();
+                    }
+                    .unwrap_or_default();
+                    new_work_recent_repos(candidates, |dir| {
+                        rows.get(dir).is_some_and(|row| row.git_directory)
+                    })
+                }
+            };
+            let mut folders = Vec::new();
             if let Some(backend) = backend {
                 let max = crate::folder_picker::MAX_RECENT_FOLDERS;
                 let mut result = agent::recent_folders(&backend, max, filter.clone()).await;
@@ -1260,21 +1286,17 @@ impl crate::Shell {
                 }
                 folders = result.unwrap_or_default();
             }
-            tokio::task::spawn_blocking(move || {
-                let catalog = filter(catalog);
-                for folder in catalog {
-                    if !folders.contains(&folder) {
-                        folders.push(folder);
-                    }
+            for repo in filter(catalog).await {
+                if !folders.contains(&repo) {
+                    folders.push(repo);
                 }
-                folders
-            })
-            .await
+            }
+            folders
         }));
         sheet.update(cx, |sheet, cx| {
             sheet.recent_task = Some(cx.spawn(async move |sheet, cx| {
                 let mut job = job;
-                if let Ok(Ok(recent)) = (&mut job.0).await {
+                if let Ok(recent) = (&mut job.0).await {
                     _ = sheet.update(cx, |sheet, cx| sheet.update_recent(recent, cx));
                 }
             }));

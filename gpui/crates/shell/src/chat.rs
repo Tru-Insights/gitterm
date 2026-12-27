@@ -20,7 +20,7 @@ mod managed;
 mod navigation;
 pub(crate) mod policy;
 #[cfg(unix)]
-mod preview_agent;
+pub(crate) mod preview_agent;
 mod provider;
 pub(crate) mod remote;
 pub(crate) mod resume;
@@ -1180,21 +1180,36 @@ impl ChatPane {
                 };
                 let view = self.view.clone();
                 let status = error.clone();
-                let missing_cwd = self.remote.is_none()
-                    && self.saved.session_id.is_some()
-                    && !self.saved.cwd.is_dir();
-                if missing_cwd {
-                    self.resume_error = Some(error.clone());
-                    cx.notify();
-                }
-                cx.defer(move |cx| {
-                    view.update(cx, |view, cx| {
-                        if missing_cwd {
-                            view.set_read_only(Some(status.clone()), cx);
+                cx.defer(move |cx| view.update(cx, |view, cx| view.set_status_error(status, cx)));
+                if self.remote.is_none()
+                    && let Some(session_id) = self.saved.session_id.clone()
+                    && let Ok(query) = crate::content::client::FolderQuery::for_app(cx)
+                {
+                    let cwd = self.saved.cwd.clone();
+                    let error = error.clone();
+                    cx.spawn(async move |chat, cx| {
+                        let missing = query
+                            .read(vec![cwd.clone()], None)
+                            .await
+                            .ok()
+                            .and_then(|mut rows| rows.remove(&cwd))
+                            .is_some_and(|fact| fact.is_directory == Some(false));
+                        if missing {
+                            _ = chat.update(cx, |chat, cx| {
+                                if chat.saved.cwd == cwd
+                                    && chat.saved.session_id.as_ref() == Some(&session_id)
+                                    && chat.controller.runtime.is_none()
+                                {
+                                    chat.resume_error = Some(error.clone());
+                                    chat.view
+                                        .update(cx, |view, cx| view.set_read_only(Some(error), cx));
+                                    cx.notify();
+                                }
+                            });
                         }
-                        view.set_status_error(status, cx)
                     })
-                });
+                    .detach();
+                }
                 return Receipt::rejected(error);
             }
         }

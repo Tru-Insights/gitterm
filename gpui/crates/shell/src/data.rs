@@ -64,14 +64,15 @@ impl RosterFacts {
         tasks: &TaskSource,
     ) -> anyhow::Result<Self> {
         let store = tasks.load()?;
-        Ok(Self::from_store(catalog, &store))
+        Ok(Self::from_store(catalog, &store, None))
     }
 
     pub(crate) fn from_store(
         catalog: &crate::workspace_config::IcedCatalog,
         store: &gitterm_core::tasks::TaskStore,
+        keys: Option<&gitterm_core::desktop_store::RepoKeys>,
     ) -> Self {
-        let mut paths = CanonicalPathMemo::default();
+        let mut paths = CanonicalPathMemo::new(keys);
         Self {
             tasks: store.tasks().to_vec(),
             workspace_tasks: workspace_task_ids(catalog.open(), store.tasks(), &mut paths),
@@ -97,7 +98,7 @@ fn workspace_task_ids<'a>(
         ),
     >,
     tasks: &[gitterm_core::tasks::TaskRecord],
-    paths: &mut CanonicalPathMemo,
+    paths: &mut CanonicalPathMemo<'_>,
 ) -> std::collections::HashMap<WorkspaceId, std::collections::HashSet<String>> {
     use gitterm_core::{
         remote::config::WorkspaceLocationConfig,
@@ -107,9 +108,13 @@ fn workspace_task_ids<'a>(
     let mut local = HashMap::<_, Vec<_>>::new();
     let mut remote = HashMap::<_, Vec<_>>::new();
     let mut members: HashMap<_, std::collections::HashSet<_>> = HashMap::new();
+    let mut local_uids = HashMap::<_, Vec<_>>::new();
     for (id, workspace) in workspaces {
         members.insert(id, Default::default());
         if crate::work_focus::local(workspace) {
+            if let Some(uid) = &workspace.workspace_uid {
+                local_uids.entry(uid.as_str()).or_default().push(id);
+            }
             let dir = paths.canonicalized(Path::new(&workspace.dir));
             let root = match &workspace.location {
                 Some(WorkspaceLocationConfig::Local { root }) => {
@@ -135,16 +140,19 @@ fn workspace_task_ids<'a>(
         .iter()
         .filter(|task| task.lifecycle != TaskLifecycle::Archived)
     {
-        let matches = match &task.workspace.location {
-            WorkspaceLocationIdentity::Local { directory } if !local.is_empty() => {
-                local.get(&paths.canonicalized(directory))
-            }
+        let (matches, uid_matches) = match &task.workspace.location {
+            WorkspaceLocationIdentity::Local { directory } if !local.is_empty() => (
+                local.get(&paths.canonicalized(directory)),
+                task.workspace_uid
+                    .as_deref()
+                    .and_then(|uid| local_uids.get(uid)),
+            ),
             WorkspaceLocationIdentity::RemoteAgent { remote_id, root } => {
-                remote.get(&(remote_id.as_str(), root.as_str()))
+                (remote.get(&(remote_id.as_str(), root.as_str())), None)
             }
-            _ => None,
+            _ => (None, None),
         };
-        for id in matches.into_iter().flatten() {
+        for id in matches.into_iter().chain(uid_matches).flatten() {
             members
                 .get_mut(id)
                 .expect("workspace was indexed")
@@ -650,18 +658,10 @@ pub(crate) fn iced_active_tab(saved: &gitterm_core::workspace_config::WorkspaceC
         .active_tab
         .filter(|&i| i < saved.tabs.len())
         .or_else(|| {
-            saved.tabs.iter().position(|tab| {
-                let equal =
-                    |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-                        (Ok(a), Ok(b)) => a == b,
-                        _ => a == b,
-                    };
-                equal(&tab.dir, &saved.dir)
-                    || tab
-                        .repo_dir
-                        .as_deref()
-                        .is_some_and(|dir| equal(dir, &saved.dir))
-            })
+            saved
+                .tabs
+                .iter()
+                .position(|tab| tab.dir == saved.dir || tab.repo_dir.as_ref() == Some(&saved.dir))
         })
         .unwrap_or(0)
 }
@@ -684,13 +684,21 @@ pub(crate) struct IcedWorkData {
 }
 
 #[derive(Default)]
-pub(super) struct CanonicalPathMemo {
+pub(super) struct CanonicalPathMemo<'a> {
+    keys: Option<&'a gitterm_core::desktop_store::RepoKeys>,
     paths: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
     #[cfg(test)]
     calls: usize,
 }
 
-impl CanonicalPathMemo {
+impl<'a> CanonicalPathMemo<'a> {
+    pub(super) fn new(keys: Option<&'a gitterm_core::desktop_store::RepoKeys>) -> Self {
+        Self {
+            keys,
+            ..Default::default()
+        }
+    }
+
     fn canonicalized(&mut self, path: &std::path::Path) -> std::path::PathBuf {
         if let Some(canonical) = self.paths.get(path) {
             return canonical.clone();
@@ -699,7 +707,14 @@ impl CanonicalPathMemo {
         {
             self.calls += 1;
         }
+        #[cfg(test)]
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        #[cfg(not(test))]
+        let canonical = path.to_owned();
+        let canonical = self
+            .keys
+            .and_then(|keys| keys.canonical_path(path.to_str()?))
+            .unwrap_or(canonical);
         self.paths.insert(path.to_owned(), canonical.clone());
         canonical
     }
@@ -708,18 +723,21 @@ impl CanonicalPathMemo {
 pub(super) fn task_in_workspace(
     task: &gitterm_core::tasks::TaskRecord,
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
-    paths: &mut CanonicalPathMemo,
+    paths: &mut CanonicalPathMemo<'_>,
 ) -> bool {
     use gitterm_core::tasks::{TaskLifecycle, WorkspaceLocationIdentity};
     use std::path::Path;
     if task.lifecycle == TaskLifecycle::Archived {
         return false;
     }
-    let equal = |a: &Path, b: &Path, paths: &mut CanonicalPathMemo| {
+    let equal = |a: &Path, b: &Path, paths: &mut CanonicalPathMemo<'_>| {
         a == b || paths.canonicalized(a) == paths.canonicalized(b)
     };
     match (&task.workspace.location, &saved.location) {
         (WorkspaceLocationIdentity::Local { directory }, _) if crate::work_focus::local(saved) => {
+            if task.workspace_uid.is_some() && saved.workspace_uid == task.workspace_uid {
+                return true;
+            }
             let root = match &saved.location {
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) => {
                     Path::new(root)
@@ -974,6 +992,8 @@ impl IcedWorkData {
         previous: Option<&Self>,
         facts_source: &crate::workspace_config::ChatFactsSource,
         entries: Option<&[gitterm_core::chats::ChatIndexEntry]>,
+        workspace_missing: bool,
+        repo_keys: Option<&gitterm_core::desktop_store::RepoKeys>,
         publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         Self::read_projected(
@@ -987,6 +1007,8 @@ impl IcedWorkData {
             previous,
             true,
             facts_source,
+            workspace_missing,
+            repo_keys,
             publish,
         )
     }
@@ -1040,6 +1062,8 @@ impl IcedWorkData {
             previous,
             measure_branches,
             &facts_source,
+            !std::path::Path::new(&saved.dir).exists(),
+            None,
             &mut publish,
         )?;
         if data.facts.local && measure_branches {
@@ -1092,6 +1116,8 @@ impl IcedWorkData {
         previous: Option<&Self>,
         measure_branches: bool,
         facts_source: &crate::workspace_config::ChatFactsSource,
+        workspace_missing: bool,
+        repo_keys: Option<&gitterm_core::desktop_store::RepoKeys>,
         mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         use gitterm_core::{
@@ -1139,7 +1165,7 @@ impl IcedWorkData {
             selected_checkout: None,
         };
         let store = task_source.load()?;
-        let mut paths = CanonicalPathMemo::default();
+        let mut paths = CanonicalPathMemo::new(repo_keys);
         let mut tasks: Vec<_> = store
             .tasks()
             .iter()
@@ -1257,7 +1283,7 @@ impl IcedWorkData {
                     latest: None,
                     mtime: row.modified,
                     size: 0,
-                    dead_cwd: !Path::new(&saved.dir).exists(),
+                    dead_cwd: workspace_missing,
                     root_id: None,
                     facts: Some(chat_facts.clone()),
                 });

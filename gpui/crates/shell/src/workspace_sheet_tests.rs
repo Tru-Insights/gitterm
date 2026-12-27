@@ -845,6 +845,22 @@ fn folder_preview_matches_creation_including_numbered_names(cx: &mut TestAppCont
     });
     draw(cx);
     assert!(cx.debug_bounds("workspace-sheet-folder").is_none());
+    name(&view, "Release notes", cx);
+    cx.simulate_keystrokes("enter");
+    assert!(outcomes.borrow().is_empty());
+    view.update(cx, |view, cx| {
+        view.work_folders = WorkFolders::from_fact(
+            base.clone(),
+            gitterm_core::remote::protocol::v6::FolderFact {
+                is_directory: Some(true),
+                ignores_case: Some(true),
+                entries_known: true,
+                entries: vec![b"release-notes".to_vec(), b"RELEASE-NOTES-2".to_vec()],
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
     for (draft, expected) in [
         ("  Project   planning  ", "project-planning"),
         ("  Release   notes  ", "release-notes-3"),
@@ -885,6 +901,7 @@ fn both_modes_fit_at_font_extremes_and_in_a_small_window(cx: &mut TestAppContext
         view.work_folders = Some(WorkFolders {
             base: "/fixture/home/Work".into(),
             occupied: HashSet::new(),
+            ignores_case: false,
         });
         view.decisions_expanded = true;
         view.set_remote_groups(

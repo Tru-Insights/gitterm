@@ -434,13 +434,23 @@ impl TaskHostOwner {
             return Err("Agent chat must name one current local workspace".into());
         }
         let workspace = candidates[0];
-        let cwd = cwd
-            .canonicalize()
-            .map_err(|error| format!("Resolve agent chat cwd {}: {error}", cwd.display()))?;
+        // Registrations carry the host's cwd. Configured roots can retain
+        // aliases, so also use the canonical keys already published by the catalog.
+        let keys = cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .and_then(|store| store.0.repo_keys());
         let roots = std::iter::once(&workspace.dir).chain(workspace.repos.iter());
-        if !roots
-            .filter_map(|root| Path::new(root).canonicalize().ok())
-            .any(|root| cwd.starts_with(root))
+        if !cwd.is_absolute()
+            || cwd
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !roots.into_iter().any(|root| {
+                cwd.starts_with(root)
+                    || keys
+                        .as_ref()
+                        .and_then(|keys| keys.canonical_path(root))
+                        .is_some_and(|canonical| cwd.starts_with(canonical))
+            })
         {
             return Err("Agent chat cwd is outside its registered workspace".into());
         }

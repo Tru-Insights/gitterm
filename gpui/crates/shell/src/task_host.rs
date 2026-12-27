@@ -523,6 +523,7 @@ impl TaskHostOwner {
             );
             (lock, services)
         } else {
+            // STAGE9-FLOOR: Standalone Preview task-host lease.
             roots.create_private_dir(roots.root())?;
             roots.scoped(&roots.root().join(gitterm_core::state_lock::LOCK_FILE))?;
             let lock = match lock {

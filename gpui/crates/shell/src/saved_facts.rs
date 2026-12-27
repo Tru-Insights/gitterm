@@ -674,8 +674,9 @@ impl RosterDelta {
         catalog: &IcedCatalog,
         store: &TaskStore,
         changes: gitterm_core::remote::protocol::v6::TaskDurableChanges,
+        keys: Option<&gitterm_core::desktop_store::RepoKeys>,
     ) -> Option<Self> {
-        let mut paths = crate::data::CanonicalPathMemo::default();
+        let mut paths = crate::data::CanonicalPathMemo::new(keys);
         let mut tasks = Vec::new();
         let mut delegations = Vec::new();
         for row in changes.tasks {
@@ -895,9 +896,11 @@ mod tests {
                 })
                 .unwrap();
             if label == "catalog" {
-                std::hint::black_box(crate::data::RosterFacts::from_store(catalog, store));
+                std::hint::black_box(crate::data::RosterFacts::from_store(catalog, store, None));
             } else if let Some(delta) = delta {
-                std::hint::black_box(RosterDelta::prepare(catalog, store, delta.clone()).unwrap());
+                std::hint::black_box(
+                    RosterDelta::prepare(catalog, store, delta.clone(), None).unwrap(),
+                );
             }
             let background = start.elapsed();
             let rebuilt = projection.lists.rebuilt - rows_before;

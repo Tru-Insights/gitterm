@@ -312,6 +312,8 @@ pub fn write(gpui_root: &Path, patches: Vec<PendingPatch>) -> Result<Vec<String>
     if patches.is_empty() {
         return remove(gpui_root);
     }
+    // Leave a malformed outbox available for recovery at its original path.
+    read(gpui_root)?;
     let (bytes, dropped) = encode(patches);
     let temporary = gpui_root.join(format!(".{OUTBOX_FILE}.{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> std::io::Result<()> {
@@ -334,8 +336,8 @@ pub fn write(gpui_root: &Path, patches: Vec<PendingPatch>) -> Result<Vec<String>
     Ok(dropped)
 }
 
-/// The previous run's outbox, if any. A file that does not decode is
-/// set aside as `presentation-outbox.unreadable.json` and reported.
+/// The previous run's outbox, if any. A file that does not decode remains
+/// in place and the caller reports the parse failure.
 pub fn read(gpui_root: &Path) -> Result<Vec<PendingPatch>, String> {
     let path = gpui_root.join(OUTBOX_FILE);
     let bytes = match std::fs::read(&path) {
@@ -345,15 +347,10 @@ pub fn read(gpui_root: &Path) -> Result<Vec<PendingPatch>, String> {
     };
     match serde_json::from_slice::<OutboxFile>(&bytes) {
         Ok(file) if file.schema == OUTBOX_SCHEMA => Ok(file.patches),
-        Ok(_) | Err(_) => {
-            let aside = gpui_root.join("presentation-outbox.unreadable.json");
-            let _ = std::fs::rename(&path, &aside);
-            Err(format!(
-                "{} could not be read; kept as {}",
-                path.display(),
-                aside.display()
-            ))
-        }
+        Ok(_) | Err(_) => Err(format!(
+            "{} could not be read; left in place",
+            path.display()
+        )),
     }
 }
 
@@ -369,6 +366,16 @@ pub fn remove(gpui_root: &Path) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unreadable_outbox_is_left_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(super::OUTBOX_FILE);
+        std::fs::write(&path, b"invalid fixture").unwrap();
+        assert!(super::read(root.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid fixture");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
     use super::*;
     use serde_json::json;
 

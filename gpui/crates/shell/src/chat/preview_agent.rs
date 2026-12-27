@@ -144,21 +144,64 @@ async fn launch_with(
     ))
 }
 
-#[cfg(not(test))]
-fn bundled_agent() -> Result<PathBuf> {
-    crate::preview_launch::bundled_binary()
+pub(crate) enum Compatibility<'a> {
+    Claude {
+        root: &'a Path,
+        cwd: &'a Path,
+        uid: &'a str,
+    },
+    Tasks {
+        scratch: &'a Path,
+    },
 }
 
-#[cfg(test)]
-fn bundled_agent() -> Result<PathBuf> {
-    let executable = std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT")
-        .map(PathBuf::from)
-        .context("Preview agent is disabled for this fixture")?;
-    ensure!(
-        executable.is_absolute() && executable.is_file(),
-        "Invalid fixture agent program"
+pub(crate) fn spawn_compatibility(
+    kind: Compatibility<'_>,
+    #[cfg(test)] fixture: Option<PathBuf>,
+) -> Result<tokio::process::Child> {
+    #[cfg(not(test))]
+    let mut command = Command::new(crate::preview_launch::bundled_binary()?);
+    #[cfg(test)]
+    let mut command = Command::new(
+        fixture
+            .or_else(|| std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT").map(PathBuf::from))
+            .filter(|exe| exe.is_absolute() && exe.is_file())
+            .context("Preview agent is disabled for this fixture")?,
     );
-    Ok(executable)
+    match kind {
+        Compatibility::Claude { root, cwd, uid } => {
+            command
+                .args(["serve", "--preview-claude"])
+                .arg(root)
+                .arg(cwd)
+                .arg(uid);
+        }
+        Compatibility::Tasks { scratch } => {
+            command.env_clear();
+            for name in [
+                "HOME",
+                "PATH",
+                "GITTERM_V6_CONFIG_DIR",
+                "GITTERM_V6_AGENT_CONFIG_DIR",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            command
+                .args(["serve", "--preview-tasks"])
+                .arg(scratch)
+                .env("TMPDIR", scratch)
+                .current_dir(scratch);
+        }
+    }
+    // STAGE9-FLOOR: Preview compatibility spawn (P1 and P2).
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("start Preview compatibility agent")
 }
 
 struct ChildRequest {
@@ -180,7 +223,7 @@ async fn open(
     let launcher = match source {
         Launch::App(launcher) => launcher,
         Launch::Fixture(executable) => {
-            supervise(executable, request, opened, closed, None).await;
+            supervise(request, opened, closed, None, Some(executable)).await;
             return;
         }
     };
@@ -219,12 +262,17 @@ async fn open(
                 }
             }
         }
-        Ok(None) => match bundled_agent() {
-            Ok(executable) => supervise(executable, request, opened, closed, Some(launcher)).await,
-            Err(error) => {
-                let _ = opened.send(Err(error));
-            }
-        },
+        Ok(None) => {
+            supervise(
+                request,
+                opened,
+                closed,
+                Some(launcher),
+                #[cfg(test)]
+                None,
+            )
+            .await
+        }
         Err(error) => {
             let _ = opened.send(Err(error));
         }
@@ -232,11 +280,11 @@ async fn open(
 }
 
 async fn supervise(
-    executable: PathBuf,
     request: ChildRequest,
     opened: oneshot::Sender<Result<PreviewEndpoint>>,
     mut closed: oneshot::Receiver<()>,
     launcher: Option<Launcher>,
+    #[cfg(test)] fixture: Option<PathBuf>,
 ) {
     let ChildRequest {
         root,
@@ -244,17 +292,15 @@ async fn supervise(
         uid,
         tools,
     } = request;
-    let mut child = match Command::new(executable)
-        .arg("serve")
-        .arg("--preview-claude")
-        .arg(&root)
-        .arg(cwd)
-        .arg(uid)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut child = match spawn_compatibility(
+        Compatibility::Claude {
+            root: &root,
+            cwd: &cwd,
+            uid: &uid,
+        },
+        #[cfg(test)]
+        fixture,
+    ) {
         Ok(child) => child,
         Err(error) => {
             let _ = opened.send(Err(error).context("start Claude Preview agent"));

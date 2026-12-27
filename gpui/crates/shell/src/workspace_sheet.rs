@@ -10,9 +10,8 @@
 
 use std::{
     collections::HashSet,
-    ffi::{CString, OsString},
-    io,
-    os::unix::ffi::OsStrExt as _,
+    ffi::OsString,
+    os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
 };
 
@@ -144,44 +143,52 @@ impl Mode {
 struct WorkFolders {
     base: PathBuf,
     occupied: HashSet<OsString>,
+    ignores_case: bool,
 }
 
 impl WorkFolders {
-    fn read(base: PathBuf) -> io::Result<Self> {
-        let entries = match std::fs::read_dir(&base) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    base,
-                    occupied: HashSet::new(),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let path = CString::new(base.as_os_str().as_bytes())?;
-        // SAFETY: the path is nul-terminated and lives through this call.
-        let case_sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
-        if case_sensitive < 0 {
-            return Err(io::Error::last_os_error());
+    fn from_fact(
+        base: PathBuf,
+        fact: gitterm_core::remote::protocol::v6::FolderFact,
+    ) -> Option<Self> {
+        if !fact.entries_known {
+            return None;
         }
-        let occupied = entries
-            .map(|entry| {
-                let name = entry?.file_name();
-                Ok(if case_sensitive == 0 {
+        // No lookup is needed when the parent does not exist.
+        let ignores_case = match fact.is_directory {
+            Some(false) => false,
+            Some(true) => fact.ignores_case?,
+            None => return None,
+        };
+        let occupied = fact
+            .entries
+            .into_iter()
+            .map(|name| {
+                let name = OsString::from_vec(name);
+                if ignores_case {
                     name.to_ascii_lowercase()
                 } else {
                     name
-                })
+                }
             })
-            .collect::<io::Result<_>>()?;
-        Ok(Self { base, occupied })
+            .collect();
+        Some(Self {
+            base,
+            occupied,
+            ignores_case,
+        })
     }
 
     fn next_path(&self, name: &str) -> Option<PathBuf> {
         let name = validate_work_name(name).ok()?;
         work_folder_candidates(&self.base, &name).find(|dir| {
-            dir.file_name()
-                .is_some_and(|name| !self.occupied.contains(name))
+            dir.file_name().is_some_and(|name| {
+                if self.ignores_case {
+                    !self.occupied.contains(&name.to_ascii_lowercase())
+                } else {
+                    !self.occupied.contains(name)
+                }
+            })
         })
     }
 }
@@ -208,6 +215,7 @@ pub struct WorkspaceSheet {
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
     decisions_expanded: bool,
     work_folders: Option<WorkFolders>,
+    checking_work_folders: bool,
     picking_folder: bool,
     creating: bool,
     show_done: bool,
@@ -279,6 +287,7 @@ impl WorkspaceSheet {
             decisions,
             decisions_expanded: false,
             work_folders: None,
+            checking_work_folders: false,
             picking_folder: false,
             creating: false,
             show_done: false,
@@ -297,17 +306,29 @@ impl WorkspaceSheet {
     }
 
     /// The host supplies recent repos through `update_recent`.
-    pub(crate) fn load_work_folders(&self, cx: &mut Context<Self>) {
+    pub(crate) fn load_work_folders(&mut self, cx: &mut Context<Self>) {
+        self.checking_work_folders = true;
         let Some(base) = self.home.as_ref().map(|home| home.join("Work")) else {
             return;
         };
-        let job = cx.background_spawn(async move {
-            WorkFolders::read(base.clone()).map_err(|error| {
-                eprintln!("Read workspace folders under {}: {error}", base.display());
-            })
-        });
+        let Ok(query) = crate::content::client::FolderQuery::for_app(cx) else {
+            return;
+        };
+        #[cfg(test)]
+        if let crate::content::client::FolderQuery::Fixture(fixture) = &query {
+            self.work_folders = fixture
+                .read(vec![base.clone()], Some(base.clone()))
+                .remove(&base)
+                .and_then(|row| WorkFolders::from_fact(base, row));
+            return;
+        }
         cx.spawn(async move |sheet, cx| {
-            let folders = job.await.ok();
+            let folders = query
+                .read(vec![base.clone()], Some(base.clone()))
+                .await
+                .ok()
+                .and_then(|mut rows| rows.remove(&base))
+                .and_then(|row| WorkFolders::from_fact(base, row));
             _ = sheet.update(cx, |sheet, cx| {
                 let visible_change =
                     folders.is_some() && validate_work_name(&sheet.sheet.name).is_ok();
@@ -318,6 +339,12 @@ impl WorkspaceSheet {
             });
         })
         .detach();
+    }
+
+    fn creation_blocked(&self) -> bool {
+        self.checking_work_folders
+            && validate_work_name(&self.sheet.name).is_ok()
+            && self.folder_preview().is_none()
     }
 
     fn switch_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,7 +514,10 @@ impl WorkspaceSheet {
         }
         self.sheet.name = self.name.read(cx).value().to_string();
         match self.sheet.validate() {
-            Ok((name, start)) => cx.emit(WorkspaceSheetOutcome::Create { name, start }),
+            Ok((name, start)) if !self.creation_blocked() => {
+                cx.emit(WorkspaceSheetOutcome::Create { name, start });
+            }
+            Ok(_) => {}
             Err(error) => self.show_error(error, cx),
         }
     }
@@ -1067,7 +1097,9 @@ impl Render for WorkspaceSheet {
             let duplicate = !duplicates.is_empty();
             let create = sheet_button("create-workspace", self.create_label(duplicate), small)
                 .debug_selector(|| "workspace-sheet-create".into())
-                .disabled(self.sheet.name.trim().is_empty() || self.busy())
+                .disabled(
+                    self.sheet.name.trim().is_empty() || self.busy() || self.creation_blocked(),
+                )
                 .on_click(cx.listener(|this, _, _, cx| this.submit(cx)));
             let create = if duplicate && !self.creating {
                 create.outline().border_color(rgb(style.button_border))

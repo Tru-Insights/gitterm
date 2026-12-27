@@ -157,8 +157,11 @@ impl Shell {
             self.task_records(cx)
                 .into_iter()
                 .find(|task| &task.task_id == id)
-                .and_then(|task| task.worktree.path)
-                .filter(|path| path.is_dir())
+                .and_then(|task| {
+                    (self.task_presence.notice.is_some() || !self.task_presence.missing.borrow().contains(&task.task_id))
+                        .then_some(task.worktree.path)
+                        .flatten()
+                })
         });
         if let Some(cwd) = cwd {
             let repo = saved_tab

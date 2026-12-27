@@ -94,7 +94,7 @@ the code comes back.
 | W3 | `CH/view/attachments.rs:35-66` (`Scratch` 0700 dir in `$TMPDIR`), `:82-92` (`/usr/bin/base64 -D`), `:225-265` (`/usr/bin/sips` resize/re-encode, then `base64`) | GPUI | Composer and sent-image thumbnails go through temp files and three helper processes | `PrepareImage` (§2.3, D8). Thumbnails decode in-process with the `base64` crate GPUI already uses (`S/content/mod.rs:189-195`) |
 | W4 | `G/stderr_log.rs:4-6,29-62` | GPUI | Redirects GPUI stderr to `<desktop root>/gpui.stderr.log`, rotated at 20 MB at start | D9 approved this client diagnostic file |
 | W5 | `S/content/session.rs:557-565`; `gpui/crates/review/src/view/aggregate.rs:321-349` | Agent or Preview memory | Live submits viewed marks to Stage 4; Preview holds marks in memory | Moved in Stage 4 |
-| W6 | `S/lifetime.rs:11,155-195` | GPUI, every launch | Still writes and removes `.gpui-shutdown-pending`; leftover marker guards recovery | Stage 6 gap (§1.8). Remove the write and keep the in-memory barrier before the Stage 8 guard |
+| W6 | `S/lifetime.rs` | GPUI and legacy import | The desktop keeps the lifetime lock and in-memory drain barrier. Replacement startup can still inspect a legacy `.gpui-shutdown-pending` marker | Slice 6 retired the desktop write and unlink. The agent's task-store import still checks the legacy file (§1.8) |
 | W7 | `S/safe_mode.rs:33-39` (`LaunchMarker::begin` writes a UUID token to `<root>/startup-launch`; cleared after 60 s or at quit, `:40-56`) | GPUI, every launch | A marker left by a crashed launch starts the next launch in Safe Mode | **Exception, kept.** It detects GPUI's own crash loop and has to work while the agent is down. It is the guard's second client-file exception, after `gpui.stderr.log` (D9): one file of 36 bytes, written only by `S/safe_mode.rs` |
 | W8 | `A/server/preview_agent.rs`; `S/task_host_preview.rs` (compatibility) | Agent and GPUI compatibility | The supervising agent creates private scratch space and copies the desktop task seed into the child’s scratch `desktop/tasks.json`. The app-run path seeds its own scratch tree until Stage 9 | Moved in 5C-2 (§3.6) |
 | W9 | `S/task_host.rs:875-886,915-923` | GPUI | Removes the per-launch instance directory after the desktop log server and terminals drain | 1(b) gap (§1.8). Remove with the remaining desktop host/log lifecycle |
@@ -176,16 +176,18 @@ pop-out windows and in inactive workspaces behave as in v6.
 
 ### 1.8 Slice 0 inventory survivors
 
-- **W6 (Stage 6).** The production recovery marker is still written in
-  `S/lifetime.rs:178-195` and removed in `:155-167`. Keep the in-memory
-  barrier when the marker is retired.
+- **W6 (Stage 6).** Slice 6 removed GPUI's marker write and unlink. The
+  lifetime lock covers the named in-memory drains. A legacy marker still
+  triggers read-only validation of recorded launch identities, and remains
+  available to the agent's existing task-store import.
 - **W8 (1(b)/2(c)).** The agent creates and seeds Preview task scratch as
   of 5C-2. The compatibility launcher still seeds `desktop/tasks.json`
   from the desktop task store. The former Iced-specific `seed_copy`
   survives only under `cfg(test)`.
-- **W9 (1(b)).** Slice 5B removed the per-launch instance-directory cleanup
-  with the desktop log listener. The task-host reaper still drains terminals
-  and holds the lifetime lock until shutdown finishes.
+- **W9 (1(b)).** Slice 5B removed the desktop log listener and its cleanup.
+  Slice 6 still observes an instance-directory removal in the task-host
+  reaper. The reaper also drains terminals and holds the lifetime lock until
+  shutdown finishes.
 
 The earlier owners removed L5/L6 and E7, moved E2 to the agent PTY and
 W5 to Stage 4, and moved the turn-review read to `Repo.Review`. E6's old
@@ -519,7 +521,9 @@ platform on an explicit click (`cx.open_url`). Plus the OS activation call of
 D1, Preview's compatibility spawn of exactly two argument vectors until a
 Stage 8 agent is installed (§3.6), and three client-file exceptions:
 `gpui.stderr.log` (D9), the Safe Mode launch marker (W7) and the automatic
-startup restart marker (W11).
+startup restart marker (W11). The terminal-harness
+`agent-instructions-<hash>.md` file remains an earlier-stage exception
+listed in §6.
 
 **Save dialogs.** GPUI has no save or export dialog today (no
 `prompt_for_new_path` anywhere). The master plan's per-gesture save grant is
@@ -1642,9 +1646,12 @@ E5. The owning agent recreates the recorded directory on the explicit
 **6. Guard.** Extend `scripts/check-agent-only-host-apis.sh` and add a GPUI
 source and dependency test:
 - Gate behind core's `agent-host` feature, and add compile probes for:
-  `log_server::start_server`, `start_server_on`, `editor::launch_command`,
-  `turn_snapshots::maintain`, `maintain_cancellable`, `file_page` writers
-  and any artifact writer.
+  the removed `log_server` module, `editor::launch_command` and
+  `launch_quiet_command`, and the three public `turn_snapshots` maintenance
+  entry points. The host-feature control compiles the retained functions.
+  `file_page` renders to a string. The source check guards the renderer
+  against file writes and checks that `write_artifact` stays private to the
+  agent's artifact service.
 - `gpui_spawns_only_os_activation`: outside `cfg(test)`, no
   `std::process::Command`, `tokio::process`, `posix_spawn` or `libc::fork`
   in any GPUI crate except `S/os_activation.rs`, whose only program literal
@@ -1670,14 +1677,33 @@ source and dependency test:
 - `legacy_handlers_listed`: the agent's legacy `ReadFile`/`ListDir`
   handlers and the Preview compatibility spawn carry a `STAGE9-FLOOR`
   marker the guard counts, so Stage 9 can delete them.
-- Each check has a negative control: a planted call in a fixture source
-  string fails it.
+- The repository, mirror and Stage 8 guards follow the shipped macOS
+  module graph from each GPUI crate, including inline modules and
+  `#[path]` declarations. They omit test-only code using configuration
+  attributes. Stage 8 checks qualified paths, imports, aliases and
+  re-exports. Planted source edits exercise each Stage 8 rule. An unused
+  operation allowance fails the guard.
+- The folder guard names the three workspace checks in change 8. It flags
+  additional workspace path probes, including renamed filesystem imports.
+  Other probes are pinned to their specific operands and purpose.
 - `client_process_and_file_audit`: an isolated GPUI launch with a fixture
   agent runs launch, Start (fake activation), content open, Open in browser,
   Open in editor, image attach, Mirror on and Open terminal logs, an update
-  request, and quit. It asserts no child process other than the fake
-  activation, no listener, and no new file outside the fixture agent root
-  except `gpui.stderr.log` and the Safe Mode launch marker.
+  request, and quit. The headless GPUI test platform handles the OS-open
+  boundary. The fixture passes the decoded first image frame through the
+  production upload path. The audit interposes process, socket and file
+  syscalls during the client phases. It requires one successful fake
+  activation, observes the Safe Mode marker, and rejects additional
+  spawns, binds, listens and unlisted file effects. The stderr redirect has
+  its own subprocess test because the audit uses stderr for its trace.
+- **Closure findings.** The pre-5C-2 checkout still has the two Preview
+  launch sites, installed-binary fallback and client task seed. The
+  compatibility seed also needs a decision at integration because the
+  slice 6 file allowlist excludes it. The source check identifies remaining
+  client instance cleanup, first-Live preference writes, workspace-folder
+  rollback and local folder queries. The live trace also observes startup
+  lock files, zsh integration and the quit outbox. The slice 6 handoff
+  records each route and its verification result.
 
 **7. Agent-down behaviour and release proof.**
 - An isolated GPUI launch and quit with no agent creates no file except
@@ -1860,7 +1886,11 @@ source and dependency test:
 19. **`install-gpui.sh` exits non-zero when the agent update fails**
     (failed, rolled back or refused package), even though the GPUI install
     succeeded. Its last line says which part failed.
-20. **A missing network address no longer blocks local startup.** The agent
+20. **The desktop shutdown barrier is in memory.** Quit still prepares the
+    entities and waits for the named drains before releasing the lifetime
+    lock. The agent still checks for an unresolved legacy marker before
+    the initial task import.
+21. **A missing network address no longer blocks local startup.** The agent
     serves this Mac while it waits to bind the configured remote address.
     The app's startup windows retry when the agent is unavailable.
 

@@ -621,6 +621,18 @@ async fn monitor(
 }
 
 #[cfg(test)]
+pub(crate) async fn audit_update(root: PathBuf) -> Box<Status> {
+    let socket = OwnerTransport::fixture(root).for_preview().await.unwrap();
+    let mut connection = Connection::open(socket).await.unwrap();
+    // No package is recorded for this fixture. A structured agent refusal proves
+    // that the real request arrived without handing off or restarting anything.
+    connection
+        .request(Command::UpdateNow("stage8-audit-no-package".into()))
+        .await
+        .unwrap_err()
+}
+
+#[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;
 

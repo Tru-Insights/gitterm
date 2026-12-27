@@ -69,6 +69,11 @@ impl Lifetime {
         Ok(Self::check_startup(roots)?.publish())
     }
     pub(crate) fn check_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
+        Self::check_client_startup(roots, true)
+    }
+
+    // STAGE9-FLOOR: Client writer and cutover leases.
+    fn check_client_startup(roots: &Arc<Preview>, recover: bool) -> Result<CheckedLifetime> {
         roots.create_private_dir(roots.root())?;
         // Preview also has no V writer. Publish this before the lifetime
         // lock so V can distinguish safe clients without reading their config.
@@ -77,18 +82,24 @@ impl Lifetime {
         let lease = StateLock::acquire_named_in_existing_root(roots.root(), name)?;
         roots.scoped(&roots.root().join(gitterm_core::state_lock::LOCK_FILE))?;
         let lock = Arc::new(StateLock::acquire(roots.root())?);
-        let marker = roots.scoped(&roots.root().join(RECOVERY))?;
-        let mut lifetime = Self::check(lock, marker, Some(roots.clone()))?;
-        lifetime.cutover_leases.push(lease);
+        let mut lifetime = CheckedLifetime {
+            lock,
+            cutover_leases: vec![lease],
+        };
+        if recover {
+            let marker = roots.scoped(&roots.root().join(RECOVERY))?;
+            lifetime.lock = Self::check(lifetime.lock, marker, Some(roots.clone()))?.lock;
+        }
         Ok(lifetime)
     }
 
+    // STAGE9-FLOOR: Live connections cutover lease.
     pub(crate) fn check_live_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
         roots.create_private_dir(roots.root())?;
         let name = gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE;
         roots.scoped(&roots.root().join(name))?;
         let lease = StateLock::acquire_named_in_existing_root(roots.root(), name)?;
-        let mut lifetime = Self::check_startup(roots)?;
+        let mut lifetime = Self::check_client_startup(roots, false)?;
         lifetime.cutover_leases.push(lease);
         Ok(lifetime)
     }
@@ -643,6 +654,22 @@ mod tests {
         release.send(()).unwrap();
         Lifetime::acquire(&roots).unwrap().finish().unwrap();
     }
+    #[test]
+    fn live_leaves_legacy_marker_recovery_to_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        std::fs::create_dir_all(roots.root()).unwrap();
+        let marker = roots.root().join(RECOVERY);
+        std::fs::write(&marker, b"legacy marker").unwrap();
+        std::fs::write(roots.root().join("tasks.json"), b"unreadable task data").unwrap();
+        Lifetime::check_live_startup(&roots)
+            .unwrap()
+            .publish()
+            .finish()
+            .unwrap();
+        assert_eq!(std::fs::read(marker).unwrap(), b"legacy marker");
+    }
+
     #[test]
     fn legacy_marker_refuses_live_identity_and_accepts_dead_or_reused_pid() {
         let dir = tempfile::tempdir().unwrap();

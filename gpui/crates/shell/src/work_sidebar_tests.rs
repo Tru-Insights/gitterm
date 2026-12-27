@@ -2830,6 +2830,8 @@ fn partial_index_reads_saved_codex_children_and_acknowledged_repo_joins_without_
         Some(&data),
         &facts,
         Some(&entries),
+        false,
+        None,
         |_| {},
     )
     .unwrap();

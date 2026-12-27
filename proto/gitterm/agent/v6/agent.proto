@@ -140,6 +140,8 @@ service GitTermAgent {
   // Local owner only, capability "chat_facts_v1".
   rpc ListChatFacts(ListChatFactsRequest) returns (ListChatFactsResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  // Local owner only, capability "folder_facts_v1".
+  rpc FolderFacts(FolderFactsRequest) returns (FolderFactsResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
   rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
@@ -407,6 +409,29 @@ message DirEntry {
   // Directory contains a `.git` entry (file or dir). False from agents
   // that predate it.
   bool is_git_repo = 4;
+}
+
+message FolderFactsRequest {
+  repeated string paths = 1;
+  // Optional listing for one of the requested paths.
+  optional string list_entries = 2;
+}
+
+message FolderFactsResponse {
+  // One row per input in request order.
+  repeated FolderFact rows = 1;
+}
+
+message FolderFact {
+  // Absent when the path could not be checked.
+  optional bool is_directory = 1;
+  optional string canonical_path = 2;
+  optional string git_root = 3;
+  optional bool ignores_case = 4;
+  // Preserve native entry names, including non-UTF-8 Unix names.
+  repeated bytes entries = 5;
+  bool entries_known = 6;
+  bool git_directory = 7;
 }
 
 message ReadFileRequest {

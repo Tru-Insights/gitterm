@@ -200,6 +200,10 @@ pub(crate) struct OpenChat {
     pub target: Target,
 }
 impl Inputs {
+    fn worktree_missing(&self, task_id: &str) -> bool {
+        self.presence_error.is_none() && self.presence.borrow().contains(task_id)
+    }
+
     fn open_chat(&self, chat_id: &str) -> Option<&Target> {
         self.open_chats
             .iter()
@@ -261,11 +265,19 @@ impl DirectorySnapshot {
         )
     }
 
-    fn resolve(revision: Option<u64>, paths: Vec<PathBuf>) -> Self {
+    fn resolve(
+        revision: Option<u64>,
+        paths: Vec<PathBuf>,
+        repo_paths: &HashMap<String, PathBuf>,
+    ) -> Self {
         let paths = paths
             .into_iter()
             .map(|path| {
-                let resolved = resolve_directory(&path);
+                let resolved = path
+                    .to_str()
+                    .and_then(|key| repo_paths.get(key))
+                    .cloned()
+                    .unwrap_or_else(|| resolve_directory(&path));
                 (path, resolved)
             })
             .collect();
@@ -291,7 +303,11 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 fn resolve_directory(path: &Path) -> PathBuf {
     #[cfg(test)]
     tests::CANONICALIZATIONS.set(tests::CANONICALIZATIONS.get() + 1);
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    #[cfg(test)]
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    #[cfg(not(test))]
+    let path = path.to_owned();
+    path
 }
 
 /// Iced `task_belongs_to_workspace`. Actions recheck the filesystem; rendering
@@ -950,10 +966,10 @@ fn latest_conversation(task: &TaskRecord) -> Option<&str> {
 }
 
 /// Iced `resume_task_conversation`'s checks before it launches.
-fn worktree_check(task: &TaskRecord) -> Result<(), String> {
+fn worktree_check(task: &TaskRecord, missing: bool) -> Result<(), String> {
     match &task.worktree.path {
         None => Err(format!("Task {} has no prepared worktree", task.title)),
-        Some(path) if !path.is_dir() => Err(format!(
+        Some(path) if missing => Err(format!(
             "Task {} worktree is gone at {}",
             task.title,
             path.display()
@@ -981,9 +997,13 @@ fn link_check(task: &TaskRecord, chat_id: &str) -> Result<(), String> {
 }
 
 /// Resuming a conversation that is not open is a launch.
-fn resume_launch(task: &TaskRecord, chat_id: &str) -> Result<TaskMutationAction, String> {
+fn resume_launch(
+    task: &TaskRecord,
+    chat_id: &str,
+    missing: bool,
+) -> Result<TaskMutationAction, String> {
     link_check(task, chat_id)?;
-    worktree_check(task)?;
+    worktree_check(task, missing)?;
     Ok(launch(&task.task_id, None))
 }
 
@@ -995,6 +1015,7 @@ fn focus_check(
     task: &TaskRecord,
     chat_id: &str,
     tab: &Target,
+    missing: bool,
 ) -> Result<(), String> {
     link_check(task, chat_id)?;
     if store.worker_session_is_final(&task.task_id, tab.task_session_id.as_deref()) {
@@ -1002,7 +1023,7 @@ fn focus_check(
             "This finished worker is closing. Reopen its conversation after its tab closes.".into(),
         );
     }
-    worktree_check(task)?;
+    worktree_check(task, missing)?;
     match &tab.task_id {
         Some(other) if *other != task.task_id => Err(format!(
             "Conversation {chat_id} is already attached to another task"
@@ -1676,13 +1697,21 @@ impl TaskPanel {
             // resume launch (its session-record refresh is a write too).
             Write::Resume(task_id) => match store.get(task_id) {
                 Some(task) => match latest_conversation(task) {
-                    Some(chat_id) => Some(resume_launch(task, chat_id)?),
+                    Some(chat_id) => Some(resume_launch(
+                        task,
+                        chat_id,
+                        inputs.worktree_missing(&task.task_id),
+                    )?),
                     None => None,
                 },
                 None => None,
             },
             Write::ResumeConversation { task_id, chat_id } => match store.get(task_id) {
-                Some(task) => Some(resume_launch(task, chat_id)?),
+                Some(task) => Some(resume_launch(
+                    task,
+                    chat_id,
+                    inputs.worktree_missing(&task.task_id),
+                )?),
                 None => None,
             },
             // A UI action, decided in `write` before the launch policy.
@@ -1712,7 +1741,13 @@ impl TaskPanel {
         };
         if let Some((task_id, chat_id)) = open {
             match inputs.open_chat(&chat_id).cloned() {
-                Some(tab) => self.focus_conversation(&task_id, &chat_id, &tab, cx),
+                Some(tab) => self.focus_conversation(
+                    &task_id,
+                    &chat_id,
+                    &tab,
+                    inputs.worktree_missing(&task_id),
+                    cx,
+                ),
                 // The tab closed since the row drew: Iced resumes it.
                 None if matches!(write, Write::OpenConversation { .. }) => {
                     self.write(Write::ResumeConversation { task_id, chat_id }, inputs, cx)
@@ -1729,6 +1764,7 @@ impl TaskPanel {
         task_id: &str,
         chat_id: &str,
         tab: &Target,
+        missing: bool,
         cx: &mut Context<Self>,
     ) {
         let checked = host(cx)
@@ -1738,7 +1774,7 @@ impl TaskPanel {
                 let task = store
                     .get(task_id)
                     .ok_or_else(|| format!("Task {task_id} is not available"))?;
-                focus_check(store, task, chat_id, tab)
+                focus_check(store, task, chat_id, tab, missing)
             });
         match checked {
             Ok(()) => cx.emit(TaskPanelOutcome::FocusConversation(tab.session_uid.clone())),
@@ -1993,6 +2029,9 @@ impl TaskPanel {
                     _ => {}
                 }
                 let mut facts = o.panel_facts(cx);
+                if let TaskMutation::ResumeConversation { task_id, .. } = &mutation {
+                    facts.defer_resume_directory_admission = !inputs.worktree_missing(task_id);
+                }
                 facts
                     .sessions
                     .extend(inputs.open_sessions.iter().map(|target| session::State {
@@ -3872,7 +3911,7 @@ impl crate::Shell {
             all.extend(paths.iter().cloned());
             all.sort();
             all.dedup();
-            let mut snapshot = DirectorySnapshot::resolve(revision, all);
+            let mut snapshot = DirectorySnapshot::resolve(revision, all, &self.repo_paths);
             snapshot.task_paths = task_paths;
             snapshot.extra_paths = paths;
             self.task_directories = Rc::new(snapshot);

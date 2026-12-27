@@ -142,7 +142,8 @@ impl TaskAuthority {
                         task.worktree.path.as_ref().ok_or_else(|| {
                             format!("Task {} has no prepared worktree", task.title)
                         })?;
-                    if !facts.directories.contains(path) {
+                    if !facts.defer_resume_directory_admission && !facts.directories.contains(path)
+                    {
                         return Err(format!(
                             "Task {} worktree is gone at {}",
                             task.title,

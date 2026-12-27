@@ -32,6 +32,16 @@ static const char *const root_vars[] = {
 
 static int cold_live(void);
 static atomic_bool stage7_down;
+static atomic_bool stage8_client;
+static _Thread_local bool stage8_activation;
+
+__attribute__((visibility("default"))) void stage8_begin_client_trace(void) {
+    atomic_store(&stage8_client, 1);
+}
+
+__attribute__((visibility("default"))) void stage8_end_client_trace(void) {
+    atomic_store(&stage8_client, 0);
+}
 
 // The Stage 7 child enables the traps after stopping its disposable agent.
 // The fixture's own startup and teardown must still be able to spawn.
@@ -62,6 +72,13 @@ static void trace(const char *operation, int dir, const char *path) {
         if (count < 0 || (size_t)count >= sizeof(absolute))
             goto done;
         path = absolute;
+    }
+    if (atomic_load(&stage8_client)) {
+        char record[PATH_MAX + 64];
+        int length = snprintf(record, sizeof(record), "stage8-file\t%s\t%s\n", operation, path);
+        if (length < 0 || (size_t)length >= sizeof(record)
+            || write(STDERR_FILENO, record, (size_t)length) != length)
+            _exit(125);
     }
     for (size_t root_index = 0; root_index < sizeof(root_vars) / sizeof(root_vars[0]); root_index++) {
         if (strcmp(root_vars[root_index], "HOME") == 0 && !trap_effects())
@@ -242,6 +259,11 @@ static int audit_connect(int fd, const struct sockaddr *address, socklen_t lengt
 INTERPOSE(audit_connect, connect);
 
 static int audit_bind(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (atomic_load(&stage8_client)) {
+        effect("bind", "stage8 socket");
+        errno = EPERM;
+        return -1;
+    }
     if (trap_effects() && (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
         effect("bind", "Internet socket");
         errno = EPERM;
@@ -252,7 +274,7 @@ static int audit_bind(int fd, const struct sockaddr *addr, socklen_t len) {
 INTERPOSE(audit_bind, bind);
 
 static int audit_listen(int fd, int backlog) {
-    if (trap_effects()) {
+    if (trap_effects() || atomic_load(&stage8_client)) {
         effect("listen", "socket");
         errno = EPERM;
         return -1;
@@ -266,7 +288,16 @@ INTERPOSE(audit_listen, listen);
                        const posix_spawn_file_actions_t *actions,              \
                        const posix_spawnattr_t *attrs,                         \
                        char *const argv[], char *const env[]) {                \
-        if (trap_effects()) {                                                  \
+        const char *fake = getenv("GITTERM_STAGE8_FAKE_ACTIVATION");             \
+        if (atomic_load(&stage8_client) && fake && strcmp(fake, path) == 0) {   \
+            bool nested = stage8_activation;                                   \
+            stage8_activation = true;                                          \
+            int result = original(pid, path, actions, attrs, argv, env);        \
+            stage8_activation = nested;                                        \
+            if (!nested && result == 0) effect("activation", path);             \
+            return result;                                                     \
+        }                                                                      \
+        if (trap_effects() || atomic_load(&stage8_client)) {                    \
             effect("spawn", path);                                             \
             return EPERM;                                                      \
         }                                                                      \
@@ -278,7 +309,7 @@ SPAWN(audit_spawn, posix_spawn);
 SPAWN(audit_spawnp, posix_spawnp);
 
 static int audit_execve(const char *path, char *const argv[], char *const env[]) {
-    if (trap_effects()) {
+    if (trap_effects() || atomic_load(&stage8_client)) {
         effect("spawn", path);
         errno = EPERM;
         return -1;
@@ -286,3 +317,13 @@ static int audit_execve(const char *path, char *const argv[], char *const env[])
     return execve(path, argv, env);
 }
 INTERPOSE(audit_execve, execve);
+
+static pid_t audit_fork(void) {
+    if (atomic_load(&stage8_client)) {
+        effect("spawn", "fork");
+        errno = EPERM;
+        return -1;
+    }
+    return fork();
+}
+INTERPOSE(audit_fork, fork);

@@ -16,6 +16,8 @@ mod row;
 #[path = "agent_lifecycle/tests.rs"]
 mod tests;
 pub(crate) use connection::OwnerTransport;
+#[cfg(test)]
+pub(crate) use connection::audit_update;
 use row::{Action, Row};
 
 /// Bridge for synchronous unary RPC callers that already run in a background job.

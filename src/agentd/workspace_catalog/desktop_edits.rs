@@ -210,7 +210,31 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
     }) {
         return Err(CatalogError::Target);
     }
-    let repos = update_owner_field(&mut catalog.snapshot.document, "repos", edit.repos.as_ref())?;
+    let mut requested_repos = edit.repos.clone();
+    if let Some(repos) = &mut requested_repos {
+        let existing: Vec<gitterm_core::workspace_config::RepoConfig> = catalog
+            .snapshot
+            .document
+            .get("repos")
+            .map(|rows| serde_json::from_value(rows.clone()))
+            .transpose()
+            .map_err(|error| CatalogError::Invalid(format!("read catalog repos: {error}")))?
+            .unwrap_or_default();
+        let previous: std::collections::HashSet<_> =
+            existing.iter().map(|repo| &repo.dir).collect();
+        for repo in repos
+            .iter_mut()
+            .filter(|repo| repo.run_command.is_none() && !previous.contains(&repo.dir))
+        {
+            repo.run_command =
+                gitterm_core::workspace_config::detect_run_command(std::path::Path::new(&repo.dir));
+        }
+    }
+    let repos = update_owner_field(
+        &mut catalog.snapshot.document,
+        "repos",
+        requested_repos.as_ref(),
+    )?;
     let groups = update_owner_field(
         &mut catalog.snapshot.document,
         "collapsed_repo_groups",

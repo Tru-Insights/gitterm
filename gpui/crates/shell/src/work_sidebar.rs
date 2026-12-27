@@ -407,6 +407,7 @@ pub struct WorkSidebar {
     /// core `prs::login_of`). A failed read keeps the last good value.
     active_login: Option<String>,
     repo_visible: bool,
+    folder_observation: Option<(PathBuf, bool)>,
     repo_watch: Option<(repo::Interest, repo::Watch, gpui::Task<()>)>,
     repo_scope_generation: Option<u64>,
     repo_snapshot_received: bool,
@@ -538,6 +539,7 @@ impl WorkSidebar {
             confirm_focus: None,
             active_login: None,
             repo_visible: false,
+            folder_observation: None,
             repo_watch: None,
             repo_scope_generation: None,
             repo_snapshot_received: false,
@@ -624,6 +626,7 @@ impl WorkSidebar {
         self.sync_repo_watch(cx);
         self.sync_work_find(cx);
         if !visible {
+            self.folder_observation = None;
             self.work_pr_updates = None;
             self.work_watch = None;
             self.work_updates = None;
@@ -658,8 +661,8 @@ impl WorkSidebar {
                 }
             }));
         }
-        if !self.has_loaded() {
-            self.load(false, cx);
+        if !self.has_loaded() || self.folder_observation.is_none() {
+            self.load(true, cx);
         }
         let workspace_uid = self.documents_workspace_uid(cx);
         if self.documents_scope != workspace_uid {
@@ -1324,6 +1327,7 @@ impl WorkSidebar {
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .cloned();
         let desktop_read = desktop.as_ref().map(|owner| owner.0.clone());
+        let repo_keys = desktop_read.as_ref().and_then(|store| store.repo_keys());
         let preview_projection = desktop
             .is_none()
             .then(|| {
@@ -1350,6 +1354,16 @@ impl WorkSidebar {
         } else {
             Ok(None)
         };
+        let workspace_path = PathBuf::from(&saved.dir);
+        let folder_observation = self
+            .folder_observation
+            .as_ref()
+            .filter(|(dir, _)| dir == &workspace_path)
+            .map(|(_, missing)| *missing);
+        let folder_query =
+            (self.repo_visible && folder_observation.is_none() && !saved.chats.is_empty())
+                .then(|| crate::content::client::FolderQuery::for_app(cx));
+        let (folder_tx, folder_rx) = tokio::sync::oneshot::channel();
         let job = cx.background_executor().spawn(async move {
             if !crate::work_focus::local(&saved) {
                 #[cfg(test)]
@@ -1361,6 +1375,31 @@ impl WorkSidebar {
                 _ = sender.send((result, Default::default(), Default::default(), focus));
                 return;
             }
+            let workspace_missing = if let Some(query) = folder_query {
+                let listed = find_rows.as_deref().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.cwd == workspace_path && !row.dead_cwd)
+                });
+                let missing = if listed {
+                    false
+                } else if let Ok(query) = query {
+                    query
+                        .read(vec![workspace_path.clone()], None)
+                        .await
+                        .ok()
+                        .and_then(|mut rows| rows.remove(&workspace_path))
+                        .is_some_and(|fact| {
+                            fact.is_directory == Some(false) && fact.canonical_path.is_none()
+                        })
+                } else {
+                    false
+                };
+                _ = folder_tx.send(Some((workspace_path, missing)));
+                missing
+            } else {
+                _ = folder_tx.send(None);
+                folder_observation.unwrap_or(false)
+            };
             cache.scope(|| {
                 let focus = if load_focus && saved.chats.is_empty() {
                     match &stage4 {
@@ -1394,6 +1433,8 @@ impl WorkSidebar {
                         previous.as_ref(),
                         &facts_source,
                         find_rows.as_deref().map(Vec::as_slice),
+                        workspace_missing,
+                        repo_keys.as_deref(),
                         |data| {
                             _ = sender.send((
                                 Ok(data.clone()),
@@ -1408,6 +1449,13 @@ impl WorkSidebar {
             })
         });
         cx.spawn(async move |view, cx| {
+            if let Ok(Some(observation)) = folder_rx.await {
+                _ = view.update(cx, |view, _| {
+                    if view.repo_visible && view.catalog_generation == catalog_generation {
+                        view.folder_observation = Some(observation);
+                    }
+                });
+            }
             while let Some((result, plans, accounts, loaded_focus)) = receiver.recv().await {
                 let updated = view.update(cx, |this, cx| {
                     if this.focus != requested_focus
@@ -1513,6 +1561,7 @@ impl WorkSidebar {
         }
         match &outcome {
             WorkSidebarOutcome::Refresh { .. } => {
+                self.folder_observation = None;
                 if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
                     live.request_refresh();
                 }
@@ -4136,17 +4185,32 @@ impl crate::Shell {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let work = cx.background_executor().spawn(async move {
-            let dir = crate::workspace_config::local_folder(&path).map_err(|e| e.to_string())?;
-            let dir = gitterm_core::guidelines::repo_key(&dir);
-            let detected_command = gitterm_core::workspace_config::detect_run_command(&dir);
-            Ok::<_, String>(gitterm_core::workspace_config::RepoEdit::Add {
-                dir,
-                detected_command,
-            })
-        });
+        let query = crate::content::client::FolderQuery::for_app(cx);
         cx.spawn(async move |shell, cx| {
-            let result = work.await;
+            let result = async {
+                let query = query?;
+                #[cfg(test)]
+                let fixture_command = match &query {
+                    crate::content::client::FolderQuery::Fixture(_) => {
+                        gitterm_core::workspace_config::detect_run_command(&path)
+                    }
+                    _ => None,
+                };
+                #[cfg(not(test))]
+                let fixture_command = None;
+                let mut rows = query.read(vec![path.clone()], None).await?;
+                let dir = rows
+                    .remove(&path)
+                    .filter(|fact| fact.is_directory == Some(true))
+                    .and_then(|row| row.canonical_path)
+                    .ok_or("The selected folder is unavailable")?;
+                Ok(gitterm_core::workspace_config::RepoEdit::Add {
+                    dir: dir.into(),
+                    // The catalog mutation detects the run command on the host.
+                    detected_command: fixture_command,
+                })
+            }
+            .await;
             _ = shell.update(cx, |shell, cx| match result {
                 Ok(edit) => shell.save_repo_edit(workspace, target, edit, cx),
                 Err(error) => shell.repo_error(error, cx),

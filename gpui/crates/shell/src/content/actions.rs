@@ -178,7 +178,7 @@ impl Shell {
         });
     }
 
-    pub(super) fn open_viewer_in_browser(
+    pub(crate) fn open_viewer_in_browser(
         &self,
         root: PathBuf,
         relative: PathBuf,

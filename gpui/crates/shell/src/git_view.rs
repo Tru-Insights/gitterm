@@ -1164,7 +1164,7 @@ pub(crate) struct WorktreeLease {
 }
 impl WorktreeOperations {
     pub(crate) fn begin(&self, path: &std::path::Path) -> Result<WorktreeLease, String> {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = path.to_path_buf();
         if !crate::lock(&self.0, "Begin worktree operation")?.insert(path.clone()) {
             return Err("Worktree operation is already running".into());
         }
@@ -1206,6 +1206,14 @@ fn recheck_removal_ownership(
 }
 
 fn managed_task(path: &std::path::Path, cx: &App) -> Option<gitterm_core::tasks::TaskRecord> {
+    let keys = cx
+        .try_global::<crate::workspace_config::LiveWorkspaces>()
+        .and_then(|store| store.0.repo_keys());
+    let published = |path: &std::path::Path| {
+        path.to_str()
+            .and_then(|path| keys.as_ref()?.canonical_path(path))
+    };
+    let path = published(path).unwrap_or_else(|| path.to_owned());
     cx.try_global::<crate::task_host::GpuiTaskHost>()?
         .0
         .read(cx)
@@ -1215,10 +1223,10 @@ fn managed_task(path: &std::path::Path, cx: &App) -> Option<gitterm_core::tasks:
         .tasks()
         .iter()
         .find(|t| {
-            t.worktree.path.as_deref().is_some_and(|p| {
-                gitterm_core::workspace_config::RepoKey::local(p)
-                    == gitterm_core::workspace_config::RepoKey::local(path)
-            })
+            t.worktree
+                .path
+                .as_deref()
+                .is_some_and(|p| p == path || published(p).as_ref() == Some(&path))
         })
         .cloned()
 }
@@ -1231,7 +1239,7 @@ impl crate::Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use gitterm_core::workspace_config::{RepoKey, WorkspaceTarget};
+        use gitterm_core::workspace_config::WorkspaceTarget;
         let Some(desktop) = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .cloned()
@@ -1337,9 +1345,10 @@ impl crate::Shell {
             .iter()
             .zip(&saved.tabs)
             .find(|(_, tab)| {
-                RepoKey::local(std::path::Path::new(&tab.dir)) == RepoKey::local(&path)
+                let checkout = self.known_repo_path(&path);
+                self.known_repo_path(std::path::Path::new(&tab.dir)) == checkout
                     || tab.repo_dir.as_deref().is_some_and(|dir| {
-                        RepoKey::local(std::path::Path::new(dir)) == RepoKey::local(&path)
+                        self.known_repo_path(std::path::Path::new(dir)) == checkout
                     })
             })
             .map(|(session, _)| session.id);
@@ -1425,14 +1434,15 @@ impl crate::Shell {
                                                 .get(&crate::session_pane_id(s.id))
                                                 .and_then(|p| p.read(cx).task_folder(cx))
                                                 .is_some_and(|cwd| {
-                                                    RepoKey::local(&cwd) == RepoKey::local(&path)
+                                                    shell.known_repo_path(&cwd)
+                                                        == shell.known_repo_path(&path)
                                                 })
                                             || w.store.terminals.as_ref().is_some_and(|tabs| {
                                                 tabs.iter().any(|tab| {
                                                     w.store.session_names.get(&tab.id)
                                                         == Some(&s.id)
-                                                        && RepoKey::local(&tab.cwd)
-                                                            == RepoKey::local(&path)
+                                                        && shell.known_repo_path(&tab.cwd)
+                                                            == shell.known_repo_path(&path)
                                                 })
                                             })
                                     })
@@ -1912,15 +1922,11 @@ fn promote_adoption_tabs(
         gitterm_core::workspace_config::WorkspaceTabConfig,
     )>,
 ) -> Result<(), String> {
-    let worktree = worktree
-        .canonicalize()
-        .map_err(|error| format!("Resolve adopted worktree: {error}"))?;
     for (target, tab) in tabs {
-        let inside = tab.repo_dir.as_deref().is_some_and(|cwd| {
-            std::path::Path::new(cwd)
-                .canonicalize()
-                .is_ok_and(|cwd| cwd.starts_with(&worktree))
-        });
+        let inside = tab
+            .repo_dir
+            .as_deref()
+            .is_some_and(|cwd| std::path::Path::new(cwd).starts_with(worktree));
         if !inside {
             continue;
         }
@@ -1939,14 +1945,11 @@ fn promote_adoption_tabs(
 
 fn attach_adopted_tabs(
     file: &mut gitterm_core::workspace_config::WorkspacesFile,
-    worktree: &std::path::Path,
+    _worktree: &std::path::Path,
     task_id: &str,
     anchors: &[pb::RepoAdoptedTab],
 ) -> Result<std::collections::HashSet<String>, String> {
     use gitterm_core::remote::catalog::CATALOG_TAB_ID;
-    let worktree = worktree
-        .canonicalize()
-        .map_err(|error| format!("Resolve adopted worktree: {error}"))?;
     let mut attached = std::collections::HashSet::new();
     for anchor in anchors {
         let Some(tab) = file
@@ -1964,15 +1967,7 @@ fn attach_adopted_tabs(
         else {
             continue;
         };
-        let in_worktree = std::iter::once(&tab.dir)
-            .chain(tab.repo_dir.as_ref())
-            .any(|dir| {
-                std::path::Path::new(dir)
-                    .canonicalize()
-                    .is_ok_and(|dir| dir.starts_with(&worktree))
-            });
-        if !in_worktree
-            || tab.task_id.as_deref().is_some_and(|id| id != task_id)
+        if tab.task_id.as_deref().is_some_and(|id| id != task_id)
             || tab
                 .session_uid
                 .as_ref()
@@ -2188,10 +2183,12 @@ mod action_tests {
         std::os::unix::fs::symlink(&path, &alias).unwrap();
         let shared = WorktreeOperations::default();
         let other_workspace = shared.clone();
+        // RepoWorktrees delivers a host-resolved checkout path to both views.
+        let canonical = alias.canonicalize().unwrap();
         let adopting = shared.begin(&path).unwrap();
-        assert!(other_workspace.begin(&alias).is_err());
+        assert!(other_workspace.begin(&canonical).is_err());
         drop(adopting);
-        let _removing = other_workspace.begin(&alias).unwrap();
+        let _removing = other_workspace.begin(&canonical).unwrap();
         recheck_removal_ownership(
             &crate::data::TaskSource::iced(root.path()),
             root.path(),

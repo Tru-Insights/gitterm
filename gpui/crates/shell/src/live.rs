@@ -23,6 +23,7 @@ fn live_selection_path() -> Result<PathBuf> {
 /// The first move into Live, from Preview: the next launch starts Live,
 /// which activates handoff D. Never once the floor names D (the agent's
 /// floor then chooses Live, and this file is historical, I9).
+// STAGE9-FLOOR: First Live selection on a pre-floor agent.
 pub(crate) fn remember_first_live_source(source: &Path) -> Result<()> {
     if stage4_floor_names_desktop() {
         return Ok(());

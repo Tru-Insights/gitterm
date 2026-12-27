@@ -1420,18 +1420,27 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let live = chat::policy::is_live(cx);
+        let query = content::client::FolderQuery::for_app(cx);
         cx.spawn_in(window, async move |this, cx| {
+            // Live catalog mutations independently resolve and validate the picker path.
             let result = match picked {
-                Ok(Some(path)) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            workspace_config::local_folder(&path)
-                                .map(|resolved| Some(if live { path } else { resolved }))
-                        })
-                        .await
+                Ok(Some(path)) if !live => {
+                    async {
+                        let facts = query
+                            .map_err(anyhow::Error::msg)?
+                            .read(vec![path.clone()], None)
+                            .await
+                            .map_err(anyhow::Error::msg)?;
+                        let fact = facts
+                            .get(&path)
+                            .filter(|fact| fact.is_directory == Some(true));
+                        fact.and_then(|fact| fact.canonical_path.as_ref())
+                            .map(|path| Some(std::path::PathBuf::from(path)))
+                            .ok_or_else(|| anyhow::anyhow!("The selected folder is unavailable"))
+                    }
+                    .await
                 }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
+                result => result,
             };
             _ = this.update_in(cx, |this, window, cx| {
                 this.cover_sheet(this.new_work_sheet.is_some(), window, cx);
@@ -2388,14 +2397,9 @@ impl Shell {
             .then(|| self.session_working_directory(workspace, cx))
             .flatten();
         let previous = self.workspace(workspace).active_session;
-        let state = self
-            .workspaces
-            .iter_mut()
-            .find(|w| w.workspace.id == workspace)
-            .unwrap();
         let Some(cwd) = cwd
             .or(inherited)
-            .or_else(|| self.data.terminal_cwd(state.workspace.id, cx))
+            .or_else(|| self.data.terminal_cwd(workspace, cx))
         else {
             self.owner.update(cx, |owner, cx| {
                 owner.error =
@@ -2411,10 +2415,10 @@ impl Shell {
                 cx.try_global::<workspace_config::LiveWorkspaces>()
                     .and_then(|_| {
                         let owner = self.owner.read(cx);
-                        let saved = owner.iced_workspace(state.workspace.id)?;
+                        let saved = owner.iced_workspace(workspace)?;
                         self.owner
                             .read(cx)
-                            .iced_sessions(state.workspace.id)
+                            .iced_sessions(workspace)
                             .into_iter()
                             .zip(&saved.tabs)
                             .find(|(session, tab)| {
@@ -2423,11 +2427,11 @@ impl Shell {
                                         Some(PaneStart::Adopt { target, .. }) => {
                                             tab.session_uid.as_deref() == Some(&target.session_uid)
                                         }
-                                        _ => true,
+                                        _ => {
+                                            self.known_repo_path(Path::new(&tab.dir))
+                                                == self.known_repo_path(&cwd)
+                                        }
                                     }
-                                    && gitterm_core::workspace_config::RepoKey::local(Path::new(
-                                        &tab.dir,
-                                    )) == gitterm_core::workspace_config::RepoKey::local(&cwd)
                             })
                             .map(|(session, tab)| (session.id, tab.clone()))
                     })
@@ -2447,6 +2451,11 @@ impl Shell {
             .as_ref()
             .map(|(id, _)| *id)
             .unwrap_or_else(SessionId::allocate);
+        let state = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace.id == workspace)
+            .unwrap();
         let layout_seed = if placement == DockPlacement::Center && live {
             format!("{}:tab:{session_uid}", state.workspace.layout_key)
         } else {
@@ -3816,6 +3825,12 @@ impl Shell {
         .detach();
     }
 
+    fn known_repo_path<'a>(&'a self, path: &'a Path) -> &'a Path {
+        path.to_str()
+            .and_then(|configured| self.repo_paths.get(configured))
+            .map_or(path, PathBuf::as_path)
+    }
+
     fn watch_repo_paths(&mut self, cx: &mut Context<Self>) {
         let Some(paths) = cx
             .try_global::<workspace_config::LiveWorkspaces>()
@@ -4044,6 +4059,9 @@ impl Shell {
         let previous_roster = seed_roster.then(|| self.roster_facts.clone()).flatten();
         let previous_error = self.saved_facts_error.clone();
         let previous_roster_error = self.roster_facts_error.clone();
+        let repo_keys = cx
+            .try_global::<workspace_config::LiveWorkspaces>()
+            .and_then(|store| store.0.repo_keys());
         let connections = cx
             .try_global::<stage4_live::Stage4Live>()
             .filter(|live| live.has_connection_service())
@@ -4072,19 +4090,32 @@ impl Shell {
                                 });
                             let roster = if seed_roster {
                                 Some(saved_facts::RosterUpdate::Complete(
-                                    data::RosterFacts::from_store(&snapshot, store),
+                                    data::RosterFacts::from_store(
+                                        &snapshot,
+                                        store,
+                                        repo_keys.as_deref(),
+                                    ),
                                 ))
                             } else if let Some(Some(delta)) = durable {
                                 Some(
-                                    saved_facts::RosterDelta::prepare(&snapshot, store, delta)
-                                        .map_or_else(
-                                            || {
-                                                saved_facts::RosterUpdate::Complete(
-                                                    data::RosterFacts::from_store(&snapshot, store),
-                                                )
-                                            },
-                                            saved_facts::RosterUpdate::Delta,
-                                        ),
+                                    saved_facts::RosterDelta::prepare(
+                                        &snapshot,
+                                        store,
+                                        delta,
+                                        repo_keys.as_deref(),
+                                    )
+                                    .map_or_else(
+                                        || {
+                                            saved_facts::RosterUpdate::Complete(
+                                                data::RosterFacts::from_store(
+                                                    &snapshot,
+                                                    store,
+                                                    repo_keys.as_deref(),
+                                                ),
+                                            )
+                                        },
+                                        saved_facts::RosterUpdate::Delta,
+                                    ),
                                 )
                             } else {
                                 None
@@ -7338,8 +7369,7 @@ pub fn standalone_repo_review(
             "Repository review needs a Live agent. Use --live with an admitted checkout.".into(),
         );
     }
-    let checkout = std::fs::canonicalize(&path)
-        .map_err(|error| format!("Open checkout {}: {error}", path.display()))?;
+    let checkout = std::path::absolute(path).map_err(|error| format!("Open checkout: {error}"))?;
     let root = live_catalog_startup::live_agent_root().ok_or("Cannot resolve the agent root")?;
     let config = local_agent::agent_from_config_dir(&root)?;
     let agent = stage4_client::LocalAgent::read(&root).map_err(|error| error.to_string())?;
@@ -7365,11 +7395,12 @@ pub fn standalone_repo_review(
             .catalog_snapshot()
             .await
             .map_err(|error| error.to_string())?;
-        let checkout_string = checkout.to_string_lossy().into_owned();
         let admission = backend
-            .resolve_catalog_checkout(catalog.catalog_id, checkout_string.clone())
+            .resolve_catalog_checkout(catalog.catalog_id, checkout.to_string_lossy().into_owned())
             .await
             .map_err(|error| error.to_string())?;
+        let checkout_string = admission.cwd;
+        let checkout = std::path::PathBuf::from(&checkout_string);
         let scope = repo::Scope {
             backend,
             workspace_uid: admission.workspace_uid,
@@ -7587,6 +7618,7 @@ fn open_shell(
             let lifetime = lifetime::Lifetime::acquire(&roots)?;
             (settings, roots, lifetime, None, None, None, None)
         };
+    // STAGE9-FLOOR: Client writer lease.
     let preview = preview::PreviewContext::from_roots(roots)?;
     let writer = preview.writer();
     lifetime
@@ -10008,7 +10040,9 @@ impl Shell {
                         // The repo row's ▶ is an explicit Run, as in Iced (RunRepoCommand).
                         if let work_sidebar::WorkSidebarOutcome::RunRepoCommand { repo } = outcome {
                             shell.run_repo(
-                                gitterm_core::workspace_config::RepoKey::local(repo),
+                                gitterm_core::workspace_config::RepoKey::Local(
+                                    shell.known_repo_path(repo).to_owned(),
+                                ),
                                 window,
                                 cx,
                             );

@@ -39,12 +39,16 @@ use crate::harness::{HarnessCommand, HarnessEvent};
 pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
 use gitterm_core::remote::phone::agent_host::workspace_cwd;
 
+use super::protocol::v6::{FolderFactsRequest, FolderFactsResponse};
+
 #[cfg(target_os = "macos")]
 pub(super) mod artifacts;
 #[cfg(target_os = "macos")]
 mod content;
 #[cfg(target_os = "macos")]
 mod content_fd;
+mod folder_facts;
+#[cfg(target_os = "macos")]
 mod listeners;
 pub(super) mod maintenance;
 #[cfg(target_os = "macos")]
@@ -1733,6 +1737,7 @@ impl GitTermAgent for GitTermAgentService {
             .and_then(|pid| pid.to_str().ok())
             .and_then(|pid| pid.parse().ok());
         let local_owner = self.is_local(&request);
+        let folder_owner = self.is_content_owner(&request);
         // Desktop identity is advertised only where the proof ran.
         let proven = super::local_owner_server::owner_proof(&request).is_some();
         let desktop = self.desktop.clone().filter(|_| proven);
@@ -1771,6 +1776,9 @@ impl GitTermAgent for GitTermAgentService {
         };
 
         let mut capabilities = self.health_capabilities();
+        if folder_owner {
+            capabilities.push(gitterm_core::remote::content::FOLDER_FACTS_CAPABILITY.into());
+        }
         #[cfg(target_os = "macos")]
         if proven && self.preview_supervisor.is_some() && !request_is_relayed {
             capabilities.push(gitterm_core::remote::preview_chat::PREVIEW_AGENT_CAPABILITY.into());
@@ -2205,6 +2213,19 @@ impl GitTermAgent for GitTermAgentService {
                 "workspace content requires a host catalog",
             ))
         }
+    }
+
+    async fn folder_facts(
+        &self,
+        request: Request<FolderFactsRequest>,
+    ) -> Result<Response<FolderFactsResponse>, Status> {
+        if !self.is_content_owner(&request) {
+            return Err(Status::permission_denied("local owner required"));
+        }
+        folder_facts::read(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(Status::invalid_argument)
     }
 
     #[allow(clippy::result_large_err)]

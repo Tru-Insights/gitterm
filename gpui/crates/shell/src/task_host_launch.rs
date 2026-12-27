@@ -951,15 +951,6 @@ impl TaskHostOwner {
                 })
                 .collect(),
             concurrency_limit: settings.max_concurrent_local_tasks,
-            directories: self.host.store().as_ref().map_or_else(Vec::new, |store| {
-                store
-                    .tasks()
-                    .iter()
-                    .filter_map(|task| task.worktree.path.as_ref())
-                    .filter(|path| path.is_dir())
-                    .cloned()
-                    .collect()
-            }),
             ..Default::default()
         }
     }

@@ -27,6 +27,7 @@ fn setup<'a>(
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::theme::apply(true, None, cx);
+        cx.set_global(crate::content::client::FixtureFolders(root.into()));
     });
     let mut model = WorkspaceStatus::default();
     let workspace = model.add(root.to_path_buf(), Instant::now());
@@ -112,6 +113,11 @@ fn restored_session_all_folders_clears_panel_and_parent_stays_within_repo(cx: &m
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let fixture = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::content::client::FixtureFolders(
+            fixture.path().into(),
+        ))
+    });
     let home = fixture.path().join("work");
     let repo = fixture.path().join("example-repo");
     let config = fixture.path().join("config");
@@ -410,19 +416,16 @@ fn work_folders_keep_iced_repo_then_docs_order_without_duplicates() {
         first.display().to_string(),
     ];
     assert_eq!(
-        super::work_roots(&repos, docs.clone()),
+        super::work_roots(&repos, Some(docs.clone())),
         vec![first.clone(), second.clone(), docs.clone()]
     );
     let mut repos = repos;
     repos.push(docs.display().to_string());
     assert_eq!(
-        super::work_roots(&repos, docs.clone()),
+        super::work_roots(&repos, Some(docs.clone())),
         vec![first.clone(), second.clone(), docs]
     );
-    assert_eq!(
-        super::work_roots(&repos[..2], root.path().join("missing")),
-        vec![first, second]
-    );
+    assert_eq!(super::work_roots(&repos[..2], None), vec![first, second]);
 }
 
 #[gpui::test]

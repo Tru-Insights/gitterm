@@ -253,7 +253,11 @@ impl RepoSnapshot {
             #[cfg(test)]
             crate::typing_redraw_tests::REPO_KEY_RESOLVES
                 .set(crate::typing_redraw_tests::REPO_KEY_RESOLVES.get() + 1);
-            Some(std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir)))
+            #[cfg(test)]
+            let path = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+            #[cfg(not(test))]
+            let path = PathBuf::from(dir);
+            Some(path)
         })
         .expect("local repo resolver supplies fallback keys")
     }

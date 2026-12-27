@@ -3,6 +3,7 @@ fn golive19_start(
     cx: &mut TestAppContext,
 ) -> (Entity<TaskHostOwner>, TaskControlSender) {
     let (config, sender) = fixture.config();
+    cx.update(|cx| cx.set_global(crate::content::client::FixtureFolders(fixture.iced.parent().unwrap().into())));
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let desktop = gitterm_core::desktop_store::DesktopStore::with_lock(lock.clone()).unwrap();
     let services = Arc::new(
@@ -411,6 +412,11 @@ fn terminal_restore_has_no_desktop_git_discovery(cx: &mut TestAppContext) {
     let (host, _) = golive19_start(&fixture, cx);
     cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
     let (shell, vcx) = golive19_shell(&fixture, &host, cx);
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, cx| {
+        shell.active(cx).panes.values().any(|pane| {
+            pane.read(cx).session.as_ref().is_some_and(|target| target.session_uid == uid_nested)
+        })
+    }));
     shell.read_with(vcx, |shell, cx| {
         let state = shell.active(cx);
         for (uid, dir) in [

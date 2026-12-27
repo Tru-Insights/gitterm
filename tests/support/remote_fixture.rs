@@ -204,6 +204,12 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     ) -> Result<Response<ListDocumentsResponse>, Status> {
         Err(Status::unimplemented("fixture"))
     }
+    async fn folder_facts(
+        &self,
+        _: Request<FolderFactsRequest>,
+    ) -> Result<Response<FolderFactsResponse>, Status> {
+        Err(Status::unimplemented("folder facts"))
+    }
     async fn list_provider_config(
         &self,
         _: Request<ListProviderConfigRequest>,

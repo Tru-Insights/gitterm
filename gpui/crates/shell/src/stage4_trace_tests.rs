@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "stage8_client_audit.rs"]
+mod stage8;
+
 const CHILD: &str = "stage4_trace_tests::stage4_trace_child";
 const CHILD_MODE: &str = "GITTERM_STAGE4_AUDIT_CHILD";
 const QUIT_DOWN: &str = "quit with agent down";
@@ -299,6 +302,9 @@ fn run_audit(scenario: &str) -> Trace {
         fs::create_dir(dir).unwrap();
     }
     fs::write(roots.desktop.join("settings.json"), b"{}\n").unwrap();
+    if scenario == stage8::SCENARIO {
+        stage8::seed(&roots, root);
+    }
     let mut rows = vec![serde_json::json!({
         "name": "Audit checkout", "dir": roots.checkout, "tabs": [],
         "abbrev": "A", "color": "blue",
@@ -490,6 +496,10 @@ exec /usr/bin/git "$@"
         )
         .env("DYLD_INSERT_LIBRARIES", dylib)
         .env(CHILD_MODE, scenario)
+        .env(
+            "GITTERM_STAGE8_FAKE_ACTIVATION",
+            root.join("fake-activation"),
+        )
         .stderr(Stdio::from(fs::File::create(&output).unwrap()))
         .stdout(Stdio::null())
         .spawn()
@@ -522,6 +532,9 @@ exec /usr/bin/git "$@"
         "audit child {status}:\n{stderr}\nviolations:\n{}",
         trace.violations.join("\n")
     );
+    if scenario == stage8::SCENARIO {
+        stage8::assert_observed(&roots, root, &stderr);
+    }
     trace
 }
 
@@ -731,6 +744,10 @@ fn mount(roots: &Roots, startup: LiveStartup) -> (TestAppContext, gpui::WindowHa
     let marker = safe_mode::LaunchMarker::begin(roots.gpui.join("startup-launch")).unwrap();
     let window = cx.update(|cx| {
         gpui_kit::init(cx);
+        if std::env::var(CHILD_MODE).as_deref() == Ok(stage8::SCENARIO) {
+            // The shipped app always uses agent-backed terminal restore.
+            cx.set_global(crate::terminal_setup::ExerciseAgentShell);
+        }
         open_shell(
             Some(startup),
             Vec::new(),
@@ -776,6 +793,7 @@ fn stage4_trace_child() {
         matches!(
             scenario.as_str(),
             "audit"
+                | stage8::SCENARIO
                 | "outdated"
                 | "restore-settings-writer"
                 | "cold-live"
@@ -795,6 +813,12 @@ fn stage4_trace_child() {
     let fixture =
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
+    if scenario == stage8::SCENARIO {
+        stage8::exercise(&roots, &vault, &temporary);
+        drop(fixture);
+        phase("finished");
+        return;
+    }
     if scenario.starts_with("stage7-down") {
         stage7_down(
             &roots,

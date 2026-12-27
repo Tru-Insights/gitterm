@@ -722,7 +722,7 @@ impl Shell {
                         agent::recent_folders(
                             &backend,
                             crate::folder_picker::MAX_RECENT_FOLDERS,
-                            std::convert::identity,
+                            std::future::ready,
                         )
                         .await
                     }));
@@ -2875,6 +2875,66 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        if !self.live_chat_enabled(cx) {
+            return;
+        }
+        let check_local = !matches!(
+            self.remote_agent_location(saved),
+            Some(WorkspaceLocationConfig::RemoteAgent { .. }),
+        );
+        let paths: Vec<PathBuf> = saved
+            .tabs
+            .iter()
+            .filter(|tab| check_local && tab.startup_command.is_none())
+            .map(|tab| PathBuf::from(&tab.dir))
+            .collect();
+        if paths.is_empty() {
+            self.restore_remote_terminals_with_folders(
+                workspace,
+                saved,
+                &Default::default(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let query = crate::content::client::FolderQuery::for_app(cx);
+        let saved = saved.clone();
+        cx.spawn_in(window, async move |shell, cx| {
+            let folders = match query {
+                Ok(query) => query.read(paths, None).await.unwrap_or_default(),
+                Err(_) => Default::default(),
+            };
+            _ = shell.update_in(cx, |shell, window, cx| {
+                if shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(workspace)
+                    .is_some_and(|current| {
+                        current.tabs == saved.tabs && current.location == saved.location
+                    })
+                {
+                    shell.restore_remote_terminals_with_folders(
+                        workspace, &saved, &folders, window, cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn restore_remote_terminals_with_folders(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        folders: &std::collections::HashMap<
+            PathBuf,
+            gitterm_core::remote::protocol::v6::FolderFact,
+        >,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gitterm_core::remote::{config::WorkspaceLocationConfig, launch};
         if !self.live_chat_enabled(cx) {
             return;
@@ -2954,8 +3014,15 @@ impl Shell {
                 continue;
             }
             let saved_dir = PathBuf::from(&tab.dir);
-            let is_local_shell =
-                !remote_agent && tab.startup_command.is_none() && saved_dir.is_dir();
+            let is_local_shell = if !remote_agent && tab.startup_command.is_none() {
+                let Some(is_directory) = folders.get(&saved_dir).and_then(|fact| fact.is_directory)
+                else {
+                    continue;
+                };
+                is_directory
+            } else {
+                false
+            };
             let remote_display_cwd = || launch::attach_cwd(true, &saved_dir, dirs::home_dir());
             let result = if let Some((remote, id)) = catalog_session {
                 let terminal = crate::terminal_setup::remote_pty(
