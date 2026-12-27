@@ -9,7 +9,6 @@ use std::{
 
 const FIXTURE: &str = "GITTERM_STAGE8_CONTENT_FIXTURE";
 const UID: &str = "disposable-preview-workspace";
-const REQUIRE_OFFLINE_CONTROLS: &str = "GITTERM_STAGE8_ASSERT_OFFLINE_VIEWER";
 
 #[gpui::test]
 fn viewer_reads_through_agent(cx: &mut TestAppContext) {
@@ -77,23 +76,18 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 drop(agent);
-                if std::env::var_os(REQUIRE_OFFLINE_CONTROLS).is_some() {
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    while !start.is_file() && !finish.is_file() && Instant::now() < deadline {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !start.is_file() && !finish.is_file() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if start.is_file() && !finish.is_file() {
+                    fs::write(work.join("note.txt"), "read after owner recovery").unwrap();
+                    let _replacement =
+                        AgentFixture::restart_for_stage4_audit(&home, &source, root, &presentation);
+                    fs::write(root.join("replacement-ready"), []).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    while !finish.is_file() && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(10));
-                    }
-                    if start.is_file() && !finish.is_file() {
-                        let _replacement = AgentFixture::restart_for_stage4_audit(
-                            &home,
-                            &source,
-                            root,
-                            &presentation,
-                        );
-                        fs::write(root.join("replacement-ready"), []).unwrap();
-                        let deadline = Instant::now() + Duration::from_secs(12);
-                        while !finish.is_file() && Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
                     }
                 }
             });
@@ -298,51 +292,56 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    if std::env::var_os(REQUIRE_OFFLINE_CONTROLS).is_some() {
-        shell.update(cx, |shell, cx| {
-            shell.owner.update(cx, |owner, _| owner.error = None)
-        });
-        let control = cx
-            .debug_bounds("viewer-open-browser")
-            .expect("retained viewer action");
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| owner.error = None)
+    });
+    for selector in ["viewer-open-browser", "viewer-open-editor"] {
+        let control = cx.debug_bounds(selector).expect("retained viewer action");
         cx.simulate_click(control.center(), gpui::Modifiers::none());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut action_fired = false;
-        while Instant::now() < deadline {
-            cx.run_until_parked();
-            if shell.read_with(cx, |shell, cx| {
-                shell.owner.read(cx).error.as_deref() == Some(PREVIEW_NEEDS_AGENT)
-            }) {
-                action_fired = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        fs::write(root.join("restart-fixture-agent"), []).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while !root.join("replacement-ready").is_file() {
-            assert!(Instant::now() < deadline, "replacement owner did not start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut recovered = false;
-        while Instant::now() < deadline {
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.run_until_parked();
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            if shell.read_with(cx, |shell, cx| {
-                shell.content.read(cx).failure(&id).is_none()
-            }) {
-                recovered = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            !action_fired && recovered,
-            "offline browser action dispatched: {action_fired}; retained viewer recovered automatically: {recovered}"
-        );
     }
+    assert!(
+        cx.read(|cx| prepare_image_connection(cx).err().as_deref() == Some(PREVIEW_NEEDS_AGENT))
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut action_fired = false;
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        if shell.read_with(cx, |shell, cx| {
+            shell.owner.read(cx).error.as_deref() == Some(PREVIEW_NEEDS_AGENT)
+        }) {
+            action_fired = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(root.join("restart-fixture-agent"), []).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !root.join("replacement-ready").is_file() {
+        assert!(Instant::now() < deadline, "replacement owner did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        if shell.read_with(cx, |shell, cx| {
+            let content = shell.content.read(cx);
+            content.failure(&id).is_none()
+                && content
+                    .document(&id)
+                    .is_some_and(|document| document.text.contains("read after owner recovery"))
+        }) {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !action_fired && recovered,
+        "offline browser action dispatched: {action_fired}; retained viewer recovered automatically: {recovered}"
+    );
 }
 
 #[tokio::test]
@@ -1086,6 +1085,95 @@ async fn content_peer() -> (
         task_checkout: Some(("remote-task".into(), "/worktrees/checkout".into())),
     };
     (temp, job, source, requests)
+}
+
+#[gpui::test]
+fn remote_viewer_rechecks_only_the_selected_file_when_its_link_recovers(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_temp, _job, remote, requests) = runtime.block_on(content_peer());
+    let link = remote.content.as_ref().unwrap().clone();
+    cx.update(|cx| {
+        let health = crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx);
+        health.stopped(cx);
+    });
+    struct ViewerHarness;
+    impl gpui::Render for ViewerHarness {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::Empty
+        }
+    }
+    let (_, cx) = cx.add_window_view(|_, _| ViewerHarness);
+    let window_content =
+        cx.update(|window, cx| cx.new(|cx| crate::content::window::ContentWindow::new(window, cx)));
+    let wait = |cx: &mut gpui::VisualTestContext, condition: &dyn Fn(&App) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cx.read(condition) {
+            cx.executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline, "remote viewer did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let reads = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "ReadFile")
+            .count()
+    };
+    for (id, pane) in [("background", 1), ("visible", 2)] {
+        window_content.update_in(cx, |viewer, window, cx| {
+            viewer.open(
+                id.into(),
+                crate::content::window::ContentRequest {
+                    remote: Some(remote.clone()),
+                    local: None,
+                    root: "/worktrees/checkout".into(),
+                    relative: "example.txt".into(),
+                    workspace: 1,
+                    pane,
+                    dark: true,
+                },
+                window,
+                cx,
+            );
+            viewer.select(Some(id.into()), cx);
+        });
+        wait(cx, &|cx| window_content.read(cx).document(id).is_some());
+    }
+    assert_eq!(reads(), 2);
+    link.disconnect();
+    wait(cx, &|cx| {
+        window_content.read(cx).failure("visible") == Some(REMOTE_AGENT_DOWN)
+    });
+    assert!(cx.read(|cx| window_content.read(cx).failure("background").is_none()));
+    link.connect(&[content::CAPABILITY.into()]);
+    wait(cx, &|cx| {
+        window_content.read(cx).failure("visible").is_none()
+    });
+    assert_eq!(reads(), 3);
+    window_content.update(cx, |viewer, cx| {
+        viewer.select(Some("background".into()), cx)
+    });
+    wait(cx, &|_| reads() == 4);
+    assert!(cx.read(|cx| {
+        window_content
+            .read(cx)
+            .action_reason("background", cx)
+            .is_none()
+    }));
 }
 
 #[tokio::test]

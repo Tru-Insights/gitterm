@@ -1228,7 +1228,12 @@ async fn repo_join_conflicts_with_stale_desktop_edit_and_normal_retry_keeps_the_
     let home = base.join("desktop");
     let repo = folder(base, "repo");
     let presentation = folder(base, "presentation");
-    let document = json!({"active_workspace": 0, "workspaces": [row("work", &home, &["chat"])]});
+    let unanswered = base.join("unanswered-volume");
+    let document = json!({
+        "active_workspace": 0,
+        "workspaces": [row("work", &home, &["chat"])],
+        "repos": [{"dir": unanswered, "env": {"KEEP": "pending"}}],
+    });
     initialize(
         agent,
         Activation {
@@ -1278,6 +1283,8 @@ async fn repo_join_conflicts_with_stale_desktop_edit_and_normal_retry_keeps_the_
     .unwrap()
     .stage7_backend(None);
     let initial = backend.catalog_snapshot().await.unwrap();
+    let (resolution_permit, resolver_entered) =
+        super::super::repo_keys::pause_resolution(unanswered.clone());
     let desktop = DesktopStore::with_workspace_catalog(
         Arc::new(StateLock::acquire(&presentation).unwrap()),
         &home,
@@ -1286,6 +1293,20 @@ async fn repo_join_conflicts_with_stale_desktop_edit_and_normal_retry_keeps_the_
         None,
     )
     .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), resolver_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let published = desktop.latest_catalog().unwrap();
+    assert!(published
+        .repos
+        .iter()
+        .any(|repo| Path::new(&repo.dir) == unanswered && repo.env["KEEP"] == "pending"));
+    assert!(desktop
+        .repo_keys()
+        .unwrap()
+        .canonical_path(unanswered.to_str().unwrap())
+        .is_none());
     let (entered, started) = oneshot::channel();
     let (release, pending) = std::sync::mpsc::channel();
     let edit = |file: &mut gitterm_core::workspace_config::WorkspacesFile| {
@@ -1326,6 +1347,12 @@ async fn repo_join_conflicts_with_stale_desktop_edit_and_normal_retry_keeps_the_
         .unwrap();
     assert_eq!(saved.workspaces[0].name, "Updated");
     assert!(listed(&writer, "work", &repo));
+    assert!(desktop
+        .repo_keys()
+        .unwrap()
+        .canonical_path(unanswered.to_str().unwrap())
+        .is_none());
+    drop(resolution_permit);
     drop(desktop);
     server.abort();
     let _ = server.await;

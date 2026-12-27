@@ -267,6 +267,7 @@ pub struct BottomPanel {
     repo_picker_open: bool,
     quick_picker_open: bool,
     dragging: bool,
+    log_availability: Option<gpui::Task<()>>,
 }
 impl EventEmitter<Outcome> for BottomPanel {}
 impl BottomPanel {
@@ -277,6 +278,7 @@ impl BottomPanel {
             repo_picker_open: false,
             quick_picker_open: false,
             dragging: false,
+            log_availability: None,
         }
     }
 
@@ -290,7 +292,32 @@ impl BottomPanel {
         if self.input.quick_commands.is_empty() {
             self.quick_picker_open = false;
         }
+        self.watch_log_availability(cx);
         cx.notify();
+    }
+
+    pub(crate) fn watch_log_availability(&mut self, cx: &mut Context<Self>) {
+        if !self.input.visible() || !self.input.mirroring {
+            self.log_availability = None;
+        } else if self.log_availability.is_none()
+            && let Some((health, mut availability)) =
+                crate::local_agent::lifecycle::action_watch(cx)
+        {
+            self.log_availability = Some(cx.spawn(async move |panel, cx| {
+                let _health = health;
+                let mut reason = availability.borrow_and_update().reason.clone();
+                while availability.changed().await.is_ok() {
+                    let next = availability.borrow_and_update().reason.clone();
+                    if reason == next {
+                        continue;
+                    }
+                    reason = next;
+                    if panel.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     pub fn set_run_url(&mut self, tab: usize, key: &RepoKey, url: &str, cx: &mut Context<Self>) {
@@ -370,10 +397,13 @@ impl BottomPanel {
         }
         let selected = matches!(control.action, Action::Emit(Outcome::SelectTab { id }) if self.input.active == Some(id));
         let tab = matches!(control.action, Action::Emit(Outcome::SelectTab { .. }));
-        let disabled_reason = match control.action {
-            Action::RepoPending => Some("Repo settings are unavailable"),
+        let disabled_reason: Option<SharedString> = match control.action {
+            Action::RepoPending => Some("Repo settings are unavailable".into()),
             Action::Emit(Outcome::OpenTerminalLogs) if !self.input.mirroring => {
-                Some("Turn on Mirror to open terminal logs")
+                Some("Turn on Mirror to open terminal logs".into())
+            }
+            Action::Emit(Outcome::OpenTerminalLogs) => {
+                crate::local_agent::lifecycle::action_reason(cx).map(SharedString::from)
             }
             _ => None,
         };
@@ -414,10 +444,10 @@ impl BottomPanel {
             })
             .aria_label(hint)
             .when_some(disabled_reason, |s, hint| {
-                s.aria_description(hint)
+                s.aria_description(hint.clone())
                     .opacity(0.5)
                     .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
                     })
             })
             .when(tab, |s| s.aria_selected(selected))

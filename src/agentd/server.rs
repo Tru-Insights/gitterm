@@ -2236,7 +2236,21 @@ impl GitTermAgent for GitTermAgentService {
         if !self.is_content_owner(&request) {
             return Err(Status::permission_denied("local owner required"));
         }
-        folder_facts::read(request.into_inner())
+        let input = request.into_inner();
+        let guidelines = if input.guidelines_path.is_some() {
+            #[cfg(target_os = "macos")]
+            let settings = self
+                .stage4
+                .as_ref()
+                .and_then(|stage4| stage4.host.host_settings())
+                .map(|store| store.snapshot());
+            #[cfg(not(target_os = "macos"))]
+            let settings = None;
+            Some((self.workspace_config_root()?.to_path_buf(), settings))
+        } else {
+            None
+        };
+        folder_facts::read(input, guidelines)
             .await
             .map(Response::new)
             .map_err(Status::invalid_argument)

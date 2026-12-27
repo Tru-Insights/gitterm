@@ -405,11 +405,13 @@ impl Shell {
             owner.set_notifications_enabled(settings.notifications.needs_you, cx);
             owner.watch_notification_setting(cx);
         });
-        let bottom = cx.new(|_| {
-            bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
+        let bottom = cx.new(|cx| {
+            let mut bottom = bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
                 settings,
                 client_height,
-            ))
+            ));
+            bottom.watch_log_availability(cx);
+            bottom
         });
         let usage_input = usage::UsageInput {
             limits_unavailable: matches!(
@@ -488,13 +490,15 @@ impl Shell {
                     .expect("shell owns pane until window closes"),
             )
         });
-        let mut subscriptions = vec![cx.observe(&content, |this, _, cx| {
-            for state in &this.workspaces {
-                for pane in state.panes.values() {
-                    if matches!(pane.read(cx).content, pane::PaneContent::Content(_)) {
-                        pane.update(cx, |_, cx| cx.notify());
-                    }
-                }
+        let mut subscriptions = vec![cx.observe(&content, |this, content, cx| {
+            if let Some(id) = &content.read(cx).selected
+                && let Some(pane) = this
+                    .registry
+                    .borrow()
+                    .get(id)
+                    .and_then(|pane| pane.upgrade())
+            {
+                pane.update(cx, |_, cx| cx.notify());
             }
             cx.notify();
         })];

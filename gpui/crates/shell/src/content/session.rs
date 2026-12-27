@@ -773,11 +773,9 @@ impl Shell {
         let Some(root) = root else {
             return;
         };
-        let local = remote.is_none().then(|| {
-            let agent = super::client::OwnerAgent::for_app(cx)?;
-            let target = self.viewer_target(event.workspace, &event.path, cx)?;
-            Ok((agent, target))
-        });
+        let local = remote
+            .is_none()
+            .then(|| self.viewer_target(event.workspace, &event.path, cx));
         #[cfg(test)]
         let local = if cx
             .try_global::<crate::local_agent::lifecycle::HealthHub>()
@@ -918,6 +916,12 @@ impl Shell {
         let is_review = review.is_some();
         let local_source = self.local && self.data.terminal_cwd(workspace, cx).is_some();
         let source = visit.and_then(|visit| self.content.read(cx).source(&visit.pane));
+        let browser_disabled =
+            visit.and_then(|visit| self.content.read(cx).action_reason(&visit.pane, cx));
+        let editor_disabled = browser_disabled.clone().or_else(|| {
+            (!local_source)
+                .then(|| std::sync::Arc::from("Open an editor on the file’s owning Mac."))
+        });
         let page = visit.and_then(|visit| {
             let content = self.content.read(cx);
             content
@@ -1004,11 +1008,16 @@ impl Shell {
                                     .debug_selector(|| "viewer-open-editor".into())
                                     .ghost()
                                     .label("Open in editor")
-                                    .tooltip(format!(
-                                        "Open in {}",
-                                        gitterm_core::editor::display_name(&self.editor)
+                                    .tooltip(editor_disabled.as_ref().map_or_else(
+                                        || {
+                                            format!(
+                                                "Open in {}",
+                                                gitterm_core::editor::display_name(&self.editor)
+                                            )
+                                        },
+                                        ToString::to_string,
                                     ))
-                                    .disabled(!local_source)
+                                    .disabled(editor_disabled.is_some())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_editor(
                                             super::actions::OpenEditor::configured(
@@ -1043,6 +1052,10 @@ impl Shell {
                                         "View in Browser"
                                     } else {
                                         "Open in Browser"
+                                    })
+                                    .disabled(browser_disabled.is_some())
+                                    .when_some(browser_disabled, |button, reason| {
+                                        button.tooltip(reason.to_string())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_viewer_in_browser(

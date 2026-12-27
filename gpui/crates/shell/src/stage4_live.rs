@@ -66,17 +66,47 @@ pub(crate) fn save_chat_pick(
 pub(crate) fn save_guidelines_edit(
     cx: &gpui::App,
     edit: &gitterm_core::workspace_settings::Edit,
+    facts: Option<&pb::FolderGuidelines>,
 ) -> Option<SettingsSave> {
     use gitterm_core::workspace_settings::Edit;
     let live = cx.try_global::<Stage4Live>()?;
-    let change: Box<dyn FnOnce(&mut GuidelinesSettings)> = match edit.clone() {
-        Edit::GuidelinesEnabled(on) => Box::new(move |settings| settings.enabled = on),
-        Edit::GuidelinesRepo { repo, enabled } => {
-            Box::new(move |settings| settings.set_repo_off(&repo, !enabled))
+    if !matches!(
+        edit,
+        Edit::GuidelinesEnabled(_) | Edit::GuidelinesRepo { .. }
+    ) {
+        return None;
+    }
+    let edit = edit.clone();
+    let facts = facts.cloned();
+    let save = live.edit_guidelines(move |settings, revision| {
+        match edit {
+            Edit::GuidelinesEnabled(on) => settings.enabled = on,
+            Edit::GuidelinesRepo { repo, enabled } => {
+                let facts = facts
+                    .filter(|facts| repo == Path::new(&facts.repo_path))
+                    .ok_or("Loading guidelines for this repo…")?;
+                #[cfg(not(test))]
+                if facts.settings_revision.is_none() {
+                    return Err(gitterm_core::remote::content::UPDATE_AGENT.into());
+                }
+                if facts
+                    .settings_revision
+                    .is_some_and(|expected| expected != revision)
+                {
+                    return Err("The settings changed elsewhere; reopen them and try again.".into());
+                }
+                if enabled {
+                    settings
+                        .off_repos
+                        .retain(|entry| !facts.exclusions.contains(entry));
+                } else if !facts.off {
+                    settings.off_repos.push(facts.repo_path);
+                }
+            }
+            _ => unreachable!(),
         }
-        _ => return None,
-    };
-    let save = live.edit_guidelines(change);
+        Ok(())
+    });
     let handle = live.0.runtime.handle().clone();
     Some(Box::new(move || handle.block_on(save)))
 }
@@ -899,22 +929,21 @@ impl Stage4Live {
     }
 
     /// Replace the `guidelines` group (S13).
-    pub(crate) fn edit_guidelines(
+    fn edit_guidelines(
         &self,
-        edit: impl FnOnce(&mut GuidelinesSettings),
+        edit: impl FnOnce(&mut GuidelinesSettings, u64) -> Result<(), String>,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
         let (value, revision) = {
             let snapshot = self.0.snapshot.lock().expect("stage 4 snapshot poisoned");
             let mut next = snapshot.guidelines.clone();
-            edit(&mut next);
-            (
-                serde_json::to_value(next).map_err(|error| error.to_string()),
-                snapshot
-                    .group_revisions
-                    .get(GUIDELINES_GROUP)
-                    .copied()
-                    .unwrap_or(0),
-            )
+            let revision = snapshot
+                .group_revisions
+                .get(GUIDELINES_GROUP)
+                .copied()
+                .unwrap_or(0);
+            let value = edit(&mut next, revision)
+                .and_then(|()| serde_json::to_value(next).map_err(|error| error.to_string()));
+            (value, revision)
         };
         let live = self.clone();
         async move {

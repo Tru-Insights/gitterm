@@ -83,6 +83,9 @@ impl Shell {
         if !self.local || self.data.terminal_cwd(workspace, cx).is_none() {
             return;
         }
+        if crate::local_agent::lifecycle::action_reason(cx).is_some() {
+            return;
+        }
         #[cfg(test)]
         if cx
             .try_global::<crate::local_agent::lifecycle::HealthHub>()
@@ -185,8 +188,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use super::client::{self, OwnerAgent};
+        let content = self.content.read(cx);
+        if content
+            .selected
+            .as_ref()
+            .is_some_and(|id| content.action_reason(id, cx).is_some())
+        {
+            return;
+        }
         let agent = OwnerAgent::for_app(cx);
-        let page = self.content.read(cx).browser_content(&root, &relative);
+        let page = content.browser_content(&root, &relative);
         let runtime = cx
             .try_global::<crate::local_agent::lifecycle::HealthHub>()
             .map(|health| health.owner_transport().0);

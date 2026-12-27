@@ -62,6 +62,7 @@ pub struct SheetModel {
     pub guidelines_workspace: bool,
     /// The active tab's repo and whether the guidelines are on for it.
     pub guidelines_repo: Option<(String, bool)>,
+    guidelines_path: Option<std::path::PathBuf>,
     pub chrome: bool,
     pub decisions: String,
     pub decisions_choices: Vec<(Option<String>, String)>,
@@ -117,14 +118,10 @@ impl SheetModel {
             ws.location,
             None | Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. })
         ) && !ws.is_legacy_remote();
-        let guidelines_repo = local
+        let guidelines_path = local
             .then(|| {
                 let tab = current_tab?;
-                let repo = gitterm_core::guidelines::repo_key(Path::new(
-                    tab.repo_dir.as_deref().unwrap_or(&tab.dir),
-                ));
-                let off = guidelines.repo_is_off(&repo);
-                Some((repo.display().to_string(), !off))
+                Some(tab.repo_dir.as_deref().unwrap_or(&tab.dir).into())
             })
             .flatten();
         Self {
@@ -134,7 +131,8 @@ impl SheetModel {
             env,
             guidelines_enabled: guidelines.enabled,
             guidelines_workspace: !ws.guidelines_off,
-            guidelines_repo,
+            guidelines_repo: None,
+            guidelines_path,
             chrome: ws.claude_in_chrome,
             decisions: decisions_label(ws),
             decisions_choices: {
@@ -219,6 +217,8 @@ impl SelectItem for DecisionsChoice {
 pub struct WorkspaceSettingsSheet {
     pub(crate) workspace_id: Option<crate::WorkspaceId>,
     model: SheetModel,
+    guidelines_facts: Option<gitterm_core::remote::protocol::v6::FolderGuidelines>,
+    guidelines_task: Option<gpui::Task<()>>,
     focus: FocusHandle,
     key: Entity<InputState>,
     value: Entity<InputState>,
@@ -300,6 +300,8 @@ impl WorkspaceSettingsSheet {
         Self {
             workspace_id: None,
             model,
+            guidelines_facts: None,
+            guidelines_task: None,
             focus,
             key,
             value,
@@ -316,6 +318,63 @@ impl WorkspaceSettingsSheet {
             agent_health,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn read_repo_guidelines(&mut self, cx: &mut Context<Self>) {
+        self.guidelines_facts = None;
+        self.guidelines_task = None;
+        self.model.guidelines_repo = None;
+        let Some(path) = self.model.guidelines_path.clone() else {
+            return;
+        };
+        #[cfg(test)]
+        if cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .is_none()
+        {
+            if let Some(source) = cx
+                .try_global::<crate::workspace_config::LiveWorkspaces>()
+                .map(|live| live.0.root())
+            {
+                let settings = gitterm_core::guidelines::load_settings(source);
+                let key = gitterm_core::guidelines::repo_key(&path);
+                let exclusions = settings
+                    .off_repos
+                    .into_iter()
+                    .filter(|dir| {
+                        key.starts_with(gitterm_core::guidelines::repo_key(Path::new(dir)))
+                    })
+                    .collect::<Vec<_>>();
+                self.accept_repo_guidelines(gitterm_core::remote::protocol::v6::FolderGuidelines {
+                    repo_path: key.display().to_string(),
+                    off: !exclusions.is_empty(),
+                    exclusions,
+                    settings_revision: None,
+                });
+            } else {
+                self.model.guidelines_repo = Some((path.display().to_string(), true));
+            }
+            return;
+        }
+        let Ok(query) = crate::content::client::FolderQuery::for_app(cx) else {
+            return;
+        };
+        self.guidelines_task = Some(cx.spawn(async move |sheet, cx| {
+            if let Ok(Some(facts)) = query.repo_guidelines(path).await {
+                _ = sheet.update(cx, |sheet, cx| {
+                    sheet.accept_repo_guidelines(facts);
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn accept_repo_guidelines(
+        &mut self,
+        facts: gitterm_core::remote::protocol::v6::FolderGuidelines,
+    ) {
+        self.model.guidelines_repo = Some((facts.repo_path.clone(), !facts.off));
+        self.guidelines_facts = Some(facts);
     }
 
     fn ranking_placeholder(status: Option<bool>) -> &'static str {
@@ -750,6 +809,13 @@ impl Render for WorkspaceSettingsSheet {
                 },
                 cx,
             ));
+        } else if model.guidelines_path.is_some() {
+            guidelines = guidelines.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child("Loading guidelines for this repo…"),
+            );
         }
 
         let chrome = div()
@@ -1081,6 +1147,7 @@ impl crate::Shell {
             sheet.save_pending = self.owner.read(cx).workspace_save_pending;
             sheet.ranking_executor = ranking_executor;
             sheet.read_ranking_status(window, cx);
+            sheet.read_repo_guidelines(cx);
             sheet
         });
         self.settings_subscription = Some(cx.subscribe_in(
@@ -1127,7 +1194,13 @@ impl crate::Shell {
         }
         // Stage 4: the guidelines switches are the agent's `guidelines`
         // group; there is no local writer for them.
-        let guidelines = crate::stage4_live::save_guidelines_edit(cx, &edit);
+        let guidelines = crate::stage4_live::save_guidelines_edit(
+            cx,
+            &edit,
+            self.settings_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.read(cx).guidelines_facts.as_ref()),
+        );
         if guidelines.is_none()
             && matches!(
                 edit,
@@ -1202,6 +1275,7 @@ impl crate::Shell {
                                         select.set_selected_value(&selected, window, cx);
                                     });
                                     sheet.model = model;
+                                    sheet.read_repo_guidelines(cx);
                                 }
                                 if let Some((key, value)) = &draft
                                     && sheet.key.read(cx).value().as_ref() == key
@@ -1377,6 +1451,7 @@ fn render_ranking_settings_offscreen() {
                         guidelines_enabled: true,
                         guidelines_workspace: true,
                         guidelines_repo: None,
+                        guidelines_path: None,
                         chrome: false,
                         decisions: "None".into(),
                         decisions_choices: vec![(None, "None".into())],

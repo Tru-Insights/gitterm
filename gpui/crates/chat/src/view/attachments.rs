@@ -355,10 +355,18 @@ impl ChatView {
             .try_global::<ImagePreparation>()
             .ok_or_else(|| "Preview needs the GitTerm agent. Start it from GitTerm.".to_owned())
             .and_then(|preparation| (preparation.0)(cx));
+        let connect = match connect {
+            Ok(connect) => connect,
+            Err(reason) => {
+                self.image_queue.clear();
+                self.set_status_error(reason, cx);
+                return;
+            }
+        };
         let renderer = cx.svg_renderer();
         self.preparing_image = Some(cx.spawn(async move |this, cx| {
             let result = async {
-                let upload = connect?.await?;
+                let upload = connect.await?;
                 let decode = renderer.clone();
                 let raster = cx
                     .background_executor()

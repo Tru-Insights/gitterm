@@ -551,6 +551,7 @@ fn a_receipt_uses_a_queued_watch_delta_before_requesting_a_snapshot() {
         device_views: None,
         catalog_updates: None,
         published_workspaces: None,
+        repo_keys: None,
     };
     send.send(Ok(CatalogWatchEvent {
         event: Some(catalog_watch_event::Event::DeltaJson(

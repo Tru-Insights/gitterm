@@ -659,6 +659,7 @@ async fn connected(
     // The agent answers a repeated id with the finished receipt, so each click needs its own.
     let mut click_id = uuid::Uuid::new_v4().to_string();
     let mut request_error = None;
+    let mut content_epoch = None;
     loop {
         if !matches!(
             *connection.socket.borrow_and_update(),
@@ -730,6 +731,29 @@ async fn connected(
         };
         if let Some(reason) = request_error.as_ref() {
             row = row.detail(reason);
+        }
+        let accepting = connection.health.as_ref().is_none_or(|health| {
+            matches!(
+                health.state(),
+                pb::LifecycleState::Ready | pb::LifecycleState::UpdatePending
+            )
+        });
+        if accepting {
+            use super::row::ContentActions;
+            row.content_actions = if !needs_protocol_update
+                && ["content_v1", "artifacts_v1", "logs_v1"]
+                    .into_iter()
+                    .all(|name| capability(&connection.hello, name))
+            {
+                ContentActions::Available(
+                    *content_epoch
+                        .get_or_insert_with(|| super::ActionAvailability::new(None).generation),
+                )
+            } else {
+                ContentActions::UpdateAgent
+            };
+        } else {
+            content_epoch = None;
         }
         let allowed: Vec<_> = row
             .actions

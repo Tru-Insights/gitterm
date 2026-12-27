@@ -39,6 +39,51 @@ pub(crate) enum Mode {
     Preview,
 }
 
+/// Readiness for content actions, independent of the health row's activity counters.
+#[derive(Clone)]
+pub(crate) struct ActionAvailability {
+    pub(crate) reason: Option<Arc<str>>,
+    pub(crate) generation: u64,
+}
+
+impl ActionAvailability {
+    pub(crate) fn new(reason: Option<&str>) -> Self {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            reason: reason.map(Arc::from),
+            generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn publish(tx: &watch::Sender<Self>, reason: Option<&str>) {
+        tx.send_if_modified(|previous| {
+            if previous.reason.as_deref() == reason {
+                return false;
+            }
+            *previous = Self::new(reason);
+            true
+        });
+    }
+}
+
+pub(crate) fn action_watch(
+    cx: &mut App,
+) -> Option<(Entity<AgentHealth>, watch::Receiver<ActionAvailability>)> {
+    cx.try_global::<HealthHub>()?;
+    let health = cx.update_global::<HealthHub, _>(HealthHub::health);
+    let states = health.read(cx).availability.subscribe();
+    Some((health, states))
+}
+
+pub(crate) fn action_reason(cx: &App) -> Option<Arc<str>> {
+    action_availability(cx)?.reason
+}
+
+pub(crate) fn action_availability(cx: &App) -> Option<ActionAvailability> {
+    let health = cx.try_global::<HealthHub>()?.shared.as_ref()?.upgrade()?;
+    Some(health.read(cx).availability.borrow().clone())
+}
+
 pub(crate) struct HealthHub {
     runtime: tokio::runtime::Handle,
     mode: Mode,
@@ -115,8 +160,9 @@ impl HealthHub {
     }
 }
 
-struct AgentHealth {
+pub(crate) struct AgentHealth {
     row: Row,
+    availability: watch::Sender<ActionAvailability>,
     mode: watch::Sender<Mode>,
     commands: mpsc::Sender<connection::Command>,
     worker: tokio::task::JoinHandle<()>,
@@ -134,6 +180,7 @@ impl AgentHealth {
         let (mode, modes) = watch::channel(mode);
         let (commands, requests) = mpsc::channel(1);
         let row = Row::connecting();
+        let availability = watch::channel(ActionAvailability::new(row.action_reason())).0;
         let (publish, mut rows) = watch::channel(row.clone());
         let worker = runtime.spawn(connection::run(package, owner, modes, requests, publish));
         let updates = cx.spawn(async move |entity, cx| {
@@ -142,6 +189,13 @@ impl AgentHealth {
                 if entity
                     .update(cx, |entity, cx| {
                         if entity.row != row {
+                            if entity.row.content_actions != row.content_actions
+                                || entity.row.action_reason() != row.action_reason()
+                            {
+                                entity
+                                    .availability
+                                    .send_replace(ActionAvailability::new(row.action_reason()));
+                            }
                             entity.row = row;
                             cx.notify();
                         }
@@ -154,6 +208,7 @@ impl AgentHealth {
         });
         Self {
             row,
+            availability,
             mode,
             commands,
             worker,
@@ -348,6 +403,10 @@ impl HealthFixture {
             let (commands, _) = mpsc::channel(1);
             AgentHealth {
                 row: Row::connecting(),
+                availability: watch::channel(ActionAvailability::new(
+                    Row::connecting().action_reason(),
+                ))
+                .0,
                 mode,
                 commands,
                 worker: runtime.spawn(async {}),
@@ -363,6 +422,7 @@ impl HealthFixture {
 
     fn change(&self, row: Row, cx: &mut App) {
         self.0.update(cx, |health, cx| {
+            ActionAvailability::publish(&health.availability, row.action_reason());
             health.row = row;
             cx.notify();
         });
@@ -370,27 +430,26 @@ impl HealthFixture {
 
     pub(crate) fn ready(&self, version: String, terminals: u64, cx: &mut App) {
         use gitterm_core::remote::protocol::v6 as pb;
-        self.change(
-            row::Environment {
-                root: Default::default(),
-                installation: None,
-                app: None,
-                build: None,
-            }
-            .health(
-                Mode::Live,
-                &pb::AgentHealth {
-                    state: pb::LifecycleState::Ready.into(),
-                    agent_version: version,
-                    activity: Some(pb::AgentActivity {
-                        terminals,
-                        ..Default::default()
-                    }),
+        let mut ready = row::Environment {
+            root: Default::default(),
+            installation: None,
+            app: None,
+            build: None,
+        }
+        .health(
+            Mode::Live,
+            &pb::AgentHealth {
+                state: pb::LifecycleState::Ready.into(),
+                agent_version: version,
+                activity: Some(pb::AgentActivity {
+                    terminals,
                     ..Default::default()
-                },
-            ),
-            cx,
+                }),
+                ..Default::default()
+            },
         );
+        ready.content_actions = row::ContentActions::Available(1);
+        self.change(ready, cx);
     }
 
     pub(crate) fn stopped(&self, cx: &mut App) {

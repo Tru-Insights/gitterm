@@ -708,7 +708,6 @@ const OTHER_FOLDERS: &[Exception] = &[
     ("crates/shell/src/work_sidebar.rs", "confirm_model", "row.entry.key()", "pull request identity"),
     ("crates/shell/src/lib.rs", "guard_app_shortcut", "key.key()", "keyboard binding"),
     ("crates/shell/src/lib.rs", "bottom_repos", "self.task_directories.repo_key(&dir)", "task projection uses its already published checkout identity"),
-    ("crates/shell/src/workspace_settings_sheet.rs", "read_catalog", "gitterm_core::guidelines::repo_key(Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir),))", "legacy guidelines settings use the main checkout of linked worktrees; the repo key feed carries checkout identity only"),
     ("crates/review/src/fixture.rs", "load", "dir.canonicalize()", "Explicit review fixture directory"),
     ("crates/review/src/fixture.rs", "load", "root.join(relative).canonicalize()", "Keep review fixture patches inside the supplied fixture directory"),
     ("crates/shell/src/task_host_preview.rs", "task_link", "metadata.is_file()", "scratch task endpoint token is a regular file"),
@@ -976,6 +975,26 @@ fn gpui_writes_no_artifacts() {
 #[test]
 fn gpui_workspace_folder_probes_are_listed() {
     assert_clean(check(Effect::Folder, OTHER_FOLDERS));
+}
+
+#[test]
+fn desktop_store_catalog_consumes_published_repo_keys() {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/gitterm-core/src/desktop_store.rs"),
+    )
+    .unwrap();
+    let inspection = inspect(&source);
+    let production = compact(&inspection.production.code(&source));
+    for probe in [
+        ".normalize_repos(",
+        "RepoKey::local(",
+        "RepoKey::of_config(",
+    ] {
+        assert!(
+            !production.contains(probe),
+            "desktop store folder probe: {probe}"
+        );
+    }
 }
 
 #[test]

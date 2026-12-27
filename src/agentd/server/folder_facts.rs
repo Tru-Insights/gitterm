@@ -4,13 +4,16 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
-use gitterm_core::remote::content::MAX_FOLDER_FACT_PATHS;
+use gitterm_core::{guidelines, remote::content::MAX_FOLDER_FACT_PATHS, stage4_settings};
 
-use super::super::protocol::v6::{FolderFact, FolderFactsRequest, FolderFactsResponse};
+use super::super::{
+    protocol::v6::{FolderFact, FolderFactsRequest, FolderFactsResponse, FolderGuidelines},
+    stage4::host_settings::HostSnapshot,
+};
 
 /// When each running check of a path started.
 static OUTSTANDING: LazyLock<Mutex<HashMap<PathBuf, Vec<Instant>>>> =
@@ -51,7 +54,10 @@ impl Drop for Reservation {
     }
 }
 
-pub(super) async fn read(input: FolderFactsRequest) -> Result<FolderFactsResponse, &'static str> {
+pub(super) async fn read(
+    input: FolderFactsRequest,
+    guidelines: Option<(PathBuf, Option<Arc<HostSnapshot>>)>,
+) -> Result<FolderFactsResponse, &'static str> {
     if input.paths.len() > MAX_FOLDER_FACT_PATHS
         || input
             .paths
@@ -61,18 +67,33 @@ pub(super) async fn read(input: FolderFactsRequest) -> Result<FolderFactsRespons
             .list_entries
             .as_ref()
             .is_some_and(|path| !input.paths.contains(path))
+        || input
+            .guidelines_path
+            .as_ref()
+            .is_some_and(|path| !input.paths.contains(path))
     {
         return Err("Folder facts require up to 256 absolute paths");
     }
     let rows = futures_util::future::join_all(input.paths.into_iter().map(|path| {
         let list = input.list_entries.as_ref() == Some(&path);
+        let guidelines = (input.guidelines_path.as_ref() == Some(&path))
+            .then(|| guidelines.clone())
+            .flatten();
         async move {
             let Some(reservation) = Reservation::acquire(PathBuf::from(path)) else {
                 return FolderFact::default();
             };
             let result = tokio::time::timeout(
                 DEADLINE,
-                tokio::task::spawn_blocking(move || inspect(&reservation.0, list)),
+                tokio::task::spawn_blocking(move || {
+                    let mut row = inspect(&reservation.0, list);
+                    if let (Some(path), Some((root, settings))) = (&row.canonical_path, guidelines)
+                    {
+                        row.guidelines =
+                            repo_guidelines(Path::new(path), &root, settings.as_deref());
+                    }
+                    row
+                }),
             )
             .await;
             match result {
@@ -83,6 +104,38 @@ pub(super) async fn read(input: FolderFactsRequest) -> Result<FolderFactsRespons
     }))
     .await;
     Ok(FolderFactsResponse { rows })
+}
+
+fn repo_guidelines(
+    path: &Path,
+    root: &Path,
+    settings: Option<&HostSnapshot>,
+) -> Option<FolderGuidelines> {
+    let key = guidelines::repo_key(path);
+    let legacy;
+    let (settings, settings_revision) = if let Some(settings) = settings {
+        let revision = settings
+            .groups
+            .iter()
+            .find(|group| group.name == stage4_settings::GUIDELINES_GROUP)
+            .map_or(0, |group| group.revision);
+        (&settings.guidelines, Some(revision))
+    } else {
+        legacy = guidelines::load_settings(root);
+        (&legacy, None)
+    };
+    let exclusions = settings
+        .off_repos
+        .iter()
+        .filter(|entry| key.starts_with(guidelines::repo_key(Path::new(entry))))
+        .cloned()
+        .collect::<Vec<_>>();
+    Some(FolderGuidelines {
+        repo_path: key.to_str()?.to_owned(),
+        off: !exclusions.is_empty(),
+        exclusions,
+        settings_revision,
+    })
 }
 
 fn inspect(path: &Path, list: bool) -> FolderFact {
@@ -161,6 +214,52 @@ mod tests {
     use crate::agentd::server::{GitTermAgentService, LegacyContentOwner};
 
     #[tokio::test]
+    async fn repo_guidelines_facts_fold_linked_worktrees_and_preserve_exclusion_spelling() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let common = root.join("main/.git");
+        let metadata = common.join("worktrees/linked");
+        let linked = root.join("linked");
+        fs::create_dir_all(&metadata).unwrap();
+        fs::create_dir(&linked).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", metadata.display()),
+        )
+        .unwrap();
+        fs::write(metadata.join("commondir"), "../..\n").unwrap();
+        let exclusion = linked.display().to_string();
+        guidelines::save_settings(
+            &root,
+            &guidelines::GuidelinesSettings {
+                enabled: true,
+                off_repos: vec![exclusion.clone()],
+            },
+        )
+        .unwrap();
+        let path = linked.display().to_string();
+        let mut request = tonic::Request::new(FolderFactsRequest {
+            paths: vec![path.clone(), root.join("missing").display().to_string()],
+            guidelines_path: Some(path),
+            ..Default::default()
+        });
+        request.extensions_mut().insert(LegacyContentOwner);
+        let service =
+            GitTermAgentService::new("test".into()).with_workspace_config_root(root.clone());
+        let rows = service
+            .folder_facts(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .rows;
+        let facts = rows[0].guidelines.as_ref().unwrap();
+        assert_eq!(Path::new(&facts.repo_path), root.join("main"));
+        assert!(facts.off);
+        assert_eq!(facts.exclusions, [exclusion]);
+        assert!(rows[1].guidelines.is_none());
+    }
+
+    #[tokio::test]
     async fn folder_facts_are_owner_only_and_return_unknown_for_a_stuck_path() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -177,6 +276,7 @@ mod tests {
                 .map(|path| path.to_str().unwrap().to_owned())
                 .collect(),
             list_entries: Some(root.to_str().unwrap().to_owned()),
+            guidelines_path: None,
         };
         let denied = service
             .folder_facts(tonic::Request::new(request.clone()))

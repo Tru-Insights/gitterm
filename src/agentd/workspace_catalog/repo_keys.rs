@@ -17,6 +17,37 @@ use crate::agentd::{
 
 pub(super) type Frames = mpsc::Receiver<io::Result<CatalogRepoKeys>>;
 
+#[cfg(test)]
+struct PausedResolution {
+    path: PathBuf,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static PAUSED_RESOLUTION: Mutex<Option<PausedResolution>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn pause_resolution(
+    path: PathBuf,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (permit, release) = std::sync::mpsc::channel();
+    assert!(PAUSED_RESOLUTION
+        .lock()
+        .unwrap()
+        .replace(PausedResolution {
+            path,
+            entered,
+            release
+        })
+        .is_none());
+    (permit, started)
+}
+
 pub(super) struct Feed {
     input: Arc<Mutex<Input>>,
     wake: vnode_watch::Wake,
@@ -243,6 +274,24 @@ impl Aliases {
     }
 
     fn resolve(&mut self, path: &str, watch: &mut Watch) -> io::Result<Option<CatalogRepoKey>> {
+        #[cfg(test)]
+        {
+            let pause = {
+                let mut current = PAUSED_RESOLUTION.lock().unwrap();
+                if current
+                    .as_ref()
+                    .is_some_and(|pause| pause.path == Path::new(path))
+                {
+                    current.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pause) = pause {
+                let _ = pause.entered.send(());
+                let _ = pause.release.recv();
+            }
+        }
         let previous = self.unbind(path, watch);
         for _ in 0..4 {
             let deps = entries(Path::new(path));

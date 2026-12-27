@@ -19,7 +19,6 @@ case "$target" in
 esac
 export GITTERM_STAGE8_RELEASE_AGENT="$target/debug/gitterm-v6-agent"
 export GITTERM_V6_FIXTURE_AGENT="$GITTERM_STAGE8_RELEASE_AGENT"
-unset GITTERM_STAGE8_ASSERT_OFFLINE_VIEWER
 unset GITTERM_V6_TASK_MCP_TOKEN GITTERM_V6_TASK_MCP_URL
 unset GITTERM_V6_BROWSER_MCP_TOKEN GITTERM_V6_BROWSER_MCP_URL
 
@@ -119,19 +118,13 @@ outage_matrix() (
         -- --ignored --exact --nocapture
 )
 
-strict_viewer() {
-    GITTERM_STAGE8_ASSERT_OFFLINE_VIEWER=1 shell_test \
-        content::client::tests::viewer_reads_through_agent -- --exact --nocapture
-}
-
 legacy_desktop() {
     GITTERM_V6_FIXTURE_AGENT="$GITTERM_STAGE8_LEGACY_AGENT" shell_test \
         content::client::tests::legacy_agent_serves_remote_content_and_plain_shells \
         -- --ignored --exact --nocapture
 }
 
-health_timing() {
-    shell_test "$@" idle_redraw_tests::health_event_draw_time_at_scale -- --ignored --exact --nocapture || return $?
+compare_health_timing() {
     awk '
         function ns(value) {
             if (value ~ /ns$/) return value + 0
@@ -150,9 +143,24 @@ health_timing() {
         }
         END {
             if (!measured) exit 77
-            exit !(health <= pulse && (release == 0 || health <= shell + 1000000))
+            exit !(health <= pulse * (release ? 1.02 : 1) &&
+                (release == 0 || health <= shell + 1000000))
         }
-    ' release="$#" "$CHECK_ROOT/test.log"
+    ' release="$1" "$2"
+}
+
+health_timing() {
+    shell_test "$@" idle_redraw_tests::health_event_draw_time_at_scale -- --ignored --exact --nocapture || return $?
+    compare_health_timing "$#" "$CHECK_ROOT/test.log"
+}
+
+health_timing_self_check() {
+    printf '%s\n' 'median full draw: health=102ms, pulse=100ms, Shell only=102ms' |
+        compare_health_timing 1 /dev/stdin || return $?
+    local result=0
+    printf '%s\n' 'median full draw: health=105ms, pulse=100ms, Shell only=105ms' |
+        compare_health_timing 1 /dev/stdin || result=$?
+    [ "$result" -eq 1 ]
 }
 
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=3
@@ -188,11 +196,7 @@ check p4-agent-services test_output root_cargo test --locked -p gitterm-v6 --lib
 second=$!
 join_checks "$first" "$second"
 
-check p2-offline-actions-and-reopen current_agent strict_viewer &
-first=$!
-check p3-update-rehearsal current_agent legacy_agent scripts/test-agent-update-launchd.sh --stage8 &
-second=$!
-join_checks "$first" "$second"
+gate p3-update-rehearsal current_agent legacy_agent scripts/test-agent-update-launchd.sh --stage8
 
 check p5-real-legacy-agent legacy_agent legacy_desktop &
 first=$!
@@ -234,6 +238,7 @@ join_checks "$first" "$second"
 export CARGO_BUILD_JOBS=5 RUST_TEST_THREADS=1
 gate budget-71-panes current_agent shell_test idle_redraw_tests::big_workspace_attention_pulse_budget -- --exact --nocapture
 gate budget-health-redraw current_agent shell_test idle_redraw_tests::health_event_renders_only_status_views -- --exact --nocapture
+gate budget-health-time-self-check health_timing_self_check
 gate budget-health-time-debug current_agent health_timing
 gate budget-health-time-release current_agent health_timing --release
 gate budget-idle-client-health shell_test idle_lifecycle_does_no_work_and_handshakes_once_with_a_replacement

@@ -26,6 +26,15 @@ pub(super) struct Row {
     pub(super) detail: Option<String>,
     pub(super) actions: Vec<Action>,
     kind: Kind,
+    pub(super) content_actions: ContentActions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ContentActions {
+    #[default]
+    Unavailable,
+    UpdateAgent,
+    Available(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,6 +58,15 @@ impl Row {
             detail: None,
             actions: Vec::new(),
             kind: Kind::Status,
+            content_actions: ContentActions::Unavailable,
+        }
+    }
+
+    pub(super) fn action_reason(&self) -> Option<&str> {
+        match self.content_actions {
+            ContentActions::Unavailable => Some(&self.message),
+            ContentActions::UpdateAgent => Some(gitterm_core::remote::content::UPDATE_AGENT),
+            ContentActions::Available(_) => None,
         }
     }
 

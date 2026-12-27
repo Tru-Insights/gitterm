@@ -20,6 +20,10 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 struct Fixture {
+    catalog: Option<(
+        gitterm_core::desktop_store::DesktopStore,
+        crate::chat::agent_fixture::AgentFixture,
+    )>,
     _root: tempfile::TempDir,
     source: PathBuf,
     shell: Entity<Shell>,
@@ -93,6 +97,7 @@ fn fixture(cx: &mut TestAppContext, guidelines_file: bool) -> (Fixture, &mut Vis
     draw(cx);
     (
         Fixture {
+            catalog: None,
             _root: root,
             source,
             shell,
@@ -416,7 +421,38 @@ fn live_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
 }
 
 fn saved(f: &Fixture) -> gitterm_core::workspace_config::WorkspacesFile {
+    if let Some((desktop, _)) = &f.catalog {
+        return desktop.committed_workspaces().wait().unwrap();
+    }
     serde_json::from_slice(&std::fs::read(f.source.join("workspaces.json")).unwrap()).unwrap()
+}
+
+fn install_catalog(fixture: &mut Fixture, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        cx.remove_global::<workspace_config::LiveWorkspaces>();
+    });
+    let (agent, desktop) =
+        crate::chat::agent_fixture::AgentFixture::desktop(fixture._root.path(), &fixture.source);
+    let keys = desktop.repo_keys().unwrap();
+    let file = desktop.committed_workspaces().wait().unwrap();
+    let home = file.workspaces[0].home_dir();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while keys.canonical_path(home).is_none() {
+        assert!(Instant::now() < deadline, "home repo key was not published");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fixture.shell.update(cx, |shell, cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop.clone()));
+        shell.watch_repo_paths(cx);
+    });
+    fixture.catalog = Some((desktop, agent));
+    draw(cx);
+}
+
+fn catalog_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+    let (mut fixture, cx) = live_fixture(cx);
+    install_catalog(&mut fixture, cx);
+    (fixture, cx)
 }
 
 fn wait_complete(f: &Fixture, cx: &mut VisualTestContext) {
@@ -437,8 +473,11 @@ fn wait_saved(f: &Fixture, cx: &mut VisualTestContext) {
 }
 
 fn assert_saved(f: &Fixture, expected: &gitterm_core::workspace_config::WorkspacesFile) {
-    let wire: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(f.source.join("workspaces.json")).unwrap()).unwrap();
+    let wire: serde_json::Value = if f.catalog.is_some() {
+        serde_json::to_value(saved(f)).unwrap()
+    } else {
+        serde_json::from_slice(&std::fs::read(f.source.join("workspaces.json")).unwrap()).unwrap()
+    };
     assert_eq!(wire, serde_json::to_value(expected).unwrap());
     assert_eq!(wire["future_document"], serde_json::json!({"keep":1}));
     assert_eq!(
@@ -458,7 +497,7 @@ fn assert_saved(f: &Fixture, expected: &gitterm_core::workspace_config::Workspac
 #[gpui::test]
 fn live_env_add_remove_and_profile_match_iced_handlers(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = catalog_fixture(cx);
     let untouched_settings = std::fs::read(f.source.join("settings.json")).unwrap();
     let mut expected = saved(&f);
     expected.normalize_repos();
@@ -730,21 +769,22 @@ fn assert_env_draft(f: &Fixture, cx: &mut VisualTestContext, key: &str, value: &
 
 #[gpui::test]
 fn live_failed_env_add_retains_draft_for_successful_retry(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (mut f, cx) = live_fixture(cx);
     set_env_draft(&f, cx, " NEW ", " value ");
     let before = std::fs::read(f.source.join("workspaces.json")).unwrap();
-    std::fs::set_permissions(&f.source, std::fs::Permissions::from_mode(0o555)).unwrap();
     click(cx, "settings-env-add");
     wait_complete(&f, cx);
-    std::fs::set_permissions(&f.source, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(notice(&f, cx).unwrap().contains("workspaces.json"));
+    assert_eq!(
+        notice(&f, cx).as_deref(),
+        Some("The owning agent has not published this repo's settings")
+    );
     assert_eq!(
         std::fs::read(f.source.join("workspaces.json")).unwrap(),
         before
     );
     assert_env_draft(&f, cx, " NEW ", " value ");
+    install_catalog(&mut f, cx);
     click(cx, "settings-env-add");
     wait_saved(&f, cx);
     assert_env_draft(&f, cx, "", "");
@@ -754,7 +794,7 @@ fn live_failed_env_add_retains_draft_for_successful_retry(cx: &mut TestAppContex
 #[gpui::test]
 fn live_pending_save_visibly_disables_writes_and_preserves_env_draft(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = catalog_fixture(cx);
     set_env_draft(&f, cx, "NEW", "value");
     // Model an in-flight owner save (including saves started outside the sheet).
     // Its blocking receipt must not run on GPUI's deterministic test executor.
@@ -820,7 +860,7 @@ fn live_pending_save_visibly_disables_writes_and_preserves_env_draft(cx: &mut Te
 #[gpui::test]
 fn live_env_add_acknowledgement_preserves_a_newer_draft(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = catalog_fixture(cx);
     set_env_draft(&f, cx, "FIRST", "one");
     // Start the real save and edit the draft before yielding to the executor.
     f.shell.update_in(cx, |shell, window, cx| {
