@@ -246,6 +246,8 @@ quit GitTerm and run the offline restore below. It puts back the pre-Stage 8
 executable and LaunchAgent plist kept by that update. Use this pair only
 until the next agent update, which replaces both retained files. After that,
 your own pre-update backup is the only copy of the pre-Stage 8 pair.
+If the restore is interrupted, rerun both blocks from the top. The retained
+pair stays available throughout the restore.
 
 ```sh
 agent_label=com.cree8.gitterm.v6.agent
@@ -288,6 +290,10 @@ agent_plist="$HOME/Library/LaunchAgents/$agent_label.plist"
     /bin/launchctl bootstrap "$domain" "$agent_plist"
 )
 ```
+
+The remaining update guard plist can load at the next login. The guard reads
+the finalized receipt and exits without changing the restored installation.
+You can run the installer again when you are ready to update.
 
 This restores the executable and plist while keeping current saved data.
 Restoring the saved data from your backup also discards work saved after that

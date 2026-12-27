@@ -126,8 +126,31 @@ pub(in crate::agentd) async fn verify_bundle(package: PathBuf) -> Result<()> {
 }
 
 async fn installed_requirement(installed: &Path) -> Result<Option<String>> {
+    verify_installed_signature(installed).await?;
+    signing_requirement(installed).await
+}
+
+pub(super) async fn verify_installed_signature(installed: &Path) -> Result<()> {
+    let image = installed.to_owned();
     async {
-        verify_signature(installed, None).await?;
+        blocking(move || {
+            open_regular(&image)?;
+            Ok(())
+        })
+        .await?;
+        verify_signature(installed, None).await
+    }
+    .await
+    .with_context(|| {
+        format!(
+            "Can't verify the installed GitTerm agent at {}. Restore a verified copy of your existing agent and retry.",
+            installed.display()
+        )
+    })
+}
+
+pub(super) async fn signing_requirement(installed: &Path) -> Result<Option<String>> {
+    async {
         let (requirements, signature) = capture_output(
             Path::new("/usr/bin/codesign"),
             &[
@@ -182,7 +205,13 @@ pub async fn verify_reinstall_signature(
     installed: &Path,
     replacement: &Path,
 ) -> Result<Option<String>> {
-    let Some(requirement) = installed_requirement(installed).await? else {
+    verify_installed_signature(installed).await.with_context(|| {
+        format!(
+            "The GitTerm agent at {} is damaged or unsigned. Stop the agent if it is running, remove that file, and run the installer again.",
+            installed.display()
+        )
+    })?;
+    let Some(requirement) = signing_requirement(installed).await? else {
         return Ok(None);
     };
     let source = replacement.to_owned();
@@ -191,7 +220,7 @@ pub async fn verify_reinstall_signature(
     Ok(Some(hash))
 }
 
-async fn verify_signature(binary: &Path, requirement: Option<&str>) -> Result<()> {
+pub(super) async fn verify_signature(binary: &Path, requirement: Option<&str>) -> Result<()> {
     let mut args = vec![OsStr::new("--verify"), OsStr::new("--strict")];
     if let Some(requirement) = requirement {
         args.extend([OsStr::new("--test-requirement"), OsStr::new(requirement)]);
@@ -220,6 +249,27 @@ pub async fn verify_package(
 ) -> Result<StagedPackage> {
     verify_bundle(package.clone()).await?;
     let requirement = installed_requirement(installed).await?;
+    stage_verified_package(
+        package,
+        hash,
+        requirement,
+        staged,
+        root,
+        token,
+        current_version,
+    )
+    .await
+}
+
+pub(super) async fn stage_verified_package(
+    package: PathBuf,
+    hash: String,
+    requirement: Option<String>,
+    staged: PathBuf,
+    root: &Path,
+    token: &Path,
+    current_version: &str,
+) -> Result<StagedPackage> {
     if requirement.is_some() {
         verify_signature(&package_binary(&package), requirement.as_deref()).await?;
     }

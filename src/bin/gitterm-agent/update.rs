@@ -133,9 +133,30 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
             {
                 return Ok((hash, None, true));
             }
+            if let Some(receipt) = existing.as_ref() {
+                if !receipt.state.can_cancel() && !receipt.finalized {
+                    if receipt.sha256 != hash {
+                        return Err("another agent update is unfinished".into());
+                    }
+                    return Ok((hash, Some(receipt.clone()), false));
+                }
+                if receipt.state == UpdateState::Done
+                    && receipt.finalized
+                    && receipt.sha256 == hash
+                    && gitterm::agentd::update::files::hash_file(&paths.binary)
+                        .is_ok_and(|installed| installed == hash)
+                    && gitterm::agentd::update::files::hash_file(&paths.plist)
+                        .is_ok_and(|plist| receipt.candidate_plist_sha256.as_ref() == Some(&plist))
+                {
+                    return Ok((hash, Some(receipt.clone()), false));
+                }
+            }
             if legacy {
                 if let Some(receipt) = existing {
-                    let same = repeated_install(&receipt, &hash, retry);
+                    // An offline restore can leave a finalized receipt for an
+                    // image that is no longer installed.
+                    let same = receipt.state != UpdateState::Done
+                        && repeated_install(&receipt, &hash, retry);
                     if same && !resumes_install(&receipt, restart) {
                         return Ok((hash, Some(receipt), false));
                     }
@@ -154,6 +175,9 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         .await??
     };
     if let Some(receipt) = repeated {
+        if !receipt.state.can_cancel() && !receipt.finalized {
+            return wait_and_report(&paths, &receipt.request_id, &[]).await;
+        }
         return report_receipt(&receipt);
     }
     let connection = tokio::time::timeout(Duration::from_secs(6), inspect(&paths)).await;
@@ -164,12 +188,13 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
     let install_paths = paths.clone();
     let installed =
         tokio::task::spawn_blocking(move || install::installed_files(&install_paths)).await??;
-    // A serving process whose installation files disappeared cannot prepare
-    // its own backup. Use the installer's guarded repair from the retained pair.
-    if let Some(running) = running
+    // A serving process can outlive damage to its installed pair. Use the
+    // installer's guarded repair so it can prepare rollback from the retained pair.
+    let serving_update = running
         .as_ref()
-        .filter(|running| !resumes_transition && can_request_update(running, installed))
-    {
+        .filter(|running| !resumes_transition && can_request_update(running, installed));
+    let usable_pair = serving_update.is_some() && update::installed_pair_usable(&paths).await?;
+    if let Some(running) = serving_update.filter(|_| usable_pair) {
         let connection = connection
             .as_ref()
             .ok_or("the running agent's update listener is unavailable")?;
@@ -288,14 +313,14 @@ async fn try_first_install(
         ))
     })
     .await??;
-    if (has_binary || has_plist) && job.is_some_and(|pid| pid.is_some()) {
-        return Err("The running agent has an incomplete installation and no verified backup. Stop it before reinstalling.".into());
-    }
     let expected_hash = if has_binary {
         package::verify_reinstall_signature(&paths.binary, source).await?
     } else {
         None
     };
+    if (has_binary || has_plist) && job.is_some_and(|pid| pid.is_some()) {
+        return Err("The running agent has an incomplete installation and no verified backup. Stop it before reinstalling.".into());
+    }
     let activity = async {
         let (running, connection) = inspect(paths).await?;
         let running = running.ok_or("running agent version unavailable")?;

@@ -551,6 +551,69 @@ async fn transition_reaches_done_and_owner_can_restore_the_old_agent() {
         "Offline recovery to {}. The previous agent read the renamed workspace, archived task and saved chat.",
         hello.agent_version
     );
+
+    // Re-run the exact restore after the jobs and files have already changed.
+    let restored_pid = scratch_pid(&fixture.scratch);
+    fixture.restore_offline();
+    let (hello, _) = connect_agent(fixture.paths()).await;
+    assert_eq!(hello.agent_version, fixture.old_version);
+    let reloaded_pid = scratch_pid(&fixture.scratch);
+    assert_ne!(reloaded_pid, restored_pid);
+
+    // Loading the leftover plist at login runs the guard and leaves a finalized
+    // receipt alone, even though the old agent is now installed again.
+    let paths = fixture.paths();
+    let guard_label = paths.guard_label();
+    let guard_plist = paths.guard_plist();
+    let scoped: plist::Dictionary = plist::from_file(&guard_plist).unwrap();
+    assert_eq!(scoped["Label"].as_string(), Some(guard_label.as_str()));
+    let env = scoped["EnvironmentVariables"].as_dictionary().unwrap();
+    for (key, value) in &fixture.env {
+        assert_eq!(env[*key].as_string(), Some(value.as_str()));
+    }
+    fixture.scratch.supervisor.bootstrap(&guard_plist).unwrap();
+    let guard_job = format!("gui/{}/{}", unsafe { libc::getuid() }, guard_label);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let output = Command::new("/bin/launchctl")
+                .args(["print", &guard_job])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let status = String::from_utf8(output.stdout).unwrap();
+            if status.contains("last exit code = 0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("guard exited successfully after loading the leftover plist");
+    assert_eq!(Receipt::read(&paths.root).unwrap().unwrap(), done);
+    assert_eq!(hash_file(&paths.binary).unwrap(), fixture.old_hash);
+    assert_eq!(fs::read(&paths.plist).unwrap(), fixture.old_plist);
+    assert_eq!(scratch_pid(&fixture.scratch), reloaded_pid);
+
+    // Updating with the same package is valid because the installed image
+    // was restored. An earlier finalized receipt cannot short-circuit it.
+    let candidate = package_binary(&paths.home.join("Fixture.app"));
+    fixture.cli(&candidate, &["update"], true).await;
+    let again = Receipt::read(&paths.root).unwrap().unwrap();
+    assert_eq!(again.state, UpdateState::Done);
+    assert!(again.finalized);
+    assert_ne!(again.candidate_generation, done.candidate_generation);
+    assert_eq!(hash_file(&paths.binary).unwrap(), again.sha256);
+    assert_ne!(scratch_pid(&fixture.scratch), reloaded_pid);
+    let (hello, channel) = connect_agent(paths).await;
+    assert_eq!(hello.agent_version, again.to);
+    assert_eq!(
+        assert_post_update_state(channel, &transcript).await,
+        archived_at
+    );
+    eprintln!(
+        "The restored agent survived the guard reload and updated again to {}.",
+        again.to
+    );
 }
 
 #[tokio::test]
