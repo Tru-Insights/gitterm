@@ -66,7 +66,8 @@ changes:
   Stage 8's read-only panel and offers no **Update agent** (§6.13).
 - The GPUI single-instance lock is not a client file. What it guards today is
   written out in row W3; its jobs go to 1(b), Stage 4, Stage 6 and the agent
-  (§2.12). `CLIENT_OWNED` matches Stage 8's two files.
+  (§2.12). The client also keeps its presentation outbox and startup retry
+  marker (W15, W16).
 - A Stage 9 client keeps sending the legacy read shape to an older remote
   host (row R1).
 - G1 is an edge check on `gitterm-core` and `gitterm-browser`.
@@ -229,6 +230,8 @@ guard's table), or **Stage 9** with its slice.
 | W12 | `S/workspace_config.rs:2386-2389,2420-2445` | `save_live_workspace_for` removes a folder created for an unsaved workspace | Stage 3 residue. Slice 0 checks reachability; if reachable it is a Stage 3 gap |
 | W13 | `S/chat/resume.rs:330-363` → `S/chat.rs:2406-2414` | `ShutdownCommand::Persist` waits on a `DesktopStore` receipt on an `IngressPoll` loop | Stage 3 (catalog tab writes) and Stage 4 I11 (desktop store drain). The wait goes with the write |
 | W14 | `S/remote_shell.rs:1616-1626` | 1.5 s debounce, then `save_remote_tabs_on_quit` | Stage 3/4 I10 (tab edits through the catalog). Slice 0 confirms it is a catalog request. The one-shot debounce is presentation (row T5) |
+| W15 | `S/stage4_live.rs` → `C/stage4_outbox.rs` | Presentation outbox | **Client-owned.** Persist pending device presentation changes if the owner is offline at quit. Replay on the next connection and remove only after acknowledgement. |
+| W16 | `S/startup_retry.rs` (`configure_from`, `mark_restart`) | Startup retry marker | **Client-owned.** The successful automatic retry creates a per-chain marker in the user temp directory. The relaunch consumes it so the same restart chain can only retry once. |
 
 **Listeners**
 
@@ -259,7 +262,7 @@ guard's table), or **Stage 9** with its slice.
 | B9 | `S/view_preferences.rs:264-272` (15 s) | terminal log export | Stage 8 L3 |
 | B10 | `S/agent_lifecycle.rs:376-445` (5 s, `:434`) | lifecycle probe loop | Stage 8 G2 |
 | B11 | `S/chat/background.rs:119-130,200-212` | turn-snapshot sweep | Stage 8 M1 (decided) |
-| B12 | `S/browser.rs:575-590` (1 s) | managed browser refresh | Stage 6 |
+| B12 | `S/browser.rs::start_browser_poll` (1 s) | managed browser status, telemetry and workspace labels, with no visibility gate | Stage 9 slice 5 remaining. Use an owner stream or scope the refresh to its visible consumers. |
 | B13 | `S/remote_catalog.rs:208,252` (thread, 3 s), `S/notifications.rs:474-490` (200 ms), `S/owner.rs`, `S/remote_shell.rs`, `S/remote_workspaces.rs` | remote and attention timers | Stage 7 (N, M and G rows, mirror guard) |
 | B14 | `S/dictation.rs:173-190` | dictation pulse | **Stage 9 slice 3** (indicator entity) |
 
@@ -817,8 +820,10 @@ renders in 10 s, no pane renders.
 gate a PR. G1–G4 are steps of `scripts/check-client-ownership.sh`, which the
 **local mini gate** (the root and GPUI gate run the coordinator starts on the
 mini before every PR) calls. CI runs the same script after merge as a
-second line. G5 runs on the mini (below). Each check has a negative control
-that proves it detects a violation.
+second line. Until slice 6 connects the strict script, the existing
+shipped-graph gates and root source scans still run in CI. G5 runs on the
+mini (below). Each check has a negative control that proves it detects a
+violation.
 
 **Structure (decided).** Core's spawn, listen, watch and write entry points
 go behind core's `agent-host` feature, as Stage 8's compile probes already do
@@ -856,9 +861,10 @@ feature that implies it) is skipped. Every other site must be a row of
 `gpui/ownership-guard/core-allowlist.toml`, keyed by file, enclosing
 function and pattern, with a reason. The reason is either "agent only, not
 yet gated" (it names the slice 5 move) or "reachable from GPUI" (it names the
-§1.2 row that owns the GPUI call). After slice 5 only the second kind may
-remain, and each of those rows must name a client-owned row. A site with no
-row fails, and so does a row with no site. The list of functions in this
+§1.2 row that owns the GPUI call). Each row names its Stage 9 cutover or a
+reviewed client-owned ID, and gives the reason for the current site. After
+the cutovers, only client-owned rows remain. A site with no row fails, and
+so does a row with no site. The list of functions in this
 file is the §1.2 wrapper list. Negative control: a fixture source string
 with an ungated `tokio::process::Command::new` in a core function that has
 no row.
@@ -959,7 +965,8 @@ That command covers lib and bin targets only, which is the shipped code,
     `gitterm_core::log_server::start_server`,
     `gitterm_core::log_server::start_server_on`;
   - watchers: `notify::recommended_watcher`,
-    `notify::RecommendedWatcher::new`, `notify::PollWatcher::new`;
+    `notify::Watcher::new`, `notify::PollWatcher::new`, `libc::kqueue` and
+    `libc::kevent`;
   - STT: `gitterm_core::dictation::Transcriber::load`,
     `gitterm_core::dictation::transcribe`;
   - every writer, launcher and timer symbol already listed by the 1(b), 3, 4,
@@ -969,33 +976,30 @@ That command covers lib and bin targets only, which is the shipped code,
   `async_process::Command`, `std::net::TcpListener`, `std::net::UdpSocket`,
   `async_net::TcpListener`, `tokio::fs::File`, `async_fs::File`,
   `std::fs::DirBuilder`, `tempfile::NamedTempFile`, `tempfile::TempDir`.
-- **`gitterm-browser`** is a GPUI dependency, so its callable entry points
-  are on the list too: the functions the core-side scan pins for that crate
-  and every item behind its `agent-host`.
+- **Host entry points:** `check-agent-only-host-apis.sh` compile-probes
+  the absent core and browser APIs. The Clippy list covers callable paths
+  and APIs whose optional host dependencies or features are absent from the
+  shipped graph. A required path that Clippy cannot resolve fails G2.
 - **The list is pinned.** `client_ownership_clippy_list_is_complete` parses
-  `gpui/ownership-guard/clippy.toml` and fails unless it contains every path
-  above plus the earlier guards' lists, held as a constant in the test.
-  Deleting an entry fails the test.
-- **Timers, threads, runtimes and watchers.** A source check in the
-  `workspace_catalog_guard.rs` style, over `gpui/src` and `gpui/crates`
-  production code, finds: `.timer(`, `tokio::time::{sleep, interval, timeout, timeout_at}`,
-  `std::thread::spawn`, `std::thread::Builder`, `tokio::runtime::Builder`,
-  any `loop` inside a `cx.spawn` or `cx.spawn_in` closure, and any watcher
-  constructor or `FSEventStreamCreate`. Each site must be a row of the
-  allowlist (the T rows of §1.2, keyed by file, enclosing function and
-  pattern), with its reason. A row with no site fails too.
+  `gpui/ownership-guard/clippy.toml` and checks the count of unique method
+  and type paths. Review the count when adding or removing an entry.
+- **Timers, threads, runtimes and watchers.** The production-only source
+  check finds GPUI timers, Tokio time calls, `std::thread::sleep`, thread
+  and runtime builders, and `smol::Timer`. It inspects loops in async blocks
+  and closures passed to `cx.spawn`, `cx.spawn_in`, `cx.background_spawn`,
+  `background_executor().spawn` and `tokio::spawn`, along with watcher calls.
+  The inventory pins the file, function and pattern with its owner and
+  reason. An unlisted site, unrecognized owner or stale row fails.
 - **Exceptions.** The only accepted form is
   `#[allow(clippy::disallowed_methods, reason = "client-owned: <row>")]` (or
   `disallowed_types`) directly on a function or a statement.
   `tests/client_ownership_guard.rs` lists every such attribute and fails on
   any whose row is not in its reviewed `CLIENT_OWNED` table (file, symbol,
-  reason). The table matches Stage 8's: **one call**, `S/os_activation.rs`
-  (`/bin/launchctl`, `print`/`bootstrap`/`kickstart` only, Stage 8 §3.3),
-  and **two files**, `G/stderr_log.rs` (W1, `gpui.stderr.log` and its
-  rotation) and the Safe Mode marker in `S/safe_mode.rs` (W2). There is no
-  third file: the lifetime lock is gone (W3, §2.12) and the recovery marker
-  is Stage 6's (W4). The Preview compatibility spawn is not in it either
-  (slice 5 deletes it). The
+  reason). The client-owned sites are `S/os_activation.rs` (`/bin/launchctl`
+  with `print`, `bootstrap` or `kickstart` only), `gpui.stderr.log` (W1),
+  the Safe Mode marker (W2), the presentation outbox (W15, pinned by the
+  core-side scan), and the startup retry marker (W16). Slice 5 removes the
+  lifetime lock (W3) and the Preview compatibility spawns. The
   test also fails if a table row no longer exists, so the table cannot go
   stale. It **rejects** any other way of silencing the lints in production
   code: an inner `#![allow(…)]`, an `allow` on a `mod`, `impl` or `use`
@@ -1007,8 +1011,9 @@ That command covers lib and bin targets only, which is the shipped code,
   `Command::new`, one `tokio::fs::write`, one `NamedTempFile::persist`, one
   `UdpSocket::bind`, one `Transcriber::load`, one
   `async_process::Command::new`, one `async_fs::write`, one `open::that` and
-  one `std::fs::DirBuilder::create`, linted with the same `CLIPPY_CONF_DIR`,
-  must report all nine. Fixture source strings for the
+  one `std::fs::DirBuilder::create`, plus references to `libc::kqueue`
+  and `libc::kevent`, linted with the same `CLIPPY_CONF_DIR`, must report
+  all eleven. Fixture source strings for the
   exception and timer checks (a module-level allow, a `cfg_attr` allow, an
   `expect`, an `allow(clippy::all)`, a timer loop not in the table) must each
   fail.
@@ -1109,9 +1114,12 @@ That command covers lib and bin targets only, which is the shipped code,
     `truncate` or `close`-with-modification by GPUI outside the framework
     allowlist, wherever it is. The allowlist is path prefixes, each with a
     reason: `~/Library/Caches/com.cree8.gitterm.gpui`, `~/Library/WebKit/…`,
-    Saved Application State, and under `$D` exactly `gpui.stderr.log` (and
-    its rotation) and the Safe Mode marker. There is no lock file (§2.12).
-    Keychain writes run in `securityd`, not GPUI;
+    Saved Application State, the scoped `gpui.stderr.log` and rotation
+    (W1), the Safe Mode marker (W2), `presentation-outbox.json` and its
+    atomic staging file in the GPUI root (W15), and the
+    `gitterm-v6-startup-<uuid>` marker in the user temp directory (W16).
+    The agent owns the instance lock (§2.12). Keychain writes run in
+    `securityd`;
   - any GPUI `open` of a `models/*.bin` file.
 - **Launches through LaunchServices or XPC.** `cx.open_url` (a URL or file
   click, Stage 8 E3) asks LaunchServices, and launchd runs the target, so
@@ -1202,7 +1210,7 @@ its slice is reverted.
 | 4a | Recreate directory and resume (W11, implemented) | GPUI sends a separate `Find.RecreateDirectory` request before resuming. The agent matches the request to the current recorded cwd and creates it using a cancellation-aware, symlink-safe directory walk. No workspace-catalog containment applies | `find_recreate_directory_requires_owner_action`; `find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace`; `stage7_agent_down_trace` with a planted client mkdir |
 | 4b | Unowned client work (P6, P11, B3, implemented) | P6: GPUI asks the agent's PR review action for the checkout and uses its reply. P11: the agent's Claude registry owns external Codex process observation. B3: the PTY emits the URL to the run tab and only the changed visible bottom panel is notified | `pr_review_checkout_is_resolved_by_owner`; `hosted_codex_cards_follow_the_launch_across_bash_and_reattach`; `run_url_uses_pty_event_without_scanning_panes`, `run_url_desktop_source_has_no_pane_scan` and `run_url_change_notifies_only_the_bottom_panel` |
 | 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector now fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
-| 6 | Final guard | G1–G4 and the core-side scan in `scripts/check-client-ownership.sh`, called by the local mini gate on every PR and by CI after merge, with negative controls; the G5 script on the mini (sudoers check, PID filter, drop detection, run-time cap) and its CI launch, idle and quit cross-check; the `CLIENT_OWNED` table (one call, two files); the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
+| 6 | Final guard | G1–G4 and the core-side scan in `scripts/check-client-ownership.sh`, called by the local mini gate on every PR and by CI after merge, with negative controls; the G5 script on the mini (sudoers check, PID filter, drop detection, run-time cap) and its CI launch, idle and quit cross-check; the `CLIENT_OWNED` table; the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
 | 7 | Release proof | Run and record §4 "Release proof" 1–6 | (evidence, recorded in the PR) |
 
 Slices 1, 2 and 2i are additive. Slice 3 is the dictation cutover. Slices
@@ -1307,7 +1315,7 @@ so no Stage 9 slice touches them.
 | O4 | `stt_model_path` | **Keep it ignored, as v6 is**, and keep round-tripping it (Stage 4). Honouring it now would change which model loads | Coordinator |
 | O5 | Transfer acceptance | **Format check plus trial load. Record the digest; do not require the known one.** A custom Whisper model at the v6 path keeps working. Install alone pins the digest | Coordinator |
 | O6 | Preview's agent | *Decided:* follow Stage 8's local-owner `PreviewAgent` stream (D11). Stage 9 deletes both `STAGE9-FLOOR` compatibility spawns (P1, P2), both branches that choose them, and the legacy read handlers (slice 5) | Coordinator, decided |
-| O7 | Client runtime files and calls | *Decided:* `CLIENT_OWNED` matches Stage 8: `S/os_activation.rs` (launchctl `print`/`bootstrap`/`kickstart`, Stage 8 §3.3) and two files, `gpui.stderr.log` (Stage 8 D9) and the Safe Mode marker (W7). The recovery marker follows Stage 8 W6 (Stage 6) and is not an exception. There is no lock file (C9) | Coordinator, decided |
+| O7 | Client runtime files and calls | *Decided:* The client keeps the scoped launchctl call, `gpui.stderr.log` (W1), the Safe Mode marker (W2), the presentation outbox (W15), and the startup retry marker (W16). The recovery marker follows Stage 8 W6 (Stage 6). The agent owns the instance lock (C9) | Coordinator, decided |
 | O8 | A time-window STT quota | **None.** Only the host's own owner is admitted, and one capture runs at a time | Coordinator |
 | O9 | Run eslogger on the mini for G5 | **Yes.** It is the only check that catches short-lived spawns and writes made by dependencies. It needs two one-time owner actions on the mini: Full Disk Access for the gate terminal, **and** a passwordless sudoers entry limited to `/usr/bin/eslogger` (for example `/etc/sudoers.d/gitterm-eslogger`, edited with `visudo`). CI runs only the launch, idle and quit cross-check | Owner (one-time action) |
 | O11 | If the latency bar fails only under launchd | **Measure first; do not pre-empt.** If it fails, the options are a lower Whisper thread count, or `ProcessType` in the plist the installer writes (`Interactive` lifts launchd's limits for the whole agent, so it needs the owner). Slice 0's numbers decide | Coordinator; owner if `ProcessType` |
@@ -1319,7 +1327,7 @@ so no Stage 9 slice touches them.
 | C6 | Model trial load | *Decided:* only at transfer, install or adoption. Adoption of an existing model file counts as an install, because it is a one-time copy (§2.7 step 7). These three are the only triggers. The receipt is trusted afterwards; no load at service start | Coordinator, decided |
 | C7 | G5 authority | *Decided:* eslogger on the mini, once per batch gate for PRs touching `gpui/`, `crates/gitterm-core/`, `crates/gitterm-browser/`, `proto/` or `Cargo.lock`, plus the release proof. The per-PR run takes about 18 minutes, capped at 30. The coordinator acts on failures. O9 stays the owner's | Coordinator, decided |
 | C8 | Guard structure | *Decided:* the spawn, listen, watch and write entry points of core and `gitterm-browser` go behind their `agent-host` features. G1 checks features and edges, not crate presence. The core-side scan pins what stays outside. G4 checks the GPUI binary's watched imports on every PR against a reviewed allowlist | Coordinator, decided |
-| C9 | Single-instance lock | *Decided:* no third client file. The lifetime lock's jobs go to 1(b), Stage 4, Stage 6 and the agent (W3, §2.12): the agent refuses a second local-owner GPUI session per root, and LaunchServices keeps handling normal relaunches. User-visible differences are in §6.20 | Coordinator, decided |
+| C9 | Single-instance lock | *Decided:* the agent owns the lifetime lock. Its jobs go to 1(b), Stage 4, Stage 6 and the agent (W3, §2.12): the agent refuses a second local-owner GPUI session per root, and LaunchServices keeps handling normal relaunches. User-visible differences are in §6.20 | Coordinator, decided |
 | C10 | Legacy read shape to older remote hosts | *Decided:* keep v6 behaviour. A Stage 9 client still sends the legacy shape to a remote host whose agent lacks `content_v1`; that agent does the read (R1). Only the agent's legacy handlers are deleted | Coordinator, decided |
 | C11 | Preview below the floor | *Decided:* with no agent installed, or an agent older than Stage 8, Preview shows Stage 8's read-only panel, with no **Start agent**, **Update agent** or **Update now** in any state. Preview stops working on such a Mac (§6.13) | Coordinator, decided |
 | C12 | G5 dictation scenario | *Decided:* release proof only, on the mini, with audio played into a muted or loopback output that slice 0 names. Never on the laptop. The per-PR G5 runs every other scenario | Coordinator, decided |

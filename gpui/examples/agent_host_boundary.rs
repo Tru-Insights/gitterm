@@ -157,3 +157,10 @@ pub fn stage9_host_imports() {
 pub fn stage9_layout_writer() {
     let _ = gitterm_core::preview::WriterLease::replace_layout;
 }
+
+#[cfg(gitterm_compile_stage9_preview_fixtures)]
+pub fn stage9_preview_fixtures() {
+    use gitterm_core::preview::service::ServiceContext;
+    let _ = |preview| ServiceContext::fixture_launch(preview, Vec::new());
+    let _ = ServiceContext::recheck_git_work_trees;
+}
