@@ -36,6 +36,13 @@ async fn wait_for_removed(store: &Path, reference: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("{reference} was not removed"));
+    // Its cleanup still prunes objects under the store's lock. Adding objects
+    // or moving the clock before that ends would race it.
+    let lock = std::fs::File::open(store.join("gitterm.lock")).unwrap();
+    tokio::task::spawn_blocking(move || lock.lock())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
