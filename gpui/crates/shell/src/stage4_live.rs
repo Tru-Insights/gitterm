@@ -1297,13 +1297,16 @@ impl Stage4Live {
                         break;
                     }
                 }
-                let (empty, replays) = {
+                let empty = {
+                    // Held while removing, so the quit barrier's file for a
+                    // later change is never the one that goes.
                     let outbox = self.0.outbox.lock().expect("stage 4 outbox poisoned");
-                    (outbox.is_empty(), outbox.has_replays())
+                    let empty = outbox.is_empty();
+                    if empty && let Err(error) = outbox::remove(&self.0.gpui_root) {
+                        eprintln!("[stage4] {error}");
+                    }
+                    empty
                 };
-                if !replays && let Err(error) = outbox::remove(&self.0.gpui_root) {
-                    eprintln!("[stage4] {error}");
-                }
                 if !retry || empty {
                     backoff = BACKOFF_MIN;
                     break;
@@ -1775,6 +1778,10 @@ mod tests {
         wait_until("a failed send", || first.patches_sent() >= 1);
         first.flush_outbox();
         let file = dirs.1.path().join(outbox::OUTBOX_FILE);
+        // A send that fails after the quit barrier must not take the file.
+        let sent = first.patches_sent();
+        wait_until("another failed send", || first.patches_sent() > sent);
+        std::thread::sleep(COALESCE);
         assert!(file.exists());
         drop(first);
 

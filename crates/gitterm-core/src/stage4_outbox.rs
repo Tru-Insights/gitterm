@@ -90,13 +90,6 @@ impl Outbox {
         self.queued.is_empty() && self.in_flight.is_empty()
     }
 
-    pub fn has_replays(&self) -> bool {
-        self.queued
-            .values()
-            .chain(self.in_flight.values())
-            .any(|patch| patch.replay)
-    }
-
     pub fn revision(&self, shard: &str) -> u64 {
         self.revisions.get(shard).copied().unwrap_or(0)
     }
