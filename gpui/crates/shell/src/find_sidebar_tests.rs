@@ -2629,6 +2629,7 @@ fn find_sidebar_live_resume_buttons_and_owner_emit_actions(cx: &mut TestAppConte
 
 #[gpui::test]
 fn find_sidebar_preview_refuses_resume_owner_and_index_without_writes(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = crate::h2_tests::fixture_catalog(cx, false);
     let before = std::fs::read(root.path().join("iced/workspaces.json")).unwrap();
     shell.update_in(cx, |shell, window, cx| {
@@ -2818,6 +2819,7 @@ fn remaining_find_workspace_picker_emits_live_make_and_add_coordinator(cx: &mut 
 fn remaining_find_add_coordinator_live_saved_json_matches_iced_and_preview_refuses(
     cx: &mut TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"][0]["workspace_uid"] = "fixture-first".into();
         file["workspaces"][1]["workspace_uid"] = "fixture-second".into();
@@ -2925,6 +2927,7 @@ fn remaining_find_summary_transcript_plan_projection_equals_iced_read_only() {
 fn remaining_find_live_and_preview_project_steps_children_cost_plan_and_waiting_like_iced(
     cx: &mut TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     use gitterm_core::chat::{
         state::AgentEvent,
         types::{HarnessEvent, ItemKind, RuntimeRequestKind, TurnStatus},

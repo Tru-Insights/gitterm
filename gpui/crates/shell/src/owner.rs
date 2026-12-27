@@ -2568,6 +2568,16 @@ impl WorkspaceOwner {
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
         if !self.accept_publication(saved.order) {
+            // A full catalog notice may already have published this create.
+            // Claim its current row without replaying the older snapshot.
+            if claims_new_chats
+                && saved
+                    .order
+                    .is_some_and(|order| self.full_publication_order >= order)
+            {
+                let catalog = self.store.as_mut()?.iced.as_mut()?;
+                return catalog.claim_published_creation(&saved.workspace);
+            }
             if saved
                 .order
                 .is_some_and(|order| self.full_publication_order < order)
