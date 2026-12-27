@@ -1,33 +1,53 @@
 //! Local-owner folder probes. Each blocking probe owns its reservation until
 //! the filesystem returns, even after the RPC has given up waiting.
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gitterm_core::remote::content::MAX_FOLDER_FACT_PATHS;
 
 use super::super::protocol::v6::{FolderFact, FolderFactsRequest, FolderFactsResponse};
 
-static OUTSTANDING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+/// When each running check of a path started.
+static OUTSTANDING: LazyLock<Mutex<HashMap<PathBuf, Vec<Instant>>>> =
+    LazyLock::new(Default::default);
 const DEADLINE: Duration = Duration::from_secs(2);
 
-struct Reservation(PathBuf);
+struct Reservation(PathBuf, Instant);
 impl Reservation {
     fn acquire(path: PathBuf) -> Option<Self> {
+        Self::acquire_at(path, Instant::now())
+    }
+
+    /// Refuses a path only when an earlier check of it is stuck. Overlapping
+    /// questions about a healthy folder each get their answer.
+    fn acquire_at(path: PathBuf, started: Instant) -> Option<Self> {
         let mut active = OUTSTANDING.lock().unwrap();
-        if active.len() == MAX_FOLDER_FACT_PATHS || !active.insert(path.clone()) {
+        let stuck = active
+            .get(&path)
+            .is_some_and(|checks| checks.iter().any(|check| check.elapsed() >= DEADLINE));
+        if stuck || active.values().map(Vec::len).sum::<usize>() >= 2 * MAX_FOLDER_FACT_PATHS {
             return None;
         }
-        Some(Self(path))
+        active.entry(path.clone()).or_default().push(started);
+        Some(Self(path, started))
     }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        OUTSTANDING.lock().unwrap().remove(&self.0);
+        let mut active = OUTSTANDING.lock().unwrap();
+        if let Some(checks) = active.get_mut(&self.0) {
+            if let Some(index) = checks.iter().position(|check| *check == self.1) {
+                checks.swap_remove(index);
+            }
+            if checks.is_empty() {
+                active.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -141,13 +161,15 @@ mod tests {
     use crate::agentd::server::{GitTermAgentService, LegacyContentOwner};
 
     #[tokio::test]
-    async fn folder_facts_are_owner_only_and_return_unknown_for_an_outstanding_path() {
+    async fn folder_facts_are_owner_only_and_return_unknown_for_a_stuck_path() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         fs::create_dir(root.join(".git")).unwrap();
         fs::write(root.join("taken"), "").unwrap();
         let pending = root.join("pending");
-        let _reservation = Reservation::acquire(pending.clone()).unwrap();
+        let _stuck = Reservation::acquire_at(pending.clone(), Instant::now() - DEADLINE).unwrap();
+        // A question already running on a healthy folder does not hide its answer.
+        let _overlapping = Reservation::acquire(root.clone()).unwrap();
         let service = GitTermAgentService::new("test".into());
         let request = FolderFactsRequest {
             paths: [&pending, &root, &root.join("missing")]

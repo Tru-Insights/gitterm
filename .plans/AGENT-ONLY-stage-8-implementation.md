@@ -39,8 +39,8 @@ commit above is the historical design reference.
 
 **Revision 4.**
 
-- §1.8 records three surviving production writes from the earlier-stage
-  inventory: W6, the relocated W8 seed, and W9. Production review reads,
+- §1.8 records the earlier-stage marker, Preview seed and terminal
+  instruction changes. Production review reads,
   marks, task and browser listeners, app-hosted providers and PTYs have
   moved. The remaining source fixtures are identified separately.
 - P2 is `serve --preview-tasks <scratch>`. §3.6 and the guard use the actual
@@ -94,10 +94,10 @@ the code comes back.
 | W3 | `CH/view/attachments.rs:35-66` (`Scratch` 0700 dir in `$TMPDIR`), `:82-92` (`/usr/bin/base64 -D`), `:225-265` (`/usr/bin/sips` resize/re-encode, then `base64`) | GPUI | Composer and sent-image thumbnails go through temp files and three helper processes | `PrepareImage` (§2.3, D8). Thumbnails decode in-process with the `base64` crate GPUI already uses (`S/content/mod.rs:189-195`) |
 | W4 | `G/stderr_log.rs:4-6,29-62` | GPUI | Redirects GPUI stderr to `<desktop root>/gpui.stderr.log`, rotated at 20 MB at start | D9 approved this client diagnostic file |
 | W5 | `S/content/session.rs:557-565`; `gpui/crates/review/src/view/aggregate.rs:321-349` | Agent or Preview memory | Live submits viewed marks to Stage 4; Preview holds marks in memory | Moved in Stage 4 |
-| W6 | `S/lifetime.rs` | GPUI and legacy import | The desktop keeps the lifetime lock and in-memory drain barrier. Replacement startup can still inspect a legacy `.gpui-shutdown-pending` marker | Slice 6 retired the desktop write and unlink. The agent's task-store import still checks the legacy file (§1.8) |
+| W6 | `S/lifetime.rs` | GPUI and legacy import | The desktop keeps the lifetime lock and in-memory drain barrier. Preview startup can still inspect a legacy `.gpui-shutdown-pending` marker | Slice 6 retired the desktop write and unlink. The agent's task-store import still checks the legacy file (§1.8) |
 | W7 | `S/safe_mode.rs:33-39` (`LaunchMarker::begin` writes a UUID token to `<root>/startup-launch`; cleared after 60 s or at quit, `:40-56`) | GPUI, every launch | A marker left by a crashed launch starts the next launch in Safe Mode | **Exception, kept.** It detects GPUI's own crash loop and has to work while the agent is down. It is the guard's second client-file exception, after `gpui.stderr.log` (D9): one file of 36 bytes, written only by `S/safe_mode.rs` |
 | W8 | `A/server/preview_agent.rs`; `S/task_host_preview.rs` (compatibility) | Agent and GPUI compatibility | The supervising agent creates private scratch space and copies the desktop task seed into the child’s scratch `desktop/tasks.json`. The app-run path seeds its own scratch tree until Stage 9 | Moved in 5C-2 (§3.6) |
-| W9 | `S/task_host.rs:875-886,915-923` | GPUI | Removes the per-launch instance directory after the desktop log server and terminals drain | 1(b) gap (§1.8). Remove with the remaining desktop host/log lifecycle |
+| W9 | Terminal launch preparation | Agent | The agent builds the shell and removes each terminal's instruction directory when its process exits | GPUI has no instance directory to create or remove |
 | W10 | `S/sessions.rs:3225-3237` | GPUI | **Recreate directory & resume** creates the saved conversation directory when the user explicitly selects that action | Agent, in the resume operation for the owning host (§5 slice 5) |
 | W11 | `S/startup_retry.rs` | GPUI startup | A successful automatic startup retry leaves an empty `gitterm-v6-startup-<uuid>` file in the account's Darwin temporary directory | **Exception, kept.** The matching relaunch removes the 0-byte file and carries the spent retry in its restart arguments (§3.2) |
 
@@ -177,17 +177,16 @@ pop-out windows and in inactive workspaces behave as in v6.
 ### 1.8 Slice 0 inventory survivors
 
 - **W6 (Stage 6).** Slice 6 removed GPUI's marker write and unlink. The
-  lifetime lock covers the named in-memory drains. A legacy marker still
-  triggers read-only validation of recorded launch identities, and remains
-  available to the agent's existing task-store import.
+  lifetime lock covers the named in-memory drains. Preview retains the
+  read-only validation of recorded launch identities. In Live, recovery is
+  handled by the agent's import. A legacy marker remains untouched by GPUI.
 - **W8 (1(b)/2(c)).** The agent creates and seeds Preview task scratch as
   of 5C-2. The compatibility launcher still seeds `desktop/tasks.json`
   from the desktop task store. The former Iced-specific `seed_copy`
   survives only under `cfg(test)`.
-- **W9 (1(b)).** Slice 5B removed the desktop log listener and its cleanup.
-  Slice 6 still observes an instance-directory removal in the task-host
-  reaper. The reaper also drains terminals and holds the lifetime lock until
-  shutdown finishes.
+- **W9 (1(b)).** Slice 6B moved shell integration and terminal instructions
+  into agent launch preparation. The GPUI task-host reaper drains terminals
+  and holds the lifetime lock until shutdown finishes.
 
 The earlier owners removed L5/L6 and E7, moved E2 to the agent PTY and
 W5 to Stage 4, and moved the turn-review read to `Repo.Review`. E6's old
@@ -519,11 +518,10 @@ Excalidraw and file pages from bytes the agent streamed), input, thumbnails
 decoded in-process, and handing an authorized URL or file path to the
 platform on an explicit click (`cx.open_url`). Plus the OS activation call of
 D1, Preview's compatibility spawn of exactly two argument vectors until a
-Stage 8 agent is installed (§3.6), and three client-file exceptions:
-`gpui.stderr.log` (D9), the Safe Mode launch marker (W7) and the automatic
-startup restart marker (W11). The terminal-harness
-`agent-instructions-<hash>.md` file remains an earlier-stage exception
-listed in §6.
+Stage 8 agent is installed (§3.6). Client-file exceptions are
+`gpui.stderr.log` (D9), the Safe Mode launch marker (W7), the automatic
+startup restart marker (W11), and the compatibility files listed in the
+slice 6 guard.
 
 **Save dialogs.** GPUI has no save or export dialog today (no
 `prompt_for_new_path` anywhere). The master plan's per-gesture save grant is
@@ -1137,17 +1135,21 @@ versions.
   and symlinked paths against the running agent and desktop roots. The
   agent creates private scratch under the validated Preview root. It seeds
   P2 from the desktop task file when present. The newest three copies are
-  retained. An inherited file lease protects a running binary across
-  supervisor restarts. Pruning runs on a launch and again after the child
-  exits. Preview serializes the copy directory’s file transactions on
+  retained. Inherited file leases protect the running copy and its scratch
+  across supervisor restarts. Admission sweeps unleased `agent-scratch-*`
+  directories in that Preview root. Scratch from a build that pinned only
+  its copy is eligible once there are no pinned copies. Copy pruning also
+  runs after the child exits. Preview serializes the copy directory’s file transactions on
   blocking workers. Package inspection, copy, hash and process creation
   also run on blocking workers.
 
   The helper environment is built from scratch. `HOME` is the scratch
   home, `TMPDIR` is the scratch directory, and both GitTerm config
-  overrides are in scratch. `PATH` comprises fixed system and standard
-  tool install directories, including the account’s `.local/bin` for
-  Claude Code discovery. `GITTERM_V6_PREVIEW_ACCOUNT_HOME` preserves the
+  overrides are in scratch. For a Claude launch, the desktop's absolute
+  `PATH` entries precede standard install and system directories. The
+  helper resolves `claude` on that path and supplies it to the fenced
+  Claude environment, including version-manager runtime binaries.
+  `USER`, `LANG` and proxy variables are absent. `GITTERM_V6_PREVIEW_ACCOUNT_HOME` preserves the
   helper’s protected-root checks and Claude’s existing Keychains link.
   Claude gets its own fenced environment when the helper starts it. The
   agent writes the tools JSON through stdin and discards helper stderr.
@@ -1174,7 +1176,7 @@ versions.
   `Contents/MacOS/gitterm-v6-agent` beside the running executable (the
   `~/.local/bin` fallback of `attach_binary`, `S/local_agent.rs:272-287`,
   is removed from this path), and the Preview panel says "Preview agent
-  started by GitTerm Preview (the installed agent predates PreviewAgent)".
+  started by GitTerm Preview (this Mac has no up-to-date GitTerm agent)".
   The app-run task agent keeps the existing app-side seed and scratch
   setup until Stage 9.
   This is an app-run path chosen by agent capability, not a fallback for a
@@ -1652,8 +1654,9 @@ source and dependency test:
   `file_page` renders to a string. The source check guards the renderer
   against file writes and checks that `write_artifact` stays private to the
   agent's artifact service.
-- `gpui_spawns_only_os_activation`: outside `cfg(test)`, no
-  `std::process::Command`, `tokio::process`, `posix_spawn` or `libc::fork`
+- `gpui_spawns_only_os_activation`: outside `cfg(test)`, no resolved
+  `process::Command` (including smol and async-process), `posix_spawn`,
+  `libc::system` or `libc::fork`
   in any GPUI crate except `S/os_activation.rs`, whose only program literal
   is `/bin/launchctl` and whose argument literals are within the §3.3 set
   (a planted `"bootout"` or `"-k"` fails), and the Preview compatibility
@@ -1665,15 +1668,22 @@ source and dependency test:
   For P2 the guard checks the closed set of four inherited variables and
   `TMPDIR=<scratch>` from §3.6. Planted `"--token"`, `"install"`
   or `".local/bin"` literals, or a third vector, each fail it.
-- `gpui_binds_nothing`: no `TcpListener::bind`, `warp::serve`, `axum::serve`,
-  `ListenerBind` or `UnixListener::bind` outside `cfg(test)`.
+- `gpui_binds_nothing` covers socket bind and listen methods and the
+  `serve`, `serve_with_shutdown` and `serve_with_incoming` methods.
+  It also checks `TcpSocket` and `UnixDatagram`.
 - `gpui_writes_no_artifacts`: no `std::fs::write`, `File::create`,
   `OpenOptions::…write/create/append`, `tempfile::`, `create_dir_all`,
   `rename` or `remove_*` outside `cfg(test)` except `G/stderr_log.rs` (D9),
   the Safe Mode launch marker in `S/safe_mode.rs` (W7), the empty startup
-  restart marker in `S/startup_retry.rs` (W11), and the files a
-  named earlier-stage exception lists (OS-protected connect credentials are
-  Keychain, not files). `S/lifetime.rs` is not an exception (W6).
+  restart marker in `S/startup_retry.rs` (W11). The scan also checks
+  directory-builder creation and the Unix and libc write forms. The
+  compatibility exceptions are the empty cutover and writer lease files
+  (`.stage4-n-client.lock`, `.stage4-v-client.lock`, `.task-host.lock`,
+  `.writer`) and their client root, the first Live selection
+  `live-source.json` before the desktop floor activates, the atomic quit
+  publication and post-replay removal of `presentation-outbox.json`, and
+  the P2 scratch folder and task seed on the bundle compatibility path.
+  An unreadable presentation outbox is reported and retained in place.
 - `legacy_handlers_listed`: the agent's legacy `ReadFile`/`ListDir`
   handlers and the Preview compatibility spawn carry a `STAGE9-FLOOR`
   marker the guard counts, so Stage 9 can delete them.
@@ -1683,9 +1693,13 @@ source and dependency test:
   attributes. Stage 8 checks qualified paths, imports, aliases and
   re-exports. Planted source edits exercise each Stage 8 rule. An unused
   operation allowance fails the guard.
-- The folder guard names the three workspace checks in change 8. It flags
-  additional workspace path probes, including renamed filesystem imports.
-  Other probes are pinned to their specific operands and purpose.
+- The folder guard covers existence, directory, file and symlink probes,
+  canonicalization, link reads and libc `stat`, `lstat`, `access` and
+  `pathconf`. Allowed reads are identified by operand and purpose.
+  The source scan covers `gpui/`. Effects through core, terminal or
+  browser helpers are caught when the scan names the helper or a compile
+  probe proves the helper is unavailable. Other indirect effects are
+  observable on the path exercised by the process audit.
 - `client_process_and_file_audit`: an isolated GPUI launch with a fixture
   agent runs launch, Start (fake activation), content open, Open in browser,
   Open in editor, image attach, Mirror on and Open terminal logs, an update
@@ -1696,15 +1710,6 @@ source and dependency test:
   activation, observes the Safe Mode marker, and rejects additional
   spawns, binds, listens and unlisted file effects. The stderr redirect has
   its own subprocess test because the audit uses stderr for its trace.
-- **Closure findings.** The pre-5C-2 checkout still has the two Preview
-  launch sites, installed-binary fallback and client task seed. The
-  compatibility seed also needs a decision at integration because the
-  slice 6 file allowlist excludes it. The source check identifies remaining
-  client instance cleanup, first-Live preference writes, workspace-folder
-  rollback and local folder queries. The live trace also observes startup
-  lock files, zsh integration and the quit outbox. The slice 6 handoff
-  records each route and its verification result.
-
 **7. Agent-down behaviour and release proof.**
 - An isolated GPUI launch and quit with no agent creates no file except
   `gpui.stderr.log` and the Safe Mode launch marker (removed at quit), no
@@ -1771,9 +1776,19 @@ source and dependency test:
    placement and titles at launch and attach. Attachments from other
    principals ignore placement. When Mirror is off, **Open terminal logs**
    is dimmed and its tooltip says “Turn on Mirror to open terminal logs.”
-   A GPUI harness launch still writes `agent-instructions-<hash>.md`
-   under `<state root>/instance-<id>/`. GPUI removes that instance
-   directory after terminals drain at shutdown (W9).
+   The owning agent selects the recorded working directory or its
+   recorded repository fallback. It prepares the same terminal shell
+   recipe with the app's shell and locale, writes its zsh integration and
+   any harness instructions under the agent root, and returns the folder
+   and git root used. The agent removes the instruction files at exit.
+   GitTerm uses the launch's git root for bottom-terminal labels.
+   An earlier agent opens plain shells, with one retry at the recorded
+   repo after a folder refusal. A start command that needs the shell setup
+   reports “Update the agent to use this.” A running terminal still
+   reattaches. Title-derived folders are resolved off the owning agent's
+   PTY path and published when they change and on attach. A remote
+   terminal follows its own host's paths. With an earlier agent the folder
+   stays at its launch value. The phone does not request folder events.
 6. **Open in browser** writes rendered local and remote pages to the local
    agent's artifact root, where they are swept after 24 h. A local file
    without a rendered page opens from its original location after agent
@@ -1816,11 +1831,26 @@ source and dependency test:
    requests it on a catalog workspace’s harness launch. A directory
    creation error is logged and the launch proceeds. The Stage 7
    owning-agent directory recreation remains in place (W10).
-   Three desktop folder checks remain. Session selection checks the local
-   task checkout in `content/session.rs`. New Work recents check for a
-   `.git` directory in `sessions.rs`. Local chat resumption checks the
-   saved working directory and its workspace fallback in `chat/resume.rs`.
-   The Work sidebar’s checkout check runs only in its test fixture.
+   Task checkout controls use the existing presence feed and the agent
+   admits launches. Files lists the workspace's docs grant before showing
+   its section. Saved-chat recovery, fallback history rows, legacy
+   remote-view restore and New Work recents use the local-owner
+   `folder_facts_v1` RPC. It returns per-path facts for up to 256 paths
+   and can list the names in one parent directory. An unknown folder or
+   an unreachable agent gives no evidence of a missing checkout. The
+   restore waits for one batch before opening the local terminal rows in
+   saved order. A workspace with 70 panes makes at most one folder-facts
+   batch for that restore. Shell launches and reattachments already have
+   their own RPCs. Opening the Work view may make one additional history
+   query when the index has no evidence that the folder exists. Chat-index
+   updates reuse the open view's result. Files can open the docs grant separately.
+   New Workspace waits for the parent's names and case behavior before
+   enabling Create. Files count as occupied and a missing parent is empty.
+   A failed catalog creation is rolled back at the agent when its own
+   folder is still empty and unused. For a legacy document save, the app
+   reports the result using an agent-issued creation ID. An older agent
+   cannot roll back the folder. The catalog validates picked folders as
+   part of their save.
    A test built the agent from the
    checkout, admitted the same workspace UID that Preview showed from a
    temporary catalog, and exercised ReadFile, ListDir and ListDocuments

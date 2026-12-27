@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::local_agent::lifecycle::{HealthHub, OwnerTransport};
 
 pub(crate) const COMPATIBILITY: &str =
-    "Preview agent started by GitTerm Preview (the installed agent predates PreviewAgent)";
+    "Preview agent started by GitTerm Preview (this Mac has no up-to-date GitTerm agent)";
 pub(crate) const NEEDS_AGENT: &str = "Preview needs the GitTerm agent. Start it from GitTerm.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

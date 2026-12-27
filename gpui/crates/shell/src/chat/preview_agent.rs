@@ -236,6 +236,19 @@ async fn open(
                 .to_owned(),
             uid: request.uid.clone(),
             tools: serde_json::to_vec(&request.tools)?,
+            search_path: std::env::var_os("PATH").map_or_else(Vec::new, |path| {
+                let absolute = std::env::split_paths(&path).filter_map(|dir| {
+                    std::path::absolute(if dir.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        dir
+                    })
+                    .ok()
+                });
+                std::env::join_paths(absolute)
+                    .unwrap_or_default()
+                    .into_encoded_bytes()
+            }),
         });
         launcher.supervise(&request.root, kind).await
     };

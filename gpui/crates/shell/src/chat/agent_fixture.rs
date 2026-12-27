@@ -855,7 +855,7 @@ fn settled_selection_skips_catalog() {
     // Another device selects "One" (tab and folds) in the catalog: this
     // device stays on "Two".
     let document = runtime.block_on(backend.catalog_snapshot()).unwrap();
-    runtime
+    let receipt = runtime
         .block_on(backend.mutate_catalog(
             document.catalog_id,
             document.revision,
@@ -867,7 +867,24 @@ fn settled_selection_skips_catalog() {
             },
         ))
         .unwrap();
-    // A structural edit reaches the catalog (and refreshes this store).
+    // Wait for this store's publication before editing against the new revision.
+    let mut publication = store.watch_catalog().unwrap();
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            publication.wait_for(|update| {
+                update
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|(revision, _)| *revision >= receipt.revision)
+            }),
+        )
+        .await
+        .expect("external catalog selection reached the desktop store")
+        .unwrap();
+    });
+    // A structural edit reaches the catalog.
     let renamed = store
         .try_edit_workspaces(|file| {
             file.workspaces[0].name = "Renamed".into();

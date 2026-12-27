@@ -4341,11 +4341,16 @@ pub async fn serve_claude_preview(
         return Err("Preview root is aliased".into());
     }
     let program = crate::harness::claude::resolve_claude_program()?;
-    let provider = Arc::new(super::claude_preview::Provider::new_with_home(
-        preview.clone(),
-        &program,
-        home,
-    )?);
+    let provider = Arc::new(if managed.is_some() {
+        super::claude_preview::Provider::new_with_path(
+            preview.clone(),
+            &program,
+            home,
+            std::env::var_os("PATH"),
+        )?
+    } else {
+        super::claude_preview::Provider::new_with_home(preview.clone(), &program, home)?
+    });
     provider.validate_workspace(cwd)?;
     let base = preview.root().join("agents").join(&workspace_uid);
     let catalog = base.join("desktop");
@@ -4492,6 +4497,15 @@ pub async fn serve_at(
     let _acp_store =
         gitterm_core::state_lock::StateLock::acquire_named(&config.store_dir, ".acp-chats.lock")
             .map_err(|error| error.to_string())?;
+    {
+        let root = config.store_dir.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || terminal_start::remove_stale_instructions(&root))
+                .await?
+        {
+            eprintln!("[agent] remove old terminal instructions: {error}");
+        }
+    }
     #[cfg(target_os = "macos")]
     let logs = {
         let root = config.store_dir.clone();

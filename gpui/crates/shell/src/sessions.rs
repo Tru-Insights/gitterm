@@ -3690,6 +3690,15 @@ impl crate::Shell {
     }
 }
 
+fn new_work_home(cx: &gpui::App) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(fixture) = cx.try_global::<crate::content::client::FixtureFolders>() {
+        return Some(fixture.0.join("home"));
+    }
+    let _ = cx;
+    dirs::home_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4326,13 +4335,4 @@ mod tests {
             assert!(cx.debug_bounds(selector).is_some(), "row {shown} shown");
         }
     }
-}
-
-fn new_work_home(cx: &gpui::App) -> Option<std::path::PathBuf> {
-    #[cfg(test)]
-    if let Some(fixture) = cx.try_global::<crate::content::client::FixtureFolders>() {
-        return Some(fixture.0.join("home"));
-    }
-    let _ = cx;
-    dirs::home_dir()
 }

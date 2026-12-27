@@ -29,7 +29,18 @@ impl Provider {
         executable: &Path,
         real_home: PathBuf,
     ) -> Result<Self> {
-        let spec = ProbeSpec::claude_status(&preview, executable)?;
+        Self::new_with_path(preview, executable, real_home, None)
+    }
+    pub(super) fn new_with_path(
+        preview: Arc<Preview>,
+        executable: &Path,
+        real_home: PathBuf,
+        search_path: Option<std::ffi::OsString>,
+    ) -> Result<Self> {
+        let spec = match search_path {
+            Some(path) => ProbeSpec::claude_status_with_path(&preview, executable, path)?,
+            None => ProbeSpec::claude_status(&preview, executable)?,
+        };
         preview.scoped(&preview.provider())?;
         Ok(Self {
             preview,

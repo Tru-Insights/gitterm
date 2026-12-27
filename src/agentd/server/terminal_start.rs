@@ -6,11 +6,13 @@ use gitterm_core::{
     guidelines,
     remote::{launch::AgentSessionLaunch, protocol::v6::StartSessionRequest},
     task_host::command::terminal_command_for_desktop,
-    workspace_config::WorkspacesFile,
+    workspace_config::{WorkspaceConfig, WorkspacesFile},
 };
 use tonic::Status;
 
 use super::GitTermAgentService;
+
+const INSTRUCTIONS: &str = "terminal-instructions";
 
 #[allow(clippy::result_large_err)]
 pub(super) fn select_cwd(request: &mut StartSessionRequest) -> Result<(), Status> {
@@ -44,6 +46,41 @@ pub(super) fn select_cwd(request: &mut StartSessionRequest) -> Result<(), Status
     Ok(())
 }
 
+/// Remove instruction files left by an agent that did not shut down. Their
+/// terminals ended with it. Call only while holding the agent's store lock.
+pub(super) fn remove_stale_instructions(root: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(root.join(INSTRUCTIONS)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The saved workspace a launch names by UID, or by name when it has no UID.
+/// A name two workspaces share could give a terminal the wrong settings.
+fn launch_workspace<'a>(
+    file: &'a WorkspacesFile,
+    workspace_id: &str,
+) -> Result<Option<&'a WorkspaceConfig>, String> {
+    if let Some(row) = file
+        .workspaces
+        .iter()
+        .find(|row| row.workspace_uid.as_deref() == Some(workspace_id))
+    {
+        return Ok(Some(row));
+    }
+    let mut rows = file
+        .workspaces
+        .iter()
+        .filter(|row| row.name == workspace_id);
+    let row = rows.next();
+    if rows.next().is_some() {
+        return Err(format!(
+            "Two workspaces are named {workspace_id}, so the agent cannot tell which terminal settings to use."
+        ));
+    }
+    Ok(row)
+}
+
 impl GitTermAgentService {
     pub(super) fn prepare_desktop_shell(
         &self,
@@ -67,19 +104,10 @@ impl GitTermAgentService {
         } else {
             None
         };
-        let workspace = document.as_ref().and_then(|file| {
-            file.workspaces
-                .iter()
-                .find(|row| row.workspace_uid.as_deref() == Some(workspace_id))
-                .or_else(|| {
-                    let mut rows = file
-                        .workspaces
-                        .iter()
-                        .filter(|row| row.name == workspace_id);
-                    let row = rows.next()?;
-                    rows.next().is_none().then_some(row)
-                })
-        });
+        let workspace = match document.as_ref() {
+            Some(file) => launch_workspace(file, workspace_id)?,
+            None => None,
+        };
         let mut env = if shell.workspace_environment {
             document
                 .as_ref()
@@ -101,7 +129,7 @@ impl GitTermAgentService {
             if guidelines::starts_a_harness(startup)
                 && (shell.guidelines || shell.instructions.is_some())
             {
-                let instruction_root = root.join("terminal-instructions");
+                let instruction_root = root.join(INSTRUCTIONS);
                 std::fs::create_dir_all(&instruction_root)
                     .map_err(|error| format!("prepare terminal instructions: {error}"))?;
                 let folder = tempfile::tempdir_in(&instruction_root)
@@ -206,6 +234,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let folder = lease.path().to_owned();
+        assert!(folder.starts_with(root.path().join(INSTRUCTIONS)));
         let files: Vec<_> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -217,6 +246,41 @@ mod tests {
         );
         drop(lease);
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn instructions_left_by_a_crashed_agent_are_removed_at_start() {
+        let root = tempfile::tempdir().unwrap();
+        remove_stale_instructions(root.path()).unwrap();
+        let left = root.path().join(INSTRUCTIONS).join("left");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("agent-instructions.md"), "old").unwrap();
+        std::fs::write(root.path().join("token"), "kept").unwrap();
+        remove_stale_instructions(root.path()).unwrap();
+        assert!(!left.exists());
+        assert!(root.path().join("token").exists());
+    }
+
+    #[test]
+    fn a_launch_finds_its_workspace_by_uid_and_refuses_a_shared_name() {
+        let row = |uid: &str, name: &str| {
+            serde_json::json!({
+                "workspace_uid": uid, "name": name, "abbrev": "F", "color": "blue",
+                "dir": "/fixture", "tabs": [],
+            })
+        };
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [row("one", "Shared"), row("two", "Shared"), row("three", "Own")],
+        }))
+        .unwrap();
+        let found = |id| {
+            launch_workspace(&file, id).map(|row| row.and_then(|row| row.workspace_uid.clone()))
+        };
+        assert_eq!(found("two").unwrap().as_deref(), Some("two"));
+        assert_eq!(found("Own").unwrap().as_deref(), Some("three"));
+        assert_eq!(found("Unknown").unwrap(), None);
+        assert!(found("Shared").unwrap_err().contains("Two workspaces"));
     }
 
     #[test]

@@ -227,6 +227,7 @@ async fn preview_claude_turn_keeps_the_desktop_and_agent_stores_untouched() {
         .preview_agent(request(
             &preview,
             Kind::Claude(PreviewClaude {
+                search_path: vec![],
                 cwd: checkout.to_str().unwrap().into(),
                 uid: "gpui-100-1".into(),
                 tools: b"{}".to_vec(),

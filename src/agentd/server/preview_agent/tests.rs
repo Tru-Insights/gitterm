@@ -248,6 +248,7 @@ async fn preview_runs_bundle_agent() {
     let cwd = fixture.root.join("checkout");
     fs::create_dir(&cwd).unwrap();
     let chat_request = fixture.request("claude-preview", Kind::Claude(PreviewClaude {
+        search_path: vec![],
         cwd: cwd.to_str().unwrap().into(),
         uid: "gpui-100-1".into(),
         tools: br#"{"task":{"endpoint":"http://127.0.0.1:1","token":"fixture-tool-marker"},"browser":null}"#.to_vec(),
@@ -463,4 +464,76 @@ fn retention_keeps_three_copies_and_a_copy_pinned_by_another_supervisor() {
     drop(pin);
     prune(&base).unwrap();
     assert!(!copies[0].exists());
+}
+
+#[test]
+fn scratch_recovery_uses_the_child_lease_and_keeps_unknown_legacy_children() {
+    let fixture = Fixture::new();
+    let root = fixture.root.join("scratch");
+    fs::create_dir(&root).unwrap();
+    let stale = root.join("agent-scratch-stale0");
+    let live = root.join("agent-scratch-live00");
+    let legacy = root.join("agent-scratch-legacy");
+    for dir in [&stale, &live, &legacy] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("tasks.json"), b"fixture").unwrap();
+    }
+    drop(pin(&stale).unwrap());
+    let holder = pin(&live).unwrap();
+    lock(&holder, libc::LOCK_SH).unwrap();
+    prune_scratch(&root, false).unwrap();
+    assert!(!stale.exists());
+    assert!(live.is_dir());
+    assert!(legacy.is_dir());
+    drop(holder);
+    prune_scratch(&root, true).unwrap();
+    assert!(!live.exists());
+    assert!(!legacy.exists());
+}
+
+#[test]
+fn preview_claude_uses_the_desktops_version_manager_path_with_a_fixed_environment() {
+    let fixture = Fixture::new();
+    let home = fixture.root.join("home");
+    let managed = home.join(".nvm/versions/node/test/bin");
+    fs::create_dir_all(&managed).unwrap();
+    fs::create_dir_all(home.join(".local/bin")).unwrap();
+    fs::write(home.join(".local/bin/claude"), b"lower priority").unwrap();
+    let executable = managed.join("claude");
+    fs::write(&executable, b"#!/usr/bin/env fixture-runtime\n").unwrap();
+    let runtime = managed.join("fixture-runtime");
+    fs::write(&runtime, b"#!/bin/sh\ntest -z \"${USER-}${LANG-}${HTTP_PROXY-}${HTTPS_PROXY-}${ALL_PROXY-}\" && printf fixture-ready\n").unwrap();
+    for path in [&executable, &runtime] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let root = fixture.root.join("claude-preview");
+    fs::create_dir(&root).unwrap();
+    let preview = Arc::new(
+        Preview::validate(
+            &root,
+            ProtectedRoots::new(&home, [fixture.agent.clone()]).unwrap(),
+        )
+        .unwrap(),
+    );
+    let search_path =
+        executable_search_path(&home, managed.as_os_str().as_encoded_bytes()).unwrap();
+    let selected = std::env::split_paths(&search_path)
+        .map(|dir| dir.join("claude"))
+        .find(|file| file.is_file())
+        .unwrap();
+    assert_eq!(selected, executable);
+    let provider = crate::agentd::claude_preview::Provider::new_with_path(
+        preview,
+        &selected,
+        home,
+        Some(search_path),
+    )
+    .unwrap();
+    let output = std::process::Command::new(provider.spec.executable())
+        .env_clear()
+        .envs(provider.spec.environment())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"fixture-ready");
 }

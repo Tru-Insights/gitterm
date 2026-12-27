@@ -67,6 +67,7 @@ fn stage4_proto_additive() {
                 (9, "provider_checkout_id"),
             ],
             "ReadFileChunk" => &[(4, "signature"), (5, "unchanged")],
+            "PreviewClaude" => &[(4, "search_path")],
             "Session" => &[(10, "git_root")],
             "StartSessionRequest" => &[
                 (10, "local_browser"),

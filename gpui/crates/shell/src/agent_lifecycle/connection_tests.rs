@@ -549,6 +549,7 @@ async fn preview_compatibility_requires_absence_or_a_successful_older_handshake(
     for kind in [
         Kind::Tasks(PreviewTasks {}),
         Kind::Claude(PreviewClaude {
+            search_path: vec![],
             cwd: "/fixture/checkout".into(),
             uid: "preview-1".into(),
             tools: b"{}".to_vec(),

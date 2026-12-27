@@ -123,9 +123,11 @@ impl FixtureFolders {
         list_entries: Option<PathBuf>,
     ) -> HashMap<PathBuf, pb::FolderFact> {
         use std::os::unix::ffi::OsStrExt;
+        // The temp folder has two names on macOS (/var and /private/var).
+        let real = self.0.canonicalize().unwrap_or_else(|_| self.0.clone());
         paths
             .into_iter()
-            .filter(|path| path.starts_with(&self.0))
+            .filter(|path| path.starts_with(&self.0) || path.starts_with(&real))
             .map(|path| {
                 let dir = path.is_dir();
                 let canonical = path.canonicalize().ok();

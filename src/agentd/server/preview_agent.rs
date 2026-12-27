@@ -1,9 +1,11 @@
 //! A Preview child's owner stream is its lifetime lease.
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io,
     net::SocketAddr,
     os::unix::{
+        ffi::OsStringExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
     },
@@ -44,6 +46,7 @@ use crate::agentd::{
 const AGENT_CONFIG: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 const ACCOUNT_HOME: &str = "GITTERM_V6_PREVIEW_ACCOUNT_HOME";
 const SCRATCH: &str = "agent-scratch-";
+const SCRATCH_ROOT_LOCK: &str = ".agent-scratch.lease";
 const STARTUP: Duration = Duration::from_secs(15);
 const REAP: Duration = Duration::from_secs(8);
 
@@ -101,6 +104,10 @@ impl Supervisor {
                     gitterm_core::session::valid_task_host_uid(&chat.uid),
                     "invalid Preview caller"
                 );
+                ensure!(
+                    chat.search_path.len() <= 128 * 1024 && !chat.search_path.contains(&0),
+                    "Invalid Preview search path"
+                );
                 // Validate before spawning. Never include the input in an error.
                 let tools: PreviewTools = serde_json::from_slice(&chat.tools)
                     .map_err(|_| anyhow::anyhow!("invalid Preview tools line"))?;
@@ -151,7 +158,9 @@ impl Supervisor {
             () = tx.closed() => return Ok(()),
         }
         let setup = self.clone();
-        let copy = tokio::task::spawn_blocking(move || setup.stage_copy(&package, &hash)).await??;
+        let root = preview.root().to_owned();
+        let copy =
+            tokio::task::spawn_blocking(move || setup.stage_copy(&package, &hash, &root)).await??;
         let result = self.start(copy, preview, home, kind, tools, tx).await;
         let setup = self.clone();
         let pruned = tokio::task::spawn_blocking(move || {
@@ -205,10 +214,16 @@ impl Supervisor {
         result.and(stopped)
     }
 
-    fn stage_copy(&self, package: &Path, hash: &str) -> Result<CopyLease> {
+    fn stage_copy(&self, package: &Path, hash: &str, root: &Path) -> Result<CopyLease> {
         let _guard = self.copies.lock().unwrap();
         let base = self.root.join("preview");
         create_directory(&base)?;
+        {
+            let _scratch_root = lock_scratch_root(root)?;
+            // Older copies can hold only the executable lease. Reclaim an
+            // unleased legacy scratch once no such child could still own it.
+            prune_scratch(root, copy_leases_idle(&base)?)?;
+        }
         let directory = base.join(hash);
         create_directory(&directory)?;
         let pin = pin(&directory)?;
@@ -272,6 +287,7 @@ impl preview_server::Preview for Supervisor {
 
 struct Scratch {
     folder: tempfile::TempDir,
+    pin: File,
     root: PathBuf,
     home: PathBuf,
 }
@@ -286,10 +302,16 @@ impl Scratch {
             );
             separate_state_root(cwd, [(desktop, "desktop")], "Preview checkout")?;
         }
-        let folder = tempfile::Builder::new()
-            .prefix(SCRATCH)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(preview.root())?;
+        let (folder, pin) = {
+            let _scratch_root = lock_scratch_root(preview.root())?;
+            let folder = tempfile::Builder::new()
+                .prefix(SCRATCH)
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(preview.root())?;
+            let pin = pin(folder.path())?;
+            lock(&pin, libc::LOCK_SH)?;
+            (folder, pin)
+        };
         preview.scoped(folder.path())?;
         for name in ["home", "desktop"] {
             preview.create_private_dir(&folder.path().join(name))?;
@@ -312,6 +334,7 @@ impl Scratch {
         }
         Ok(Self {
             folder,
+            pin,
             root: preview.root().into(),
             home,
         })
@@ -319,16 +342,11 @@ impl Scratch {
 
     fn spawn(self, copy: CopyLease, kind: &Kind) -> Result<Running> {
         let scratch = self.folder.path();
-        let path = std::env::join_paths([
-            self.home.join(".local/bin"),
-            self.home.join(".cargo/bin"),
-            "/opt/homebrew/bin".into(),
-            "/usr/local/bin".into(),
-            "/usr/bin".into(),
-            "/bin".into(),
-            "/usr/sbin".into(),
-            "/sbin".into(),
-        ])?;
+        let search_path = match kind {
+            Kind::Claude(chat) => chat.search_path.as_slice(),
+            Kind::Tasks(_) => &[],
+        };
+        let path = executable_search_path(&self.home, search_path)?;
         let mut command = Command::new(&copy.binary);
         command.arg("serve");
         let claude = match kind {
@@ -359,12 +377,14 @@ impl Scratch {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        let fd = copy.pin.as_raw_fd();
-        // The child's copy lease survives an ungraceful restart of its parent.
+        let descriptors = [copy.pin.as_raw_fd(), self.pin.as_raw_fd()];
+        // The child's copy and scratch leases survive a restart of its parent.
         unsafe {
             command.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
+                for fd in descriptors {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -556,18 +576,105 @@ fn create_directory(path: &Path) -> Result<()> {
     }
 }
 
+fn executable_search_path(home: &Path, requested: &[u8]) -> Result<OsString> {
+    ensure!(
+        requested.len() <= 128 * 1024 && !requested.contains(&0),
+        "Invalid Preview search path"
+    );
+    let requested = OsString::from_vec(requested.to_vec());
+    let mut entries: Vec<_> = std::env::split_paths(&requested)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    for standard in [
+        home.join(".local/bin"),
+        home.join(".cargo/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+        "/usr/sbin".into(),
+        "/sbin".into(),
+    ] {
+        if !entries.contains(&standard) {
+            entries.push(standard);
+        }
+    }
+    Ok(std::env::join_paths(entries)?)
+}
+
 fn pin(path: &Path) -> io::Result<File> {
-    let path = path.join(".lease");
+    open_lease(&path.join(".lease"))
+}
+
+fn open_lease(path: &Path) -> io::Result<File> {
     match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
     {
         Ok(file) => Ok(file),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => checked_state_file(&path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => checked_state_file(path),
         Err(error) => Err(error),
     }
+}
+
+fn lock_scratch_root(root: &Path) -> Result<File> {
+    let lease = open_lease(&root.join(SCRATCH_ROOT_LOCK))?;
+    lock(&lease, libc::LOCK_EX)?;
+    Ok(lease)
+}
+
+fn is_copy_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.len() == 64 && name.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn copy_leases_idle(base: &Path) -> Result<bool> {
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if is_copy_name(&entry.file_name()) && entry.file_type()?.is_dir() {
+            let lease = pin(&entry.path())?;
+            match lock(&lease, libc::LOCK_EX | libc::LOCK_NB) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn prune_scratch(root: &Path, legacy_idle: bool) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let scratch = name
+            .as_encoded_bytes()
+            .strip_prefix(SCRATCH.as_bytes())
+            .is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric)
+            });
+        if !scratch || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        check_directory(&path)?;
+        match checked_state_file(&path.join(".lease")) {
+            Ok(lease) => match lock(&lease, libc::LOCK_EX | libc::LOCK_NB) {
+                Ok(()) => fs::remove_dir_all(path)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if legacy_idle {
+                    fs::remove_dir_all(path)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn lock(file: &File, operation: i32) -> io::Result<()> {
@@ -584,10 +691,7 @@ fn prune(base: &Path) -> Result<()> {
     for entry in fs::read_dir(base)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name.as_encoded_bytes().len() == 64
-            && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
-            && entry.file_type()?.is_dir()
-        {
+        if is_copy_name(&name) && entry.file_type()?.is_dir() {
             let path = entry.path();
             check_directory(&path)?;
             copies.push((entry.metadata()?.modified()?, path));

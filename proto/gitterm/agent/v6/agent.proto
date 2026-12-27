@@ -113,6 +113,8 @@ message PreviewClaude {
   string uid = 2;
   // PreviewTools JSON. Passed through stdin, never logged or passed in argv.
   bytes tools = 3;
+  // The desktop's executable search path, in native Unix bytes.
+  bytes search_path = 4;
 }
 
 message PreviewAgentEndpoint {
