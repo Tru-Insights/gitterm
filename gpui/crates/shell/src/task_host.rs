@@ -31,6 +31,7 @@ pub(crate) type TerminalSpecHook =
 mod agent;
 #[path = "task_host_mirror.rs"]
 mod mirror;
+pub(crate) use mirror::{DurableStoreChanged, MirrorWorkersChanged};
 pub(crate) use mirror::{RECONNECT_AGENT, actions_offline};
 #[path = "task_host_preview.rs"]
 mod preview_child;
@@ -43,6 +44,9 @@ mod launch;
 pub(crate) use launch::restore_claude_terminal;
 #[path = "task_host_panel.rs"]
 mod panel;
+
+pub(crate) struct AgentReady;
+impl gpui::EventEmitter<AgentReady> for TaskHostOwner {}
 
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}

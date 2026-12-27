@@ -427,6 +427,9 @@ impl ChatModel {
             .collect();
         self.link_note = self.link_note.map(|index| first[index]);
         self.thinking = thinking;
+        for index in self.external_rows.values_mut() {
+            *index = first[*index];
+        }
         self.delegation_rows.clear();
         for (index, row) in self.rows.iter_mut().enumerate() {
             if let Some(id) = row

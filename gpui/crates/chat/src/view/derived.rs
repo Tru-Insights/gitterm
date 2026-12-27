@@ -58,6 +58,35 @@ impl Cache {
         }
     }
 
+    /// An external row adds a standalone block to the current turn. It
+    /// cannot change an earlier fold, tool group, or permission request.
+    pub fn append_external_rows(&self, model: &ChatModel, from: usize) {
+        let mut cached = self.transcript.borrow_mut();
+        let Some((key, transcript)) = cached.as_mut() else {
+            return;
+        };
+        if key.revision != self.revision.get()
+            || key.rows != from
+            || key.completed_turns != model.completed_turns.len()
+            || key.live != model.live
+        {
+            return;
+        }
+        let Some(transcript) = Rc::get_mut(transcript) else {
+            return;
+        };
+        let end = model.rows.len();
+        transcript.starts.extend(from..end);
+        transcript.work_at.resize(end, None);
+        transcript.run_at.resize(end, None);
+        let last_turn = transcript.turns.len().checked_sub(1);
+        if let Some(last) = last_turn {
+            transcript.turns[last].end = end;
+        }
+        transcript.turn_at.resize(end, last_turn);
+        key.rows = end;
+    }
+
     pub fn get(&self, model: &ChatModel) -> Rc<Transcript> {
         let key = TranscriptKey {
             revision: self.revision.get(),

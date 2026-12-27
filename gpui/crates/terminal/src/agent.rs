@@ -406,6 +406,7 @@ fn restore_history(terminal: &mut Term<EventProxy>, mut primary: Grid<Cell>) {
 
 #[derive(Default)]
 struct OutputState {
+    run_url_seen: bool,
     instance: Option<String>,
     position: Option<TerminalOutputPosition>,
     parser: Processor,
@@ -620,6 +621,11 @@ async fn drive(
                         } else {
                             state.position = None;
                         }
+                    }
+                }
+                Some(Ok(TerminalRecv::RunUrl(url))) => {
+                    if !std::mem::replace(&mut state.run_url_seen, true) {
+                        events.report_run_url(url);
                     }
                 }
                 Some(Ok(TerminalRecv::Exited(code))) => {

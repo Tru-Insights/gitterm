@@ -13,6 +13,8 @@ pub mod claude_chats;
 #[cfg(unix)]
 mod claude_preview;
 pub mod client;
+#[cfg(target_os = "macos")]
+mod codex_runs;
 pub mod config;
 pub mod device_identity;
 pub mod git;
@@ -20,6 +22,7 @@ pub mod phone_http;
 pub mod phone_push;
 pub mod phones;
 pub mod protocol;
+mod run_url;
 pub mod server;
 pub mod sessions;
 #[cfg(target_os = "macos")]
@@ -61,7 +64,11 @@ mod terminal_logs;
 mod task_executor;
 
 mod task_panel;
+#[cfg(target_os = "macos")]
+mod task_presence;
 mod task_store_handoff;
+#[cfg(target_os = "macos")]
+mod vnode_watch;
 mod worker_recovery;
 pub mod workspace_catalog;
 

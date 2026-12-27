@@ -5,6 +5,8 @@ pub(super) mod admission;
 mod creation;
 mod desktop_edits;
 pub(super) mod disk;
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use disk::fixture_disk_stamp;
 #[cfg(target_os = "macos")]
 pub mod import;
 #[cfg(target_os = "macos")]
@@ -13,6 +15,8 @@ pub(super) mod projection;
 mod repo_command;
 #[cfg(target_os = "macos")]
 pub(super) mod repo_join;
+#[cfg(target_os = "macos")]
+mod repo_keys;
 #[cfg(target_os = "macos")]
 pub mod rpc;
 mod selection;

@@ -121,7 +121,10 @@ async fn create_fixture_workspace(
     let owner = fs::read_to_string(store.join(OWNER_TOKEN_FILE)).unwrap();
     let mut catalog = WorkspaceCatalogClient::new(channel);
     let snapshot = catalog
-        .snapshot(authenticate(CatalogSnapshotRequest {}, owner.trim()))
+        .snapshot(authenticate(
+            CatalogSnapshotRequest::default(),
+            owner.trim(),
+        ))
         .await
         .unwrap()
         .into_inner();

@@ -13,7 +13,10 @@ use super::{
 };
 use crate::agentd::protocol::v6 as pb;
 
-pub struct WorkRpc(pub Arc<Stage4Services>);
+pub struct WorkRpc(
+    pub Arc<Stage4Services>,
+    pub tokio::sync::broadcast::Sender<std::path::PathBuf>,
+);
 
 #[allow(clippy::result_large_err)]
 fn inactive() -> Status {
@@ -47,8 +50,21 @@ impl pb::work_server::Work for WorkRpc {
                 .await
                 .map_err(|error| Status::internal(format!("watch desktop identity: {error}")))?
                 .map_err(|status| *status)?;
-        let keys = work_jobs::interest(request.into_inner().interest_keys)?;
-        let watcher = self.work()?.watch(device.device_id, keys);
+        let request = request.into_inner();
+        let keys = work_jobs::interest(request.interest_keys)?;
+        let work = self.work()?;
+        let mut watcher = work.watch(device.device_id, keys);
+        if let Some(uid) = request.documents_workspace_uid {
+            let documents = self
+                .0
+                .work_task_owner()
+                .ok_or_else(|| "Work document owner is unavailable.".to_owned())
+                .and_then(|host| {
+                    work.documents
+                        .watch(uid, self.0.catalog.clone(), host, self.1.subscribe())
+                });
+            watcher = watcher.with_documents(documents);
+        }
         let events = stream::unfold(
             (watcher, revoked),
             |(mut watcher, mut revoked)| async move {
@@ -72,6 +88,9 @@ impl pb::work_server::Work for WorkRpc {
         let keys = work_jobs::interest(request.keys)?;
         let work = self.work()?;
         let queued = work.set_interest(&request.stream_id, &device.device_id, keys)?;
+        if request.refresh_documents {
+            work.refresh_documents(&request.stream_id, &device.device_id);
+        }
         let applied = tokio::select! {
             _ = work.stopping.cancelled() => return Err(Status::unavailable("agent is stopping")),
             reply = queued => reply.map_err(|_| Status::not_found("Work stream has closed"))?,

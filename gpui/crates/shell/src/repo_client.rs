@@ -290,6 +290,54 @@ pub(crate) struct FixtureScope(
 impl gpui::Global for FixtureScope {}
 
 #[cfg(test)]
+type RequestCounts = std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>;
+
+#[cfg(test)]
+static REQUEST_COUNTS: std::sync::LazyLock<RequestCounts> =
+    std::sync::LazyLock::new(RequestCounts::default);
+
+#[cfg(test)]
+pub(crate) struct FixtureRequests {
+    reference: String,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl FixtureRequests {
+    pub(crate) fn record(config: &gitterm_core::remote::config::RemoteAgentConfig) -> Self {
+        let gitterm_core::remote::config::RemoteAgentAuthConfig::Token { token_ref } = &config.auth;
+        let reference = token_ref.clone();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        assert!(
+            REQUEST_COUNTS
+                .lock()
+                .unwrap()
+                .insert(reference.clone(), count.clone())
+                .is_none()
+        );
+        Self { reference, count }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixtureRequests {
+    fn drop(&mut self) {
+        REQUEST_COUNTS.lock().unwrap().remove(&self.reference);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn record_fixture_request(reference: &str) {
+    if let Some(count) = REQUEST_COUNTS.lock().unwrap().get(reference) {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn attach_fixture_scope(
     cx: &mut gpui::VisualTestContext,
     checkout: &std::path::Path,

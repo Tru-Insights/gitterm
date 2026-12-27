@@ -289,19 +289,6 @@ fn chat_font_clamps_and_writes_only_preview(cx: &mut TestAppContext) {
     });
 }
 
-#[test]
-fn run_output_url_matches_iced_patterns() {
-    assert_eq!(
-        bottom_panel::output_url("Server at http://localhost:3000)"),
-        Some("http://localhost:3000".into())
-    );
-    assert_eq!(
-        bottom_panel::output_url("listening on :4000"),
-        Some("http://localhost:4000".into())
-    );
-    assert_eq!(bottom_panel::output_url("port 0"), None);
-}
-
 #[gpui::test]
 fn preview_usage_keeps_filters_and_shows_plan_limits_unavailable(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);

@@ -918,6 +918,7 @@ impl Stage4Live {
     pub(crate) fn watch_work(
         &self,
         keys: Vec<String>,
+        workspace_uid: Option<String>,
     ) -> Option<(
         crate::work_client::Watch,
         tokio::sync::mpsc::Receiver<crate::work_client::Update>,
@@ -927,6 +928,7 @@ impl Stage4Live {
             self.0.runtime.handle(),
             session,
             keys,
+            workspace_uid,
         ))
     }
 

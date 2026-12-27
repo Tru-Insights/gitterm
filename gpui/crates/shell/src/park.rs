@@ -826,7 +826,7 @@ impl Shell {
                 closed.push((at, row));
             }
         }
-        for saved in self.saved_facts.snapshot().parked_rows {
+        for saved in self.saved_facts.shared_snapshot().parked_rows.iter() {
             if cx
                 .try_global::<crate::workspace_config::LiveWorkspaces>()
                 .is_some()
@@ -853,13 +853,16 @@ impl Shell {
             closed.push((
                 at,
                 ParkedRow {
-                    id: saved.key,
+                    id: saved.key.clone(),
                     workspace: Some(saved.workspace),
                     chats: saved.chats,
-                    info: saved.info,
+                    info: saved.info.clone(),
                     running: false,
                     color: hsla(saved.color),
-                    pr_news: saved.news.map(|news| (news.label, hsla(news.color))),
+                    pr_news: saved
+                        .news
+                        .as_ref()
+                        .map(|news| (news.label.clone(), hsla(news.color))),
                 },
             ));
         }
@@ -957,7 +960,13 @@ impl Shell {
         if self.park_sheet.is_some() || self.settings_sheet.is_some() {
             return;
         }
-        let groups = self.saved_facts.snapshot().ready_groups;
+        let groups = self
+            .saved_facts
+            .shared_snapshot()
+            .ready_groups
+            .iter()
+            .map(|row| (**row).clone())
+            .collect();
         let sheet = cx.new(|cx| crate::park_sheet::ParkSheet::ready(groups, window, cx));
         self.mount_list_sheet(sheet, window, cx);
     }
@@ -1438,7 +1447,7 @@ mod live_tests {
             order: None,
             workspace: catalog.closed()[0].clone(),
             closed: catalog.closed().to_vec(),
-            repos: catalog.repos.clone(),
+            repos: catalog.repos.to_vec(),
         };
         store.iced = Some(catalog);
         cx.update(|cx| {

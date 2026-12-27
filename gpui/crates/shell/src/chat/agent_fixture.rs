@@ -305,6 +305,49 @@ fn ci_builds_the_root_agent_before_the_gpui_fixture_suite() {
 }
 
 #[test]
+#[ignore = "set GITTERM_V6_FIXTURE_AGENT to a pre-repo-keys agent, such as 2b487c53"]
+fn older_agent_reports_repo_settings_unavailable_after_catalog_connects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let source = root.join("desktop");
+    let checkout = root.join("checkout");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    fs::write(
+        source.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{"name":"Fixture", "abbrev":"F", "color":"blue", "dir":checkout, "tabs":[]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_agent, desktop) = AgentFixture::desktop(&root, &source);
+    let (initial, mut updates) = desktop.repo_keys().unwrap().subscribe();
+    let update = if initial.error.is_some() {
+        initial
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                (*tokio::time::timeout(Duration::from_secs(10), updates.recv())
+                    .await
+                    .unwrap()
+                    .unwrap())
+                .clone()
+            })
+    };
+    assert_eq!(
+        update.error.as_deref(),
+        Some("Repo settings need an updated agent")
+    );
+    assert!(!update.replace);
+    assert!(update.rows.is_empty());
+}
+
+#[test]
 fn live_workspace_actions_survive_reconnect_with_historical_bytes_unchanged() {
     use gitterm_core::{
         desktop_store::DesktopStore, remote::catalog::Mutation, state_lock::StateLock,

@@ -47,7 +47,10 @@ mod device_views;
 use crate::remote::{
     catalog::Mutation,
     client::RemoteAgentBackend,
-    protocol::v6::{CatalogDocument, CatalogMutationReceipt, CatalogWatchEvent},
+    protocol::v6::{
+        catalog_watch_event::Event as CatalogEvent, CatalogDocument, CatalogMutationReceipt,
+        CatalogRepoKey, CatalogRepoKeys, CatalogWatchEvent,
+    },
 };
 use catalog_owner::{owner_edit, CatalogOwner};
 use device_views::{host_only, DeviceViews};
@@ -74,6 +77,148 @@ struct StoreState {
 type CatalogUpdates = tokio::sync::watch::Sender<CatalogUpdate>;
 pub type CatalogUpdate = Result<Option<(u64, Arc<WorkspacesFile>)>, Arc<str>>;
 type PublishedWorkspaces = Arc<std::sync::RwLock<Result<Arc<WorkspacesFile>, String>>>;
+
+pub struct RepoKeys {
+    state: Mutex<RepoKeysState>,
+    changes: tokio::sync::broadcast::Sender<Arc<CatalogRepoKeys>>,
+}
+
+#[derive(Default)]
+struct RepoKeysState {
+    seeded: bool,
+    received_frame: bool,
+    values: std::collections::HashMap<String, Vec<u8>>,
+    revision: u64,
+    error: Option<String>,
+}
+
+impl RepoKeys {
+    fn new() -> Self {
+        Self {
+            state: Mutex::default(),
+            changes: tokio::sync::broadcast::channel(32).0,
+        }
+    }
+
+    fn catalog_snapshot(&self, revision: u64, repo_keys_follow: bool) {
+        let mut state = self.state.lock().unwrap();
+        if repo_keys_follow || state.received_frame {
+            return;
+        }
+        let error = "Repo settings need an updated agent";
+        if state.error.as_deref() != Some(error) {
+            let update = CatalogRepoKeys {
+                revision,
+                error: Some(error.into()),
+                ..Default::default()
+            };
+            state.error.clone_from(&update.error);
+            let _ = self.changes.send(Arc::new(update));
+        }
+    }
+
+    fn disconnected(&self, error: String) {
+        let update = CatalogRepoKeys {
+            error: Some(error),
+            ..Default::default()
+        };
+        let mut state = self.state.lock().unwrap();
+        state.received_frame = false;
+        state.error.clone_from(&update.error);
+        let _ = self.changes.send(Arc::new(update));
+    }
+
+    fn accept(&self, update: CatalogRepoKeys) {
+        let mut state = self.state.lock().unwrap();
+        state.received_frame = true;
+        if update.replace {
+            state.values.clear();
+            state.seeded = true;
+        }
+        if update.error.is_none() {
+            state.revision = update.revision;
+            for row in &update.rows {
+                if let Some(canonical) = &row.canonical_path {
+                    state
+                        .values
+                        .insert(row.configured_path.clone(), canonical.clone());
+                } else {
+                    state.values.remove(&row.configured_path);
+                }
+            }
+        }
+        state.error.clone_from(&update.error);
+        let _ = self.changes.send(Arc::new(update));
+    }
+
+    pub fn subscribe(
+        &self,
+    ) -> (
+        CatalogRepoKeys,
+        tokio::sync::broadcast::Receiver<Arc<CatalogRepoKeys>>,
+    ) {
+        let state = self.state.lock().unwrap();
+        let snapshot = CatalogRepoKeys {
+            revision: state.revision,
+            replace: state.seeded,
+            rows: state
+                .values
+                .iter()
+                .map(|(path, canonical)| CatalogRepoKey {
+                    configured_path: path.clone(),
+                    canonical_path: Some(canonical.clone()),
+                })
+                .collect(),
+            error: state.error.clone(),
+        };
+        (snapshot, self.changes.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod repo_keys_tests {
+    use super::*;
+    use prost::Message as _;
+
+    #[test]
+    fn repo_keys_start_unseeded_without_an_update_notice() {
+        let keys = RepoKeys::new();
+        let (unseeded, mut changes) = keys.subscribe();
+        assert!(!unseeded.replace);
+        assert_eq!(unseeded.error, None);
+        keys.catalog_snapshot(1, true);
+        assert!(changes.try_recv().is_err());
+        keys.accept(CatalogRepoKeys {
+            replace: true,
+            revision: 1,
+            ..Default::default()
+        });
+        assert!(changes.try_recv().unwrap().replace);
+        assert!(keys.subscribe().0.replace);
+    }
+
+    #[test]
+    fn older_catalog_wire_snapshot_enables_the_repo_settings_notice() {
+        // A catalog snapshot produced with the previous schema has no
+        // field 5, even when the client opted in to repo keys.
+        let snapshot =
+            crate::remote::protocol::v6::CatalogDocument::decode(&b"\x0a\x07fixture\x10\x01"[..])
+                .unwrap();
+        let keys = RepoKeys::new();
+        let (_, mut changes) = keys.subscribe();
+        keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
+        assert_eq!(
+            changes.try_recv().unwrap().error.as_deref(),
+            Some("Repo settings need an updated agent")
+        );
+        keys.accept(CatalogRepoKeys {
+            replace: true,
+            revision: 1,
+            ..Default::default()
+        });
+        assert_eq!(changes.try_recv().unwrap().error, None);
+    }
+}
 
 impl std::ops::Deref for StoreState {
     type Target = Snapshot;
@@ -356,6 +501,7 @@ struct Inner {
     root: PathBuf,
     catalog: bool,
     catalog_updates: Option<tokio::sync::watch::Receiver<CatalogUpdate>>,
+    repo_keys: Option<Arc<RepoKeys>>,
     published_workspaces: Option<PublishedWorkspaces>,
     _stop_catalog_watch: Option<tokio::sync::watch::Sender<bool>>,
     sender: mpsc::Sender<Command>,
@@ -471,11 +617,33 @@ impl DesktopStore {
         let (catalog_sender, catalog_events) = mpsc::channel();
         let (mut owner, mut views, mut catalog_updates, mut update_receiver, mut stop_watch) =
             (None, None, None, None, None);
+        let mut repo_keys = None;
         if let Some((initial, device_views, backend)) = catalog_state {
             let (updates, updates_rx) = tokio::sync::watch::channel(Ok(None));
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let events = sender.clone();
+            let keys = Arc::new(RepoKeys::new());
+            repo_keys = Some(keys.clone());
             catalog_owner::watch(backend, stopped, move |event| {
+                let event = match event {
+                    Ok(event) => {
+                        match event.event {
+                            Some(CatalogEvent::RepoKeys(update)) => {
+                                keys.accept(update);
+                                return true;
+                            }
+                            Some(CatalogEvent::Snapshot(ref snapshot)) => {
+                                keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
+                            }
+                            _ => {}
+                        }
+                        Ok(event)
+                    }
+                    Err(error) => {
+                        keys.disconnected(error.clone());
+                        Err(error)
+                    }
+                };
                 catalog_sender.send(event).is_ok() && events.send(Command::CatalogEvent).is_ok()
             })?;
             owner = Some(initial);
@@ -519,6 +687,7 @@ impl DesktopStore {
             root,
             catalog,
             catalog_updates: update_receiver,
+            repo_keys,
             published_workspaces,
             _stop_catalog_watch: stop_watch,
             sender,
@@ -538,6 +707,10 @@ impl DesktopStore {
     /// the last acknowledged projection visible with an explicit error.
     pub fn watch_catalog(&self) -> Option<tokio::sync::watch::Receiver<CatalogUpdate>> {
         self.0.catalog_updates.clone()
+    }
+
+    pub fn repo_keys(&self) -> Option<Arc<RepoKeys>> {
+        self.0.repo_keys.clone()
     }
 
     /// The current projection read without waiting for the workspace writer.

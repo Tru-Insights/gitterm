@@ -489,7 +489,9 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
                             tail.drain(..tail.len() - 64);
                         }
                     }
-                    TerminalRecv::Replay { .. } => panic!("unexpected replay envelope"),
+                    TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_) => {
+                        panic!("unexpected replay envelope")
+                    }
                     TerminalRecv::Exited(_) => break,
                 }
             }
@@ -506,6 +508,7 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
             let mut recovered = false;
             while let Some(frame) = original.next().await {
                 match frame.unwrap() {
+                    TerminalRecv::RunUrl(_) => panic!("unexpected run URL"),
                     TerminalRecv::Replay { data, .. } => {
                         recovered |= data.ends_with(b"\x1b]2;DONE\x07");
                     }
@@ -572,7 +575,7 @@ fn slow_reader_is_byte_exact(root: &Path, client: &RemoteAgentBackend, expected:
                         assert_eq!(code, 0);
                         break;
                     }
-                    TerminalRecv::Replay { .. } => panic!("unexpected reset within live budget"),
+                    TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_) => panic!("unexpected reset within live budget"),
                 }
             }
             let mut encoded = b"\x1b[2J\x1b[3J\x1b[H".to_vec();
@@ -799,7 +802,9 @@ fn slow_sole_reader_retains_scrollback_and_every_byte() {
                         assert_eq!(code, 0);
                         break;
                     }
-                    TerminalRecv::Replay { .. } => panic!("sole reader lost its live cursor"),
+                    TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_) => {
+                        panic!("sole reader lost its live cursor")
+                    }
                 }
             }
             let mut expected = BURST_LINE.repeat(BURST_LINES);
@@ -837,6 +842,7 @@ fn competing_reader_recovers_lag_with_replay() {
             loop {
                 match output.next().await.expect("lagged terminal exit").unwrap() {
                     TerminalRecv::Data(bytes) => tail.extend(bytes),
+                    TerminalRecv::RunUrl(_) => panic!("unexpected run URL"),
                     TerminalRecv::Replay { data, .. } => {
                         reset = true;
                         tail = data.to_vec();

@@ -28,6 +28,9 @@ use crate::agentd::protocol::v6 as pb;
 use crate::agentd::server::GitTermAgentService;
 use crate::agentd::workspace_catalog::{import::ImportPaths, rpc::CatalogService};
 
+#[path = "stage7_idle_budget_tests.rs"]
+mod stage7_idle_budget_tests;
+
 const LOCAL_TOKEN: &str = "synthetic-relay-owner";
 pub(super) const REMOTE_TOKEN: &str = "synthetic-relay-upstream";
 const ROTATED_TOKEN: &str = "synthetic-rotated-upstream";
@@ -51,10 +54,24 @@ struct Local {
 impl Local {
     async fn new(address: std::net::SocketAddr) -> Self {
         let fixture = fixture_with(b"{}", true).await;
+        let catalog = Self::catalog(&fixture, false).await;
+        Self::with_catalog(address, fixture, catalog).await
+    }
+
+    async fn catalog(fixture: &Fixture, seed: bool) -> CatalogService {
         let root = fixture.services.host.root().parent().unwrap();
         let relay_catalog = root.join("relay-catalog");
         std::fs::create_dir(&relay_catalog).unwrap();
-        let catalog = CatalogService::start(
+        if seed {
+            let snapshot = fixture.services.catalog.snapshot().unwrap();
+            crate::agentd::workspace_catalog::initialize(
+                &relay_catalog,
+                snapshot.activation.clone(),
+                snapshot.document.clone(),
+            )
+            .unwrap();
+        }
+        CatalogService::start(
             ImportPaths {
                 source: root.join("desktop"),
                 agent: relay_catalog,
@@ -66,7 +83,14 @@ impl Local {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn with_catalog(
+        address: std::net::SocketAddr,
+        fixture: Fixture,
+        catalog: CatalogService,
+    ) -> Self {
         let remote = RemoteAgentClientConfig {
             remote_id: "fixture".into(),
             name: "Fixture remote".into(),
@@ -109,6 +133,17 @@ impl Local {
         Running<std::net::SocketAddr>,
         Arc<super::rpc::Stage4Services>,
     ) {
+        let (running, services, _) = self.serve_with_agent().await;
+        (running, services)
+    }
+
+    async fn serve_with_agent(
+        &self,
+    ) -> (
+        Running<std::net::SocketAddr>,
+        Arc<super::rpc::Stage4Services>,
+        GitTermAgentService,
+    ) {
         self.serve_configured(|service| service).await
     }
 
@@ -118,6 +153,7 @@ impl Local {
     ) -> (
         Running<std::net::SocketAddr>,
         Arc<super::rpc::Stage4Services>,
+        GitTermAgentService,
     ) {
         let bound = local_owner_server::bind(self.fixture.services.host.root())
             .await
@@ -140,12 +176,13 @@ impl Local {
             .with_stage4_fixture(services.clone(), Some(self.catalog.clone()))
             .with_attention_fixture(self.catalog.writer());
         let service = configure(service);
+        let serving = service.clone();
         let task = tokio::spawn(async move {
-            local_owner_server::serve(service, identity, Arc::new(LOCAL_TOKEN.into()), bound)
+            local_owner_server::serve(serving, identity, Arc::new(LOCAL_TOKEN.into()), bound)
                 .await
                 .unwrap()
         });
-        (Running(address, task), services)
+        (Running(address, task), services, service)
     }
 
     async fn open(&self) -> Stage4Session {
@@ -1010,6 +1047,9 @@ async fn relay_strips_credentials() {
     );
     request
         .metadata_mut()
+        .insert(metadata::CHAT_EXTERNAL_RUNS_HEADER, "1".parse().unwrap());
+    request
+        .metadata_mut()
         .insert("fake-client-header", "discard".parse().unwrap());
     client.handshake(request).await.unwrap();
     let seen = upstream.0 .1.seen.lock().unwrap();
@@ -1023,6 +1063,7 @@ async fn relay_strips_credentials() {
         headers[metadata::WORKSPACE_UID_SELECTOR],
         "fixture-workspace"
     );
+    assert_eq!(headers[metadata::CHAT_EXTERNAL_RUNS_HEADER], "1");
     for key in [
         CONNECTION,
         DEVICE,
@@ -2070,7 +2111,10 @@ async fn older_catalog_and_checkout_streams_keep_their_slot_on_transient_failure
     *upstream.catalog_error.lock().unwrap() = Some(Code::Internal);
     *upstream.status_error.lock().unwrap() = Some(Code::ResourceExhausted);
     let mut catalog = pb::workspace_catalog_client::WorkspaceCatalogClient::new(channel.clone())
-        .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+        .watch(stage7(selected(
+            pb::CatalogSnapshotRequest::default(),
+            proof,
+        )))
         .await
         .unwrap()
         .into_inner();
@@ -2243,7 +2287,10 @@ async fn relayed_stream_count_within_cap() {
         for _ in 0..2 {
             streams.push(Box::new(
                 catalog
-                    .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+                    .watch(stage7(selected(
+                        pb::CatalogSnapshotRequest::default(),
+                        proof,
+                    )))
                     .await
                     .unwrap()
                     .into_inner(),

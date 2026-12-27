@@ -277,9 +277,42 @@ async fn paired_phone_can_read_even_if_closed_but_cannot_mutate_the_catalog() {
 }
 
 #[tokio::test]
+async fn catalog_repo_keys_are_opt_in_and_owner_only() {
+    let mut fixture = Fixture::start().await;
+    let mut stream = fixture
+        .client
+        .watch(authenticated(
+            "fixture-owner",
+            CatalogSnapshotRequest { repo_keys: true },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Event::Snapshot(snapshot)) = stream.message().await.unwrap().unwrap().event else {
+        panic!("expected catalog snapshot")
+    };
+    assert!(snapshot.repo_keys_follow);
+    let message = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(Event::RepoKeys(keys)) = message.event else {
+        panic!("expected canonical keys")
+    };
+    assert_eq!(keys.error, None);
+    assert!(keys.replace);
+    assert!(keys
+        .rows
+        .iter()
+        .any(|row| row.configured_path == "/fixture/0"
+            && row.canonical_path.as_deref() == Some(b"/fixture/0")));
+}
+
+#[tokio::test]
 async fn denied_credentials_get_no_catalog_and_read_projections_never_include_private_fields() {
     let mut fixture = Fixture::start().await;
-    let request = || authenticated("unknown", CatalogSnapshotRequest {});
+    let request = || authenticated("unknown", CatalogSnapshotRequest::default());
     assert_eq!(
         fixture.client.snapshot(request()).await.unwrap_err().code(),
         tonic::Code::PermissionDenied
@@ -306,7 +339,10 @@ async fn denied_credentials_get_no_catalog_and_read_projections_never_include_pr
     for token in ["fixture-shared", &fixture.phone] {
         let mut watch = fixture
             .client
-            .watch(authenticated(token, CatalogSnapshotRequest {}))
+            .watch(authenticated(
+                token,
+                CatalogSnapshotRequest { repo_keys: true },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -383,7 +419,10 @@ async fn desktop_tabs_keep_private_fields_on_the_host_and_reject_phone_access() 
         .unwrap();
     let full = fixture
         .client
-        .snapshot(authenticated("fixture-owner", CatalogSnapshotRequest {}))
+        .snapshot(authenticated(
+            "fixture-owner",
+            CatalogSnapshotRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -479,7 +518,10 @@ async fn legacy_tabs_import_only_on_the_owner_and_keep_the_host_inventory_on_ret
 
     let full = fixture
         .client
-        .snapshot(authenticated("fixture-owner", CatalogSnapshotRequest {}))
+        .snapshot(authenticated(
+            "fixture-owner",
+            CatalogSnapshotRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -509,7 +551,10 @@ async fn phone_watch_skips_host_selection_and_keeps_its_revision_chain() {
     let mut fixture = Fixture::start().await;
     let mut watch = fixture
         .client
-        .watch(authenticated(&fixture.phone, CatalogSnapshotRequest {}))
+        .watch(authenticated(
+            &fixture.phone,
+            CatalogSnapshotRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -750,7 +795,10 @@ async fn phone_watch_keeps_catalog_order_when_a_legacy_row_becomes_visible() {
     let mut fixture = Fixture::start().await;
     let mut watch = fixture
         .client
-        .watch(authenticated(&fixture.phone, CatalogSnapshotRequest {}))
+        .watch(authenticated(
+            &fixture.phone,
+            CatalogSnapshotRequest::default(),
+        ))
         .await
         .unwrap()
         .into_inner();

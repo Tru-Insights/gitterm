@@ -1220,6 +1220,7 @@ dependencies = [
  "hyper-util",
  "image",
  "libc",
+ "notify",
  "objc2",
  "plist",
  "portable-pty",

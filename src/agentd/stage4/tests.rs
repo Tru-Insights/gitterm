@@ -46,8 +46,18 @@ fn stage4_proto_additive() {
         let mut current = current.clone();
         let added_fields: &[(i32, &str)] = match message.name() {
             "HandshakeResponse" => &[(10, "subsystems")],
-            "WatchTasksRequest" => &[(1, "pr_deltas"), (2, "progress")],
-            "WatchTasksEvent" => &[(6, "subsystems"), (7, "task_progress")],
+            "WatchTasksRequest" => &[(1, "pr_deltas"), (2, "progress"), (3, "presence")],
+            "WatchTasksEvent" => &[
+                (6, "subsystems"),
+                (7, "task_progress"),
+                (8, "task_presence"),
+                (9, "durable_changes"),
+            ],
+            "CatalogSnapshotRequest" => &[(1, "repo_keys")],
+            "CatalogDocument" => &[(5, "repo_keys_follow")],
+            "CatalogWatchEvent" => &[(3, "repo_keys")],
+            "PrWatchAction" => &[(2, "review_scope")],
+            "TerminalOutput" => &[(4, "run_url")],
             "ListDirRequest" => &[(5, "workspace_uid"), (6, "root_id"), (7, "relative_path")],
             "ReadFileRequest" => &[
                 (5, "workspace_uid"),
@@ -61,7 +71,11 @@ fn stage4_proto_additive() {
             "TaskHostEvent" => &[(10, "task_host_error_changed")],
             "ReplayDone" => &[(2, "link_generation")],
             "ClaudeChatServerMessage" => &[(5, "followed_checkout")],
-            "HostActionRequest" => &[(15, "inspect_task_worktree")],
+            "HostActionRequest" => &[
+                (15, "inspect_task_worktree"),
+                (16, "archive_finished_tasks"),
+                (17, "snapshot_maintenance"),
+            ],
             _ => &[],
         };
         current

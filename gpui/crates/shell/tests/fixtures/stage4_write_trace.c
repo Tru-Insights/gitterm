@@ -2,12 +2,16 @@
 // Record write-intent opens as well as namespace changes. An end-of-phase
 // directory diff would miss an unchanged rewrite, failed open or temp file.
 #include <dlfcn.h>
+#include <dirent.h>
+#include <CoreServices/CoreServices.h>
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,10 +26,22 @@
     }
 
 static const char *const root_vars[] = {
-    "GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR", "GITTERM_GPUI_CONFIG_DIR", "HOME"
+    "GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR", "GITTERM_GPUI_CONFIG_DIR", "HOME",
+    "GITTERM_STAGE7_AUDIT_CHECKOUT"
 };
 
 static int cold_live(void);
+static atomic_bool stage7_down;
+
+// The Stage 7 child enables the traps after stopping its disposable agent.
+// The fixture's own startup and teardown must still be able to spawn.
+__attribute__((visibility("default"))) void stage7_begin_agent_down_trace(void) {
+    atomic_store(&stage7_down, 1);
+}
+
+static int trap_effects(void) {
+    return cold_live() || atomic_load(&stage7_down);
+}
 
 __attribute__((constructor))
 static void ready(void) {
@@ -48,7 +64,7 @@ static void trace(const char *operation, int dir, const char *path) {
         path = absolute;
     }
     for (size_t root_index = 0; root_index < sizeof(root_vars) / sizeof(root_vars[0]); root_index++) {
-        if (strcmp(root_vars[root_index], "HOME") == 0 && !cold_live())
+        if (strcmp(root_vars[root_index], "HOME") == 0 && !trap_effects())
             continue;
         const char *root = getenv(root_vars[root_index]);
         if (!root)
@@ -83,9 +99,14 @@ static int write_open(int flags) {
     return flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC);
 }
 
+static void audit_open_intent(int dir, const char *path, int flags) {
+    if (write_open(flags)) trace("open", dir, path);
+    else if (atomic_load(&stage7_down)) trace("read", dir, path);
+}
+
 #define OPEN(replace, original)                                               \
     static int replace(const char *path, int flags, ...) {                     \
-        if (write_open(flags)) trace("open", AT_FDCWD, path);                 \
+        audit_open_intent(AT_FDCWD, path, flags);                              \
         if (!(flags & O_CREAT)) return original(path, flags);                  \
         va_list args;                                                         \
         va_start(args, flags);                                                \
@@ -97,7 +118,7 @@ static int write_open(int flags) {
 
 #define OPENAT(replace, original)                                             \
     static int replace(int dir, const char *path, int flags, ...) {            \
-        if (write_open(flags)) trace("open", dir, path);                      \
+        audit_open_intent(dir, path, flags);                                  \
         if (!(flags & O_CREAT)) return original(dir, path, flags);             \
         va_list args;                                                         \
         va_start(args, flags);                                                \
@@ -116,9 +137,16 @@ OPENAT(audit_openat_nocancel, openat_nocancel);
 
 static FILE *audit_fopen(const char *path, const char *mode) {
     if (strpbrk(mode, "wa+")) trace("open", AT_FDCWD, path);
+    else if (atomic_load(&stage7_down)) trace("read", AT_FDCWD, path);
     return fopen(path, mode);
 }
 INTERPOSE(audit_fopen, fopen);
+
+static DIR *audit_opendir(const char *path) {
+    if (atomic_load(&stage7_down)) trace("read", AT_FDCWD, path);
+    return opendir(path);
+}
+INTERPOSE(audit_opendir, opendir);
 
 static int audit_rename(const char *src, const char *dst) {
     trace("rename-from", AT_FDCWD, src);
@@ -190,8 +218,31 @@ static void effect(const char *kind, const char *detail) {
         _exit(125);
 }
 
+static Boolean audit_fsevents_start(FSEventStreamRef stream) {
+    if (atomic_load(&stage7_down)) {
+        effect("watch", "FSEventStreamStart");
+        return false;
+    }
+    return FSEventStreamStart(stream);
+}
+INTERPOSE(audit_fsevents_start, FSEventStreamStart);
+
+static int audit_connect(int fd, const struct sockaddr *address, socklen_t length) {
+    // The other-Mac fixture uses a distinct, unreachable endpoint. Only the
+    // local agent may dial it, including during host failover.
+    if (atomic_load(&stage7_down) && address->sa_family == AF_INET &&
+        length >= sizeof(struct sockaddr_in) &&
+        ((const struct sockaddr_in *)address)->sin_port == htons(1)) {
+        effect("connect", "fixture other Mac");
+        errno = EPERM;
+        return -1;
+    }
+    return connect(fd, address, length);
+}
+INTERPOSE(audit_connect, connect);
+
 static int audit_bind(int fd, const struct sockaddr *addr, socklen_t len) {
-    if (cold_live() && (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
+    if (trap_effects() && (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
         effect("bind", "Internet socket");
         errno = EPERM;
         return -1;
@@ -201,7 +252,7 @@ static int audit_bind(int fd, const struct sockaddr *addr, socklen_t len) {
 INTERPOSE(audit_bind, bind);
 
 static int audit_listen(int fd, int backlog) {
-    if (cold_live()) {
+    if (trap_effects()) {
         effect("listen", "socket");
         errno = EPERM;
         return -1;
@@ -215,7 +266,7 @@ INTERPOSE(audit_listen, listen);
                        const posix_spawn_file_actions_t *actions,              \
                        const posix_spawnattr_t *attrs,                         \
                        char *const argv[], char *const env[]) {                \
-        if (cold_live()) {                                                     \
+        if (trap_effects()) {                                                  \
             effect("spawn", path);                                             \
             return EPERM;                                                      \
         }                                                                      \
@@ -227,7 +278,7 @@ SPAWN(audit_spawn, posix_spawn);
 SPAWN(audit_spawnp, posix_spawnp);
 
 static int audit_execve(const char *path, char *const argv[], char *const env[]) {
-    if (cold_live()) {
+    if (trap_effects()) {
         effect("spawn", path);
         errno = EPERM;
         return -1;

@@ -1,5 +1,8 @@
 //! Iced's turn-end title refresh and snapshot housekeeping, independent of selection.
 use super::*;
+use gitterm_core::remote::protocol::v6::{
+    SnapshotMaintenanceAction, snapshot_maintenance_action::Scope as SnapshotScope,
+};
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -13,64 +16,55 @@ const SNAPSHOT_SWEEP: Duration = Duration::from_secs(3600);
 #[path = "quit_tests.rs"]
 mod quit_tests;
 
-fn snapshot_agent(
-    cx: &gpui::App,
-) -> Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>> {
-    cx.try_global::<crate::pr_live::LivePrs>()
-        .map(|live| live.link())
-}
-
-fn snapshot_job(
-    root: PathBuf,
-    workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
-    chats: Option<Vec<String>>,
-    agent: Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>>,
-) -> SnapshotJob {
-    Box::new(move |control| {
-        if (control.cancelled)() {
-            return Err("snapshot maintenance cancelled at shutdown".into());
-        }
-        let roots = gitterm_core::turn_snapshots::SnapshotRoots::new(
-            root.join("turn-snapshots"),
-            std::env::temp_dir(),
-        )?;
-        let mut dirs: std::collections::BTreeSet<PathBuf> = workspaces
-            .iter()
-            .filter(|w| {
-                !w.is_legacy_remote()
-                    && matches!(
-                        w.location,
-                        None | Some(
-                            gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
-                        )
-                    )
-            })
-            .flat_map(|w| &w.tabs)
-            .map(|t| PathBuf::from(t.repo_dir.as_ref().unwrap_or(&t.dir)))
-            .collect();
-        if let Some(agent) = agent {
-            match agent.and_then(|link| link.snapshot_checkouts()) {
-                Ok(paths) => dirs.extend(paths.into_iter().map(PathBuf::from)),
-                Err(error) => eprintln!("[turns] read recorded snapshot checkouts: {error}"),
-            }
-        }
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("snapshot maintenance runtime: {e}"))?
-            .block_on(
-                gitterm_core::turn_snapshots::maintain_projected_cancellable(
-                    &roots, dirs, chats, control,
-                ),
-            )
-    })
-}
-
 impl RuntimeShutdown {
     fn enqueue_snapshot_maintenance(&self, job: SnapshotJob) -> Result<(), String> {
         self.sender
             .send(ShutdownCommand::SnapshotMaintenance(job))
             .map_err(|_| "snapshot maintenance queue stopped".to_string())
+    }
+    fn request_snapshot_maintenance(&self, scope: SnapshotScope, cx: &gpui::App) {
+        let action = SnapshotMaintenanceAction { scope: Some(scope) };
+        {
+            let mut pending = self.snapshot_actions.lock().unwrap();
+            if !pending.contains(&action) {
+                pending.push(action);
+            }
+        }
+        self.retry_snapshot_maintenance(cx);
+    }
+
+    pub(crate) fn retry_snapshot_maintenance(&self, cx: &gpui::App) {
+        if self.snapshot_actions.lock().unwrap().is_empty() {
+            return;
+        }
+        let Some(host) = cx.try_global::<crate::task_host::GpuiTaskHost>() else {
+            return;
+        };
+        let Ok(agent) = host.0.read(cx).snapshot_link() else {
+            return;
+        };
+        let actions = self.snapshot_actions.clone();
+        if let Err(error) = self.enqueue_snapshot_maintenance(Box::new(move |control| {
+            let pending = std::mem::take(&mut *actions.lock().unwrap());
+            let mut errors = Vec::new();
+            for action in pending {
+                if let Err(error) = agent.maintain_snapshots(action.clone(), control.closed.clone())
+                {
+                    let mut queued = actions.lock().unwrap();
+                    if !queued.contains(&action) {
+                        queued.push(action);
+                    }
+                    errors.push(error);
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("\n"))
+            }
+        })) {
+            eprintln!("[turns] queue owner maintenance: {error}");
+        }
     }
 }
 
@@ -79,23 +73,9 @@ impl ChatPane {
         if !self.controller.live || self.is_remote() {
             return;
         }
-        let Some(tab) = &self.live_tab else {
-            return;
-        };
-        let Some(id) = self.chat_session_id() else {
-            return;
-        };
-        let workspaces = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .map(|s| s.workspaces.to_vec())
-            .unwrap_or_default();
-        if let Err(error) = self.shutdown.enqueue_snapshot_maintenance(snapshot_job(
-            tab.services.state_root().into(),
-            workspaces,
-            Some(vec![id]),
-            snapshot_agent(cx),
-        )) {
-            eprintln!("[turns] cleanup failed: {error}");
+        if let Some(id) = self.chat_session_id() {
+            self.shutdown
+                .request_snapshot_maintenance(SnapshotScope::ChatId(id), cx);
         }
     }
 }
@@ -173,9 +153,6 @@ impl crate::Shell {
         {
             return;
         }
-        let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
-            return;
-        };
         let chats: Vec<_> = workspace
             .chats
             .iter()
@@ -203,41 +180,19 @@ impl crate::Shell {
                 runtime.close_turn_snapshots();
             }
         }
-        let mut workspaces = source.workspaces.to_vec();
-        workspaces.extend(saved.closed.clone());
-        workspaces.push(workspace.clone());
-        if let Err(error) = self
-            .owner
-            .read(cx)
-            .chat_shutdown
-            .enqueue_snapshot_maintenance(snapshot_job(
-                source.config.clone(),
-                workspaces,
-                Some(chats),
-                snapshot_agent(cx),
-            ))
-        {
-            eprintln!("[turns] cleanup failed: {error}");
+        if let Some(uid) = &workspace.workspace_uid {
+            self.owner
+                .read(cx)
+                .chat_shutdown
+                .request_snapshot_maintenance(SnapshotScope::WorkspaceUid(uid.clone()), cx);
         }
     }
 
     fn sweep_turn_snapshots(&self, cx: &gpui::App) {
-        let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
-            return;
-        };
-        if let Err(error) = self
-            .owner
+        self.owner
             .read(cx)
             .chat_shutdown
-            .enqueue_snapshot_maintenance(snapshot_job(
-                source.config.clone(),
-                source.workspaces.to_vec(),
-                None,
-                snapshot_agent(cx),
-            ))
-        {
-            eprintln!("[turns] cleanup failed: {error}");
-        }
+            .request_snapshot_maintenance(SnapshotScope::Sweep(true), cx);
     }
 
     fn watch_turn_titles(

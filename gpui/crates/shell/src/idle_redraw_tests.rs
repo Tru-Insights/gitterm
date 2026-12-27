@@ -8,6 +8,7 @@ thread_local! {
     pub(super) static DIRECTORY_SCANS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_SYNCS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_BINDINGS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static MIRROR_WORKER_PROJECTIONS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SPINE_CLOCK_TICKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
@@ -461,6 +462,19 @@ fn big_fixture(
     BigChats,
     &mut gpui::VisualTestContext,
 ) {
+    big_fixture_with_remote(cx, false)
+}
+
+fn big_fixture_with_remote(
+    cx: &mut TestAppContext,
+    remote: bool,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Entity<Shell>,
+    BigChats,
+    &mut gpui::VisualTestContext,
+) {
     let checkouts = tempfile::tempdir_in("/private/tmp").unwrap();
     let (root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"] = serde_json::json!(
@@ -480,6 +494,17 @@ fn big_fixture(
                 })
                 .collect::<Vec<_>>()
         );
+        if remote {
+            let host = notifications::tests::MINI;
+            file["remote_agents"] = serde_json::json!([{
+                "id": host, "name": "Fixture Mini", "endpoint": "http://127.0.0.1:1",
+                "auth": {"type": "token", "token_ref": "fixture"}
+            }]);
+            file["workspaces"][6]["location"] = serde_json::json!({
+                "kind": "remote_agent", "remote_id": host,
+                "workspace_id": "fixture-budget-mini", "root": checkouts.path().join("work-6"),
+            });
+        }
     });
     // The Always-visible scrollbar's dependency idle hold uses wall time but
     // sleeps on the fake executor. Zero the invisible hold so it can settle.
@@ -539,6 +564,33 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     check_attention_pulse_budget(cx, false);
 }
 
+#[gpui::test]
+fn saved_facts_and_repo_keys_do_not_poll(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (_root, _checkouts, shell, _chats, cx) = big_fixture(cx);
+    cx.run_until_parked();
+    let reads = crate::roster_sync_tests::FACTS_READS.get();
+    let resolves = crate::typing_redraw_tests::REPO_KEY_RESOLVES.get();
+    let mirror_loads = |cx: &App| {
+        cx.try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|host| host.0.read(cx).test_mirror_store_loads())
+    };
+    let old_store_loads = shell.read_with(cx, |_, cx| mirror_loads(cx));
+    for _ in 0..7 {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    }
+    assert_eq!(crate::roster_sync_tests::FACTS_READS.get(), reads);
+    assert_eq!(
+        crate::typing_redraw_tests::REPO_KEY_RESOLVES.get(),
+        resolves
+    );
+    assert_eq!(
+        shell.read_with(cx, |_, cx| mirror_loads(cx)),
+        old_store_loads
+    );
+}
+
 /// The same idle ceilings with a real Watch and production row projection.
 #[gpui::test]
 fn big_workspace_agent_attention_pulse_budget(cx: &mut TestAppContext) {
@@ -547,8 +599,9 @@ fn big_workspace_agent_attention_pulse_budget(cx: &mut TestAppContext) {
 
 fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let wire = agent_attention.then(|| notifications::tests::install_budget_watch(cx));
-    let (root, _checkouts, shell, chats, cx) = big_fixture(cx);
+    let watches = agent_attention.then(|| notifications::tests::install_budget_watches(cx));
+    let wire = watches.as_ref().map(|(local, _)| local);
+    let (root, _checkouts, shell, chats, cx) = big_fixture_with_remote(cx, agent_attention);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
     let pulse_events = Rc::new(Cell::new(0));
     let mut observers = Vec::new();
@@ -570,11 +623,12 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
             }),
         );
     });
-    let pending = &chats[70].1;
+    let pending = &chats[if agent_attention { 60 } else { 70 }].1;
     let pending_uid = pending.read_with(cx, |chat, _| chat.target().session_uid);
     let row_changes = Rc::new(Cell::new(0));
     if let Some(wire) = &wire {
         wire.wait_for_front(cx);
+        watches.as_ref().unwrap().1.wait_for_front(cx);
         let changes = row_changes.clone();
         observers.push(shell.update(cx, |shell, cx| {
             cx.subscribe(
@@ -618,7 +672,7 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
-    let _repo_fixture = wait_for_idle_loads(&shell, cx);
+    let (_repo_root, repo_agent) = wait_for_idle_loads(&shell, cx);
     let reset = || {
         counts.iter().for_each(|c| c.set(0));
         pulse_events.set(0);
@@ -668,14 +722,35 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
     });
     let submitted = writer.submitted();
     let work_updates = crate::work_sidebar::WORK_UPDATES.get();
+    MIRROR_WORKER_PROJECTIONS.set(0);
+    // The fixture's Repo Scope and Find backend share this request signer.
+    // Even a request rejected by the fixture agent is counted here.
+    let requests = crate::repo_client::FixtureRequests::record(&repo_agent.config);
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.owner.read(cx).repo_subscription()),
+        shell.read_with(cx, |shell, cx| shell
+            .active_workspace(cx)
+            .map(|workspace| (workspace, 1)))
+    );
     reset();
     for _ in 0..500 {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
     let pulse = snapshot();
-    if let Some(wire) = &wire {
-        wire.assert_one_watch();
+    assert_eq!(
+        requests.count(),
+        0,
+        "Repo and Find RPCs during the settled idle sample"
+    );
+    assert_eq!(
+        MIRROR_WORKER_PROJECTIONS.get(),
+        0,
+        "idle clocks must not reproject worker rows"
+    );
+    if let Some((local, mini)) = &watches {
+        local.assert_one_watch();
+        mini.assert_one_watch();
         assert!((71..=213).contains(&typing_redraw_tests::ATTENTION.get()));
     }
     assert_eq!(stage4.writes(), 0, "Stage 4 writes while idle");
@@ -725,7 +800,7 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
     let hidden = {
         reset();
         NOTIFICATION_BINDINGS.set(0);
-        let fronts = wire.as_ref().map(notifications::tests::Wire::front_count);
+        let fronts = wire.map(notifications::tests::Wire::front_count);
         chats[70].0.update(cx, |pane, cx| {
             pane.title = "Changed hidden title".into();
             cx.notify();

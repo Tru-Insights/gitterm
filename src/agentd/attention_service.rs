@@ -459,6 +459,8 @@ pub(super) struct AttentionHub {
     local_host: OnceLock<std::sync::Weak<super::local_host::LocalHost>>,
     remote_catalog: std::sync::RwLock<Option<Arc<Snapshot>>>,
     stop_catalog: CancellationToken,
+    #[cfg(test)]
+    observation_passes: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for AttentionHub {
@@ -470,6 +472,8 @@ impl Default for AttentionHub {
             local_host: OnceLock::new(),
             remote_catalog: std::sync::RwLock::default(),
             stop_catalog: CancellationToken::new(),
+            #[cfg(test)]
+            observation_passes: Default::default(),
         }
     }
 }
@@ -561,6 +565,11 @@ impl Drop for Lease {
 }
 
 impl AttentionHub {
+    #[cfg(test)]
+    pub(super) fn observation_passes(&self) -> usize {
+        self.observation_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(super) fn served(&self) -> bool {
         self.catalog.get().is_some()
     }
@@ -884,6 +893,9 @@ impl AttentionHub {
     }
 
     fn observe(&self, state: &mut State, now: Time) {
+        #[cfg(test)]
+        self.observation_passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         state.expire(now);
         if state.viewers.is_empty() {
             return;

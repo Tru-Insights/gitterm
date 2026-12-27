@@ -4,14 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{documents, summary::*};
+use super::summary::*;
 use crate::chats::ChatIndexEntry;
 
 pub const VISIBLE_POLL: Duration = Duration::from_secs(15);
 pub const VISIBLE_SLOW_POLL: Duration = Duration::from_secs(30);
 pub const HIDDEN_POLL: Duration = Duration::from_secs(60);
 pub const REOPEN_FRESH: Duration = Duration::from_secs(5);
-pub const DOCUMENTS_POLL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -33,8 +32,6 @@ pub struct Inputs {
     pub source: Source,
     pub tasks: Vec<TaskInfo>,
     pub focus: Focus,
-    /// None on a remote workspace. Hosts retain today's local-only scan gate.
-    pub documents: Option<documents::ScanRequest>,
 }
 
 impl Inputs {
@@ -137,13 +134,6 @@ pub struct Pane {
     refresh_on_summary: bool,
     refresh_job: Option<Stamp>,
 }
-#[derive(Debug, Default)]
-pub struct Documents {
-    pub result: Option<documents::ScanResult>,
-    pub error: Option<String>,
-    pub scanned_at: Option<Instant>,
-    job: Option<Stamp>,
-}
 #[derive(Debug)]
 pub enum Intent {
     /// Also used after ownership/focus facts change. Invalidates outstanding work.
@@ -181,12 +171,6 @@ pub enum Intent {
         now: Instant,
         visible: bool,
     },
-    ScanDocuments(u64),
-    DocumentsFinished {
-        stamp: Stamp,
-        result: Result<documents::ScanResult, String>,
-        now: Instant,
-    },
     Remove(u64),
 }
 #[derive(Debug)]
@@ -199,10 +183,6 @@ pub enum Effect {
         stamp: Stamp,
         plan: RefreshPlan,
     },
-    ScanDocuments {
-        stamp: Stamp,
-        request: documents::ScanRequest,
-    },
     /// Route through Find's freshness gate. Catch-up writes require host authority.
     RefreshIndex {
         force: bool,
@@ -212,7 +192,6 @@ pub enum Effect {
 pub struct State {
     inputs: HashMap<u64, Inputs>,
     panes: HashMap<Key, Pane>,
-    documents: HashMap<u64, Documents>,
     generation: u64,
 }
 impl State {
@@ -226,9 +205,7 @@ impl State {
             .get(&workspace)
             .and_then(|i| self.panes.get(&i.key()))
     }
-    pub fn documents(&self, workspace: u64) -> Option<&Documents> {
-        self.documents.get(&workspace)
-    }
+
     pub fn apply_repo_rows(
         &mut self,
         workspace: u64,
@@ -380,25 +357,6 @@ impl State {
             },
         }]
     }
-    fn scan_documents(&mut self, workspace: u64) -> Vec<Effect> {
-        let Some(request) = self
-            .inputs
-            .get(&workspace)
-            .and_then(|i| i.documents.clone())
-        else {
-            return vec![];
-        };
-        if self
-            .documents
-            .get(&workspace)
-            .is_some_and(|d| d.job.is_some())
-        {
-            return vec![];
-        }
-        let stamp = self.stamp(workspace);
-        self.documents.entry(workspace).or_default().job = Some(stamp.clone());
-        vec![Effect::ScanDocuments { stamp, request }]
-    }
     pub fn reduce(&mut self, intent: Intent) -> Vec<Effect> {
         match intent {
             Intent::SetInputs(input) => {
@@ -417,20 +375,18 @@ impl State {
                 pane.summary_job = None;
                 pane.refresh_job = None;
                 pane.needs_full = true;
-                self.documents.remove(&id);
                 vec![]
             }
             Intent::Remove(id) => {
                 self.invalidate_owner_jobs(id);
                 self.inputs.remove(&id);
-                self.documents.remove(&id);
                 self.panes
                     .retain(|key, _| self.inputs.values().any(|i| i.key() == *key));
                 vec![]
             }
             Intent::Open {
                 workspace,
-                now,
+                now: _,
                 wall_time,
             } => {
                 let mut effects = self.summary(workspace, wall_time);
@@ -439,12 +395,6 @@ impl State {
                 }
                 if !effects.is_empty() {
                     effects.push(Effect::RefreshIndex { force: false });
-                }
-                if self.documents.get(&workspace).is_none_or(|p| {
-                    p.scanned_at
-                        .is_none_or(|at| now.saturating_duration_since(at) >= DOCUMENTS_POLL)
-                }) {
-                    effects.extend(self.scan_documents(workspace));
                 }
                 effects
             }
@@ -459,7 +409,6 @@ impl State {
                 self.pane_mut(workspace).unwrap().needs_full = true;
                 let mut effects = self.summary(workspace, wall_time);
                 effects.push(Effect::RefreshIndex { force: true });
-                effects.extend(self.scan_documents(workspace));
                 effects
             }
             Intent::IndexChanged { visible, wall_time } => {
@@ -477,16 +426,7 @@ impl State {
                 now,
                 wall_time,
             } => {
-                let docs_due = visible
-                    && self.documents.get(&workspace).is_none_or(|p| {
-                        p.scanned_at
-                            .is_none_or(|at| now.saturating_duration_since(at) >= DOCUMENTS_POLL)
-                    });
-                let mut effects = if docs_due {
-                    self.scan_documents(workspace)
-                } else {
-                    vec![]
-                };
+                let mut effects = vec![];
                 let Some(pane) = self.pane(workspace) else {
                     return effects;
                 };
@@ -594,26 +534,6 @@ impl State {
                 } else {
                     vec![]
                 }
-            }
-            Intent::ScanDocuments(id) => self.scan_documents(id),
-            Intent::DocumentsFinished { stamp, result, now } => {
-                let Some(pane) = self
-                    .documents
-                    .get_mut(&stamp.workspace)
-                    .filter(|p| p.job.as_ref() == Some(&stamp))
-                else {
-                    return vec![];
-                };
-                pane.job = None;
-                pane.scanned_at = Some(now);
-                match result {
-                    Ok(result) => {
-                        pane.result = Some(result);
-                        pane.error = None;
-                    }
-                    Err(error) => pane.error = Some(error),
-                }
-                vec![]
             }
         }
     }

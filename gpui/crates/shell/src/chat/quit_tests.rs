@@ -40,14 +40,26 @@ fn quit_with_missing_or_non_repository_chat_clears_marker(cx: &mut gpui::TestApp
                 cx,
             )
         });
-        let workspace = serde_json::from_value(serde_json::json!({
-            "name":"Placeholder", "abbrev":"P", "color":"blue", "dir":cwd,
-            "tabs":[{"dir":cwd,"tab_kind":"agent"}]
-        }))
-        .unwrap();
-        // Complete the actual startup sweep before quitting: an earlier
-        // periodic error must not poison the final save barrier either.
-        let job = snapshot_job(config.clone(), vec![workspace], None, None);
+        let maintenance_root = config.clone();
+        let job = move |control: SnapshotControl| {
+            use gitterm_core::turn_snapshots::{self, MaintenanceControl, SnapshotRoots};
+            let roots = SnapshotRoots::new(
+                maintenance_root.join("turn-snapshots"),
+                std::env::temp_dir(),
+            )?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?
+                .block_on(turn_snapshots::maintain_projected_cancellable(
+                    &roots,
+                    [cwd].into(),
+                    None,
+                    MaintenanceControl {
+                        cancelled: control.cancelled,
+                    },
+                ))
+        };
         let (send, receive) = std::sync::mpsc::channel();
         shutdown
             .enqueue_snapshot_maintenance(Box::new(move |control| {

@@ -17,6 +17,8 @@ use std::{
 const CHILD: &str = "stage4_trace_tests::stage4_trace_child";
 const CHILD_MODE: &str = "GITTERM_STAGE4_AUDIT_CHILD";
 const QUIT_DOWN: &str = "quit with agent down";
+const STAGE7_DOWN: &str = "Stage 7 agent stopped";
+const RECREATE_CANARY: &str = "recorded-missing-directory";
 
 const FILES: &[&str] = &[
     "settings.json",
@@ -183,8 +185,9 @@ struct Trace {
 #[path = "stage7_repo_launch_tests.rs"]
 mod repo_launch_tests;
 
-fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
+fn inspect(roots: &Roots, stderr: &str, cold: bool, stage7: bool) -> Trace {
     let mut phase = "before startup";
+    let mut agent_down = false;
     let mut trace = Trace {
         violations: Vec::new(),
         outbox_publications: 0,
@@ -201,8 +204,11 @@ fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
         }
         if let Some(next) = line.strip_prefix("stage4-phase\t") {
             phase = next;
+            agent_down |= stage7 && phase == STAGE7_DOWN;
         }
-        if cold && let Some(effect) = line.strip_prefix("stage4-effect\t") {
+        if (cold || agent_down)
+            && let Some(effect) = line.strip_prefix("stage4-effect\t")
+        {
             trace.violations.push(format!("{phase}: {effect}"));
         }
         let Some(event) = line.strip_prefix("stage4-fs\t") else {
@@ -213,10 +219,31 @@ fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
             panic!("truncated trace event: {line}");
         };
         let path = Path::new(path);
+        if *operation == "read" {
+            if agent_down && stage7_collection_input(roots, path) {
+                trace
+                    .violations
+                    .push(format!("{phase}: read {}\n{stack}", path.display()));
+            }
+            continue;
+        }
+        if stage7 && !agent_down {
+            continue;
+        }
+        if path.starts_with(&roots.checkout) {
+            if stage7_collection_input(roots, path)
+                || path.starts_with(roots.checkout.join(RECREATE_CANARY))
+            {
+                trace
+                    .violations
+                    .push(format!("{phase}: {operation} {}\n{stack}", path.display()));
+            }
+            continue;
+        }
         let (root, relative) = roots
             .scoped_path(path)
             .expect("event under an isolated root");
-        let agent_owned = cold
+        let agent_owned = (cold || agent_down)
             && relative.iter().any(|part| {
                 let name = part.to_str().expect("UTF-8 path in audit fixture");
                 AGENT_FILES.iter().any(|file| matches_file(name, file))
@@ -246,8 +273,24 @@ fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
     trace
 }
 
+fn stage7_collection_input(roots: &Roots, path: &Path) -> bool {
+    [".claude", ".codex", ".pi"]
+        .iter()
+        .any(|source| path.starts_with(roots.home.join(source)))
+        || path.starts_with(roots.checkout.join(".git"))
+        || roots.scoped_path(path).is_some_and(|(_, relative)| {
+            relative.iter().any(|part| {
+                matches!(
+                    part.to_str(),
+                    Some("chat-meta" | "tasks.json" | "deliveries.json" | "pane-deliveries.json")
+                )
+            })
+        })
+}
+
 fn run_audit(scenario: &str) -> Trace {
     let cold = scenario.starts_with("cold-live");
+    let stage7 = scenario.starts_with("stage7-down");
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
     let root = root.as_path();
@@ -262,7 +305,7 @@ fn run_audit(scenario: &str) -> Trace {
     })];
     if scenario.starts_with("repo-launch-") {
         rows = vec![repo_launch_tests::seed(root, &roots, scenario)];
-    } else if scenario.starts_with("repo-") {
+    } else if scenario.starts_with("repo-") || stage7 {
         let output = Command::new("/usr/bin/git")
             .args(["init", "-q", "-b", "fixture"])
             .current_dir(&roots.checkout)
@@ -277,8 +320,11 @@ fn run_audit(scenario: &str) -> Trace {
         fs::write(roots.checkout.join("before.txt"), b"before").unwrap();
         let second = root.join("inactive");
         fs::create_dir(&second).unwrap();
-        rows[0]["tabs"] =
-            serde_json::json!([{"dir": roots.checkout, "session_uid":"fixture-first"}]);
+        rows[0]["tabs"] = if stage7 {
+            serde_json::json!([{"dir": roots.checkout, "repo_dir": roots.checkout, "session_uid":"fixture-first"}])
+        } else {
+            serde_json::json!([{"dir": roots.checkout, "session_uid":"fixture-first"}])
+        };
         if matches!(scenario, "repo-hidden-work" | "repo-tab-churn") {
             rows[0]["tabs"]
                 .as_array_mut()
@@ -287,10 +333,12 @@ fn run_audit(scenario: &str) -> Trace {
                     "dir": roots.checkout, "session_uid":"fixture-git"
                 }));
         }
-        rows.push(serde_json::json!({
-            "name": "Inactive checkout", "dir": second, "tabs": [{"dir": second, "session_uid":"fixture-second"}],
-            "abbrev": "B", "color": "blue",
-        }));
+        if !stage7 {
+            rows.push(serde_json::json!({
+                "name": "Inactive checkout", "dir": second, "tabs": [{"dir": second, "session_uid":"fixture-second"}],
+                "abbrev": "B", "color": "blue",
+            }));
+        }
         if scenario == "repo-adopt" {
             let git = |args: &[&str]| {
                 let output = Command::new("/usr/bin/git")
@@ -395,7 +443,12 @@ exec /usr/bin/git "$@"
             .unwrap()
     });
     let dylib = root.join("write-trace.dylib");
-    build_library(root, &dylib, "stage4_write_trace.c", &[]);
+    build_library(
+        root,
+        &dylib,
+        "stage4_write_trace.c",
+        &["-framework", "CoreServices"],
+    );
     if !cold {
         build_library(
             root,
@@ -418,6 +471,9 @@ exec /usr/bin/git "$@"
     command.env_clear();
     if let Some(binary) = agent_binary {
         command.env("GITTERM_V6_FIXTURE_AGENT", binary);
+    }
+    if stage7 {
+        command.env("GITTERM_STAGE7_AUDIT_CHECKOUT", &roots.checkout);
     }
     let mut child = command
         .args(["--exact", CHILD, "--ignored", "--nocapture"])
@@ -459,7 +515,8 @@ exec /usr/bin/git "$@"
         std::thread::sleep(Duration::from_millis(20));
     };
     let stderr = fs::read_to_string(output).unwrap();
-    let trace = inspect(&roots, &stderr, cold);
+    let trace = inspect(&roots, &stderr, cold, stage7);
+    assert!(!stage7 || stderr.contains(&format!("stage4-phase\t{STAGE7_DOWN}\n")));
     assert!(
         status.success() && stderr.contains("stage4-phase\tfinished\n"),
         "audit child {status}:\n{stderr}\nviolations:\n{}",
@@ -609,6 +666,34 @@ fn stage6_cold_live_has_no_agent_effects() {
     }
 }
 
+#[test]
+fn stage7_agent_down_trace() {
+    let scenario = if std::env::var_os("GITTERM_STAGE7_RESTORE_REPO_POLL").is_some() {
+        "stage7-down-restore-repo-poll"
+    } else {
+        "stage7-down"
+    };
+    assert_clean(&run_audit(scenario));
+    let restored = run_audit("stage7-down-restore-repo-poll");
+    assert!(
+        restored.violations.iter().any(|line| {
+            line.strip_prefix("idle Stage 7 views: spawn\t")
+                .is_some_and(|path| path == "git" || path.ends_with("/git"))
+        }),
+        "the restored status poll escaped the trace: {:?}",
+        restored.violations
+    );
+    assert!(
+        restored
+            .violations
+            .iter()
+            .any(|line| line.contains("mkdir ") && line.contains(RECREATE_CANARY)),
+        "the restored directory creation escaped the trace: {:?}",
+        restored.violations
+    );
+    assert!(std::panic::catch_unwind(|| assert_clean(&restored)).is_err());
+}
+
 const COLD_LIVE_PLANTED: &[&str] = &[
     "tasks.json",
     "pr-watch.json",
@@ -698,6 +783,7 @@ fn stage4_trace_child() {
                 | "hosts-recovery"
                 | "hosts-rebind"
         ) || scenario.starts_with("repo-")
+            || scenario.starts_with("stage7-down")
     );
     let roots = Roots::from_child();
     if scenario.starts_with("cold-live") {
@@ -709,6 +795,16 @@ fn stage4_trace_child() {
     let fixture =
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
+    if scenario.starts_with("stage7-down") {
+        stage7_down(
+            &roots,
+            fixture,
+            &vault,
+            scenario.ends_with("restore-repo-poll"),
+        );
+        phase("finished");
+        return;
+    }
     if scenario.starts_with("hosts-") {
         if scenario == "hosts-recovery" {
             audit_hosts_recovery(&roots, &temporary, fixture, &vault);
@@ -818,9 +914,16 @@ fn stage4_trace_child() {
         .unwrap();
     let marks = runtime.block_on(session.review_marks(checkout)).unwrap();
     assert_eq!(marks.marks.len(), 1);
-    let (work, mut updates) = live.watch_work(vec![]).unwrap();
+    let docs = roots.checkout.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(docs.join("fixture.md"), "# Work owner fixture").unwrap();
+    let (work, mut updates) = live.watch_work(vec![], Some(uid.clone())).unwrap();
     await_work(&mut updates, "initial Work subscription", |update| {
-        matches!(update, work_client::Update::Snapshot(..))
+        matches!(update, work_client::Update::Snapshot(_, _, true))
+    });
+    await_work(&mut updates, "initial Work document list", |update| {
+        matches!(update, work_client::Update::Documents(Some(list), _, None)
+            if list.documents.iter().any(|row| row.title == "Work owner fixture"))
     });
     work.set_interest(vec!["TRU-150".into()]);
     await_work(
@@ -1882,6 +1985,229 @@ fn cold_live(roots: &Roots, negative: bool) {
         );
     }
     phase("cold Live quit");
+    quit(cx);
+}
+
+fn stage7_down(
+    roots: &Roots,
+    fixture: chat::agent_fixture::AgentFixture,
+    vault: &MemoryVault,
+    restore_poll: bool,
+) {
+    phase("prepare Live shell and other-Mac connection");
+    let startup = prepare(roots, vault);
+    let live = startup.stage4.clone();
+    let remote = live
+        .save_connection(
+            "Fixture other Mac".into(),
+            "http://127.0.0.1:1".into(),
+            "fixture-remote-token".into(),
+            None,
+        )
+        .unwrap();
+    let (mut cx, window) = mount(roots, startup);
+    let shell = window
+        .update(&mut cx, |root, _, _| {
+            root.view().clone().downcast::<Shell>().unwrap()
+        })
+        .unwrap();
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| {
+            assert!(
+                shell
+                    .reload_remotes(cx)
+                    .iter()
+                    .any(|row| row.id == remote.id)
+            );
+        })
+    });
+    wait_for("initial presentation receipt", || {
+        cx.run_until_parked();
+        !live.presentation_pending()
+    });
+    drop(fixture);
+    phase(STAGE7_DOWN);
+    let begin = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"stage7_begin_agent_down_trace".as_ptr(),
+        )
+    };
+    assert!(!begin.is_null(), "Stage 7 uses the Stage 4 tracer");
+    let begin = unsafe { std::mem::transmute::<*mut libc::c_void, extern "C" fn()>(begin) };
+    begin();
+
+    wait_for("Attention marks the stopped agent unavailable", || {
+        cx.run_until_parked();
+        cx.read(|cx| {
+            shell
+                .read(cx)
+                .owner
+                .read(cx)
+                .notification_agent_unavailable()
+        })
+    });
+    let missing = roots.checkout.join(RECREATE_CANARY);
+    let chat = gitterm_core::chats::ChatRef::local("fixture-recreate");
+    let recorded = gitterm_core::chats::ChatIndexEntry {
+        id: chat.id.clone(),
+        backend: gitterm_core::chats::ChatBackend::Claude,
+        path: missing.join("fixture.jsonl"),
+        cwd: missing.clone(),
+        repo_root: None,
+        is_worktree: false,
+        branch: None,
+        title: "Fixture recovery".into(),
+        latest: None,
+        mtime: std::time::UNIX_EPOCH,
+        size: 0,
+        dead_cwd: true,
+        facts: None,
+        root_id: None,
+    };
+    let mut pending = false;
+    let session_before = window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                let before = shell.active(cx).sessions.len();
+                match shell.resume_indexed_chat(
+                    &chat,
+                    Some(recorded),
+                    crate::find_sidebar::ResumeMode::RecreateDirectory,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    Ok(()) => pending = true,
+                    Err(error) => assert!(error.to_string().contains("unavailable"), "{error:#}"),
+                }
+                before
+            })
+        })
+        .unwrap();
+    if pending {
+        wait_for("recreate reports the stopped owner", || {
+            cx.run_until_parked();
+            cx.read(|cx| {
+                shell
+                    .read(cx)
+                    .owner
+                    .read(cx)
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("Resume chat:"))
+            })
+        });
+    }
+    cx.read(|cx| assert_eq!(shell.read(cx).active(cx).sessions.len(), session_before));
+    assert!(
+        !missing.exists(),
+        "the desktop created a directory with its owner stopped"
+    );
+
+    if restore_poll {
+        std::fs::create_dir_all(&missing).unwrap();
+    }
+    let advance = |cx: &TestAppContext, seconds| {
+        for _ in 0..seconds * 5 {
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+        }
+    };
+
+    phase("idle Stage 7 views");
+    window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.update_regions(
+                    |regions| {
+                        regions.sidebar_mode = SidebarMode::Git;
+                        regions.sidebar_collapsed = false;
+                    },
+                    cx,
+                );
+                let git = shell
+                    .active(cx)
+                    .panes
+                    .values()
+                    .find_map(|pane| pane.read(cx).git.clone())
+                    .expect("Git sidebar mounted for the saved checkout");
+                git.update(cx, |git, cx| git.show_worktrees_for_test(cx));
+                shell.sync_remote_view_streams(window, cx);
+                shell.sync_notification_panes(cx);
+                shell.refresh_notification_permission(cx);
+                assert!(shell.owner.read(cx).notification_agent_unavailable());
+                assert!(
+                    shell
+                        .owner
+                        .read(cx)
+                        .notification_permission_hint()
+                        .is_some()
+                );
+                if restore_poll {
+                    // Restore G1/G4's five-second client status collection. The
+                    // negative control goes through the old collector and the
+                    // same forbidden-effects assertion as the ordinary child.
+                    let checkout = roots.checkout.clone();
+                    cx.spawn(async move |_, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(5)).await;
+                            let checkout = checkout.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    gitterm_core::git_status::collect_repo_status(&checkout);
+                                })
+                                .await;
+                        }
+                    })
+                    .detach();
+                }
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    advance(&cx, 16);
+    window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_find_sidebar(window, cx);
+                assert_eq!(
+                    shell.active(cx).store.regions.sidebar_mode,
+                    SidebarMode::Find
+                );
+            });
+        })
+        .unwrap();
+    advance(&cx, 61);
+    window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_new_work_sheet(window, cx);
+                assert!(
+                    shell.new_work_sheet.is_some(),
+                    "other-Mac choices are mounted"
+                );
+                assert!(
+                    shell
+                        .reload_remotes(cx)
+                        .iter()
+                        .any(|row| row.id == remote.id)
+                );
+            });
+        })
+        .unwrap();
+    advance(&cx, 6);
+    if restore_poll {
+        // The clock controls the interval, but the blocking job runs on a
+        // different executor. Wait for it to reach the tracer before quitting.
+        wait_for("restored Git launch", || {
+            cx.run_until_parked();
+            fs::read_to_string(roots.checkout.parent().unwrap().join("trace.log"))
+                .unwrap()
+                .contains("stage4-effect\tspawn\t")
+        });
+    }
+    phase(QUIT_DOWN);
     quit(cx);
 }
 

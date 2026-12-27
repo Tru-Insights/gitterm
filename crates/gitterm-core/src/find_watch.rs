@@ -51,7 +51,13 @@ struct Epochs {
     probes: AtomicU64,
     starts: AtomicU64,
     paths: AtomicU64,
+    #[cfg(target_os = "macos")]
+    codex_rollouts: std::sync::RwLock<Option<Weak<CodexRolloutListener>>>,
 }
+/// Native rollout file changes and whether a file appeared or was renamed.
+#[cfg(target_os = "macos")]
+pub type CodexRolloutListener = dyn Fn(&Path, bool) + Send + Sync;
+
 impl Epochs {
     fn dirty(&self, domains: u8, local: bool) {
         for (i, epoch) in if local { &self.local } else { &self.native }
@@ -336,6 +342,11 @@ impl Inputs {
         }
         token
     }
+    #[cfg(target_os = "macos")]
+    pub fn set_codex_rollout_listener(&self, listener: Weak<CodexRolloutListener>) {
+        *self.epochs.codex_rollouts.write().unwrap() = Some(listener);
+    }
+
     pub fn registered(&self) -> bool {
         self.controller.lock().unwrap().is_some()
     }
@@ -671,6 +682,13 @@ fn handle_event(epochs: &Epochs, slots: &[(Slot, RootState)], event: notify::Res
         epochs.dirty(ALL, false);
         return;
     }
+    #[cfg(target_os = "macos")]
+    let mut codex_rollouts = None;
+    #[cfg(target_os = "macos")]
+    let new_file = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+    );
     let mut domains = 0;
     for path in &event.paths {
         for (slot, state) in slots {
@@ -683,6 +701,21 @@ fn handle_event(epochs: &Epochs, slots: &[(Slot, RootState)], event: notify::Res
             });
             if matches_slot(slot, path) || physical_match {
                 domains |= slot.domains;
+                #[cfg(target_os = "macos")]
+                if slot.logical.ends_with(".codex/sessions")
+                    && crate::codex_exec::is_rollout_path(path)
+                {
+                    if let Some(listener) = codex_rollouts.get_or_insert_with(|| {
+                        epochs
+                            .codex_rollouts
+                            .read()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                    }) {
+                        listener(path, new_file);
+                    }
+                }
             }
         }
         if path.extension().is_none_or(|ext| ext != "jsonl")

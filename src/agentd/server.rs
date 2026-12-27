@@ -191,6 +191,11 @@ impl GitTermAgentService {
     }
 
     #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn attention_observation_passes(&self) -> usize {
+        self.attention.observation_passes()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn with_attention_fixture(
         self,
         writer: super::workspace_catalog::CatalogWriter,
@@ -1331,8 +1336,43 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         self.check_workspace_request(&request)?;
+        let request = request.into_inner();
+        #[cfg(target_os = "macos")]
+        if let Some((action, scope)) = request.action.as_ref().and_then(|action| match action {
+            super::protocol::v6::host_action_request::Action::PrWatch(action) => {
+                action.review_scope.as_ref().map(|scope| (action, scope))
+            }
+            _ => None,
+        }) {
+            let gitterm_core::work::pr_watch::Command::Review(key) =
+                serde_json::from_str(&action.command_json).map_err(|error| {
+                    Status::invalid_argument(format!("Decode PR review: {error}"))
+                })?
+            else {
+                return Err(Status::invalid_argument(
+                    "workspace review scope requires a PR Review command",
+                ));
+            };
+            let scope = scope.clone();
+            let head = host.review_pr_head(&key);
+            host.action(request)
+                .await
+                .map_err(Status::failed_precondition)?;
+            let checkout = match self.pr_review_checkout(scope, head, key).await {
+                Ok(checkout) => checkout,
+                Err(error) => {
+                    eprintln!("[pr-watch] resolve review checkout: {}", error.message());
+                    None
+                }
+            };
+            let result_json = serde_json::to_string(&checkout)
+                .map_err(|error| Status::internal(format!("Encode PR review checkout: {error}")))?;
+            return Ok(Response::new(super::protocol::v6::HostActionResponse {
+                result_json,
+            }));
+        }
         let result = host
-            .action(request.into_inner())
+            .action(request)
             .await
             .map_err(Status::failed_precondition)?;
         Ok(Response::new(super::protocol::v6::HostActionResponse {
@@ -1389,8 +1429,24 @@ impl GitTermAgent for GitTermAgentService {
                 "WatchTasks requires local owner token",
             ));
         }
+        let options = request.into_inner();
+        if let Some(scope) = options.presence {
+            #[cfg(target_os = "macos")]
+            {
+                let scope = super::task_presence::Scope::from_wire(scope)
+                    .map_err(Status::invalid_argument)?;
+                return host.watch_presence(scope).map(Response::new);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = scope;
+                return Err(Status::unimplemented(
+                    "Worktree presence requires a Mac agent",
+                ));
+            }
+        }
         Ok(Response::new(host.watch(
-            request.into_inner(),
+            options,
             self.phone_readiness(),
             self.ranking_readiness(),
         )))
@@ -2454,7 +2510,7 @@ impl GitTermAgent for GitTermAgentService {
         }
         validate_terminal_placement(attach.placement.as_ref())?;
         let handle = session.clone();
-        let handles = tokio::task::spawn_blocking(move || {
+        let mut handles = tokio::task::spawn_blocking(move || {
             if let Some(expected) = &attach.expected_launch {
                 handle.matches_launch(expected)?;
             }
@@ -2473,6 +2529,9 @@ impl GitTermAgent for GitTermAgentService {
         .map_err(|error| Status::internal(format!("attach terminal worker: {error}")))?
         .map_err(Status::failed_precondition)?;
 
+        if safe_replay {
+            handles.output_rx.include_run_url();
+        }
         let replay = if safe_replay {
             Some(Ok(TerminalOutput {
                 output: Some(terminal_output::Output::Replay(
@@ -2497,8 +2556,15 @@ impl GitTermAgent for GitTermAgentService {
                     exit_code: code,
                 })),
             });
+            let url = handles
+                .output_rx
+                .take_run_url()
+                .map(|url| TerminalOutput {
+                    output: Some(terminal_output::Output::RunUrl(url.to_string())),
+                })
+                .map(Ok);
             return Ok(Response::new(Box::pin(tokio_stream::iter(
-                replay.into_iter().chain([exit]),
+                replay.into_iter().chain(url).chain([exit]),
             ))));
         }
 
@@ -2511,6 +2577,10 @@ impl GitTermAgent for GitTermAgentService {
                     Ok(SessionOutput::Data(data)) => {
                         (terminal_output::Output::Data(data), Some(receiver))
                     }
+                    Ok(SessionOutput::RunUrl(url)) => (
+                        terminal_output::Output::RunUrl(url.to_string()),
+                        Some(receiver),
+                    ),
                     Ok(SessionOutput::Exited(code)) => (
                         terminal_output::Output::Exited(SessionExited { exit_code: code }),
                         None,
@@ -2598,6 +2668,10 @@ impl GitTermAgent for GitTermAgentService {
         self.check_update_admission()?;
         let local = self.is_local(&request);
         let workspace_client = has_workspace_capability(request.metadata());
+        let external_runs = request
+            .metadata()
+            .get(gitterm_core::remote::metadata::CHAT_EXTERNAL_RUNS_HEADER)
+            .is_some_and(|value| value == "1");
         let mut input = request.into_inner();
         let first = input.message().await?;
         let _launch = self.admit_launch()?;
@@ -2749,7 +2823,11 @@ impl GitTermAgent for GitTermAgentService {
             .and_then(|(host, _)| host.durable_start(&attachment.opened.chat_id))
             .map(|start| (self.clone(), start, local));
         Ok(Response::new(chat_stream(
-            input, attachment, sequenced, registered,
+            input,
+            attachment,
+            sequenced,
+            registered,
+            external_runs,
         )))
     }
 
@@ -2806,7 +2884,7 @@ impl GitTermAgent for GitTermAgentService {
         .await
         .map_err(|error| Status::internal(format!("open ACP chat: {error}")))??;
         Ok(Response::new(match opened {
-            OpenAcp::Live(attachment) => chat_stream(input, *attachment, true, None),
+            OpenAcp::Live(attachment) => chat_stream(input, *attachment, true, None, false),
             OpenAcp::History { launch, reason } => acp_history_stream(*launch, reason),
         }))
     }
@@ -3260,6 +3338,7 @@ fn chat_stream(
     attachment: ChatAttachment,
     sequenced: bool,
     registered: Option<(GitTermAgentService, RemoteClaudeChatStart, bool)>,
+    external_runs: bool,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
     // Read commands independently so a canceled RPC read cannot lose a message.
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3278,7 +3357,12 @@ fn chat_stream(
     });
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(relay_claude_chat(
-        attachment, sequenced, registered, input_rx, tx,
+        attachment,
+        sequenced,
+        registered,
+        external_runs,
+        input_rx,
+        tx,
     ));
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
@@ -3287,6 +3371,7 @@ async fn relay_claude_chat(
     mut attachment: ChatAttachment,
     sequenced: bool,
     registered: Option<(GitTermAgentService, RemoteClaudeChatStart, bool)>,
+    external_runs: bool,
     mut input: tokio::sync::mpsc::UnboundedReceiver<ClaudeChatInput>,
     tx: ChatTx,
 ) {
@@ -3374,6 +3459,17 @@ async fn relay_claude_chat(
     }
     position = attachment.position;
 
+    let mut runs = if external_runs {
+        let (snapshot, live) = attachment.chat.watch_external_runs();
+        if matches!(&snapshot, HarnessEvent::ExternalRuns(runs) if !runs.is_empty())
+            && send_stream_notice(&tx, &snapshot).await.is_err()
+        {
+            return gone("client went away during run snapshot");
+        }
+        Some(live)
+    } else {
+        None
+    };
     let mut commands_open = true;
     let mut await_exit = false;
     loop {
@@ -3426,6 +3522,29 @@ async fn relay_claude_chat(
                     if send_stream_notice(&tx, &HarnessEvent::Error(error)).await.is_err() {
                         return gone("client went away");
                     }
+                }
+            }
+            update = async {
+                match runs.as_mut() {
+                    Some(live) => live.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                use tokio::sync::broadcast::error::RecvError;
+                let event = match update {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(_)) => {
+                        let (snapshot, live) = attachment.chat.watch_external_runs();
+                        runs = Some(live);
+                        Arc::new(snapshot)
+                    }
+                    Err(RecvError::Closed) => {
+                        runs = None;
+                        continue;
+                    }
+                };
+                if send_stream_notice(&tx, &event).await.is_err() {
+                    return gone("client went away during run update");
                 }
             }
             _ = tx.closed() => return gone("client went away"),
@@ -4747,6 +4866,9 @@ pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> b
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[cfg(target_os = "macos")]
+    mod codex_runs;
+
     use super::super::protocol::v6::git_term_agent_client::GitTermAgentClient;
     use super::*;
 

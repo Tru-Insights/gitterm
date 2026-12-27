@@ -289,6 +289,17 @@ impl BottomPanel {
         cx.notify();
     }
 
+    pub fn set_run_url(&mut self, tab: usize, key: &RepoKey, url: &str, cx: &mut Context<Self>) {
+        if self.input.visible()
+            && self.input.active == Some(tab)
+            && let Some(repo) = self.input.repos.iter_mut().find(|repo| &repo.key == key)
+            && repo.url.as_deref() != Some(url)
+        {
+            repo.url = Some(url.to_owned());
+            cx.notify();
+        }
+    }
+
     pub fn set_content(&mut self, content: Option<ContentSlot>, cx: &mut Context<Self>) {
         self.content = content;
         cx.notify();
@@ -664,37 +675,4 @@ pub(crate) struct RunTab {
     pub repo: RepoKey,
     pub command: String,
     pub detected_url: Option<String>,
-    pub next_url_scan: std::time::Instant,
-}
-
-pub(crate) fn output_url(output: &str) -> Option<String> {
-    let lines: Vec<_> = output.lines().collect();
-    lines[lines.len().saturating_sub(200)..]
-        .iter()
-        .find_map(|line| {
-            for prefix in ["http://", "https://localhost"] {
-                if let Some(start) = line.find(prefix) {
-                    let url = &line[start..];
-                    let end = url
-                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
-                        .unwrap_or(url.len());
-                    return Some(url[..end].to_owned());
-                }
-            }
-            let lower = line.to_lowercase();
-            for pattern in ["listening on :", "port ", "on port "] {
-                if let Some(pos) = lower.find(pattern) {
-                    let port: String = line[pos + pattern.len()..]
-                        .chars()
-                        .take_while(char::is_ascii_digit)
-                        .collect();
-                    if let Ok(port) = port.parse::<u16>()
-                        && port > 0
-                    {
-                        return Some(format!("http://localhost:{port}"));
-                    }
-                }
-            }
-            None
-        })
 }

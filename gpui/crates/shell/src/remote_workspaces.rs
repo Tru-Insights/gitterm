@@ -1981,6 +1981,9 @@ impl Shell {
         rows_changed: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        crate::idle_redraw_tests::MIRROR_WORKER_PROJECTIONS
+            .set(crate::idle_redraw_tests::MIRROR_WORKER_PROJECTIONS.get() + 1);
         let Some(sidebar) = self.work_sidebars.get(&id) else {
             return;
         };

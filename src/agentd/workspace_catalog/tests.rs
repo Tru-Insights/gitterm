@@ -645,6 +645,7 @@ async fn a_run_command_edit_updates_the_shared_repo_and_its_legacy_home_copies()
         revision: before.revision,
         document_json: serde_json::to_vec(&before.document).unwrap(),
         activation_json: vec![],
+        repo_keys_follow: false,
     })
     .unwrap();
     let writer = CatalogWriter::start(root.path().into()).await.unwrap();

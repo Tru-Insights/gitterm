@@ -147,13 +147,13 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
 /// P3 task API DTOs. JSON responses retain the task MCP result shape.
 /// These contracts are available before the agent advertises `task_host`.
 pub use super::protocol::v6::{
-    host_action_request::Action as HostAction, publish_task_action, ArchiveTaskAction,
-    CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction, DismissDelegationAction,
-    HostActionRequest, HostActionResponse, IndexOlderChatsAction, LaunchFromUiAction,
-    PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction, ResumeTaskWorkerAction,
-    SendDelegationAction, SetRoutingPinAction, StopTaskAction, TaskControlRequest,
-    TaskControlResponse, TaskProgressRow, TaskProgressUpdate, TaskWorkerRow, WatchTasksEvent,
-    WatchTasksRequest,
+    host_action_request::Action as HostAction, publish_task_action, ArchiveFinishedTasksAction,
+    ArchiveTaskAction, CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction,
+    DismissDelegationAction, HostActionRequest, HostActionResponse, IndexOlderChatsAction,
+    LaunchFromUiAction, PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction,
+    ResumeTaskWorkerAction, SendDelegationAction, SetRoutingPinAction, StopTaskAction,
+    TaskControlRequest, TaskControlResponse, TaskPresenceUpdate, TaskProgressRow,
+    TaskProgressUpdate, TaskWorkerRow, TaskWorkspaceScope, WatchTasksEvent, WatchTasksRequest,
 };
 
 pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";
@@ -270,6 +270,7 @@ pub enum TerminalRecv {
         position: Option<super::protocol::v6::TerminalOutputPosition>,
     },
     Exited(i32),
+    RunUrl(String),
 }
 
 /// Share one terminal connection per endpoint on the caller's I/O runtime.
@@ -853,12 +854,15 @@ impl RemoteAgentBackend {
         &self,
         action: HostAction,
     ) -> Result<HostActionResponse, RemoteAgentClientError> {
-        let backfill = matches!(action, HostAction::IndexOlderChats(_));
+        let internal_job = matches!(
+            action,
+            HostAction::IndexOlderChats(_) | HostAction::SnapshotMaintenance(_)
+        );
         let mut request = Request::new(HostActionRequest {
             action: Some(action),
         });
         self.authorize(&mut request)?;
-        let channel = if backfill {
+        let channel = if internal_job {
             self.stream_channel(None).await?
         } else {
             self.channel().await?
@@ -1397,6 +1401,7 @@ impl RemoteAgentBackend {
                         agent_instance: replay.agent_instance,
                         position: replay.position,
                     },
+                    Some(terminal_output::Output::RunUrl(url)) => TerminalRecv::RunUrl(url),
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });
@@ -1552,6 +1557,12 @@ impl RemoteAgentBackend {
         let mut request = Request::new(outbound);
         self.authorize(&mut request)?;
         let mut client = GitTermAgentClient::new(channel);
+        if !acp {
+            request.metadata_mut().insert(
+                super::metadata::CHAT_EXTERNAL_RUNS_HEADER,
+                "1".parse().unwrap(),
+            );
+        }
         let (operation, response) = if acp {
             ("acp_chat", client.acp_chat(request).await)
         } else {

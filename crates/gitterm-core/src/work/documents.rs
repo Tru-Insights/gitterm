@@ -29,6 +29,8 @@ use super::summary::{folder_name as repo_name, WorktreeInfo};
 use crate::chat_facts::is_markdown_path;
 use crate::workers::checkout_root;
 
+pub mod live;
+
 /// Host-owned Git discovery; calls remain lazy and in scan order.
 pub trait GitDiscovery {
     fn list_worktrees(&mut self, repo: &Path) -> Result<Vec<WorktreeInfo>, String>;
@@ -88,7 +90,7 @@ fn is_scratch_worktree(path: &Path, task_worktrees: &[PathBuf]) -> bool {
 }
 
 /// Where one copy of a document lives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CopySource {
     /// In the workspace's docs folder, outside git.
     WorkDocs,
@@ -119,7 +121,7 @@ impl CopySource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DocumentCopy {
     pub path: PathBuf,
     pub source: CopySource,
@@ -127,7 +129,7 @@ pub struct DocumentCopy {
 }
 
 /// One document and its copies across checkouts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Document {
     /// Identity: the git common dir and the path within the checkout, or
     /// the absolute path outside git.
@@ -149,7 +151,7 @@ impl Document {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanResult {
     /// Newest first.
     pub documents: Vec<Document>,
@@ -329,11 +331,15 @@ pub fn scan(request: &ScanRequest, git: &mut dyn GitDiscovery) -> ScanResult {
         }
     }
 
-    let documents = group(found, &docs_dir, &mut resolver);
+    let documents = group_with(found, &docs_dir, &mut resolver, &mut UncachedContents);
     ScanResult {
         documents,
         truncated: budget.truncated,
     }
+}
+
+pub fn visible_name(name: &str) -> bool {
+    !name.starts_with('.') && name != "_archive"
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -378,7 +384,7 @@ fn walk(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with('.') || name == "_archive" {
+        if !visible_name(name) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -409,7 +415,34 @@ fn walk(
 }
 
 /// Groups files into documents by identity, newest first.
-fn group(found: Vec<Found>, docs_dir: &Path, resolver: &mut Resolver<'_>) -> Vec<Document> {
+trait DocumentContents {
+    fn title(&mut self, file: &Found) -> String;
+    fn same(&mut self, left: &Found, right: &Found) -> bool;
+    fn differ(&mut self, copies: &[&Found]) -> bool;
+}
+
+struct UncachedContents;
+
+impl DocumentContents for UncachedContents {
+    fn title(&mut self, file: &Found) -> String {
+        title_of(&file.path)
+    }
+
+    fn same(&mut self, left: &Found, right: &Found) -> bool {
+        same_content(left, right)
+    }
+
+    fn differ(&mut self, copies: &[&Found]) -> bool {
+        copies_differ(copies)
+    }
+}
+
+fn group_with(
+    found: Vec<Found>,
+    docs_dir: &Path,
+    resolver: &mut Resolver<'_>,
+    contents: &mut impl DocumentContents,
+) -> Vec<Document> {
     let mut by_key: HashMap<String, (String, Vec<(Found, CopySource)>)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for file in found {
@@ -470,13 +503,13 @@ fn group(found: Vec<Found>, docs_dir: &Path, resolver: &mut Resolver<'_>) -> Vec
                 let main_file = copies[main].0.clone();
                 let mut index = 0;
                 copies.retain(|(file, _)| {
-                    let keep = index == main || !same_content(&main_file, file);
+                    let keep = index == main || !contents.same(&main_file, file);
                     index += 1;
                     keep
                 });
             }
-            let differ = copies_differ(&copies.iter().map(|(file, _)| file).collect::<Vec<_>>());
-            let title = title_of(&copies[0].0.path);
+            let differ = contents.differ(&copies.iter().map(|(file, _)| file).collect::<Vec<_>>());
+            let title = contents.title(&copies[0].0);
             Some(Document {
                 key,
                 title,
@@ -554,7 +587,11 @@ fn title_of(path: &Path) -> String {
             head = String::from_utf8_lossy(&bytes).into_owned();
         }
     }
-    heading_in(&head).unwrap_or_else(|| {
+    title_from_head(path, &head)
+}
+
+fn title_from_head(path: &Path, head: &str) -> String {
+    heading_in(head).unwrap_or_else(|| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())

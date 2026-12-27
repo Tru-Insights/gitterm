@@ -14,11 +14,32 @@ fn sidebar_index(shell: &mut crate::Shell, entries: Vec<gitterm_core::chats::Cha
     state.reduce(Intent::IndexFinished { stamp, result: Ok(entries), now: Instant::now() });
 }
 
+fn attach_rescue_fixture(
+    fixture: &Fixture,
+    cwd: &Path,
+    cx: &mut gpui::VisualTestContext,
+) -> (Arc<tokio::runtime::Runtime>, gitterm::agentd::FindFixture) {
+    let root = fixture.iced.parent().unwrap();
+    let home = root.join("rescue-home");
+    let projects = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join("placeholder-rescue.jsonl"), format!("{}\n", json!({
+        "type": "user", "cwd": cwd, "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"content": "Fixture directory recovery"}
+    }))).unwrap();
+    let (runtime, find) = crate::find_sidebar::tests::attach_find_fixture(
+        cx, &root.join("rescue-agent"), &home, Default::default(), true,
+    );
+    find.allow_recreate();
+    (runtime, find)
+}
+
 #[gpui::test]
 fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppContext) {
     if child("find_sidebar_live_resume_session_chat_and_rescue_match_iced") { return; }
     use crate::find_sidebar::{FindOutcome, ResumeMode};
     use gitterm_core::chats::{ChatBackend, ChatRef};
+    let _app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let fake = LiveFake::new();
     let (fixture, git) = fixture();
@@ -28,6 +49,7 @@ fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppC
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let host = sidebar_review_start(&fixture, cx);
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let (_runtime, _find) = attach_rescue_fixture(&fixture, &rescue, vcx);
     let entries = vec![sidebar_entry("placeholder-cli", &cwd, ChatBackend::Claude), sidebar_entry("placeholder-chat", &cwd, ChatBackend::Claude), sidebar_entry("placeholder-rescue", &rescue, ChatBackend::Claude)];
     shell.update_in(vcx, |shell, window, cx| {
         sidebar_index(shell, entries);
@@ -59,9 +81,9 @@ fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppC
         assert!(!rescue.exists());
         assert!(shell.owner.read(cx).error.as_deref().unwrap().contains("Recreate directory"));
         shell.find_outcome(&owner, &FindOutcome::Resume { id: ChatRef::local("placeholder-rescue"), mode: ResumeMode::RecreateDirectory }, window, cx);
-        assert!(rescue.is_dir());
     });
     wait_until(vcx, |_| fake.file("ready", 2).exists());
+    assert!(rescue.is_dir());
     assert_eq!(fake.text("pwd", 2).trim(), rescue.to_str().unwrap());
     assert!(fake.text("args", 2).lines().collect::<Vec<_>>().windows(2).any(|args| args == ["--resume", "placeholder-rescue"]));
     host.update(vcx, |host, cx| host.quit(cx));
@@ -368,6 +390,7 @@ fn find_sidebar_review_f3_parked_owner_focuses_requested_chat_after_save(cx: &mu
 fn find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace(cx: &mut TestAppContext) {
     if child("find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace") { return; }
     use gitterm_core::chats::{ChatBackend, ChatRef};
+    let _app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let fake = LiveFake::new();
     let (fixture, git) = fixture();
@@ -380,6 +403,7 @@ fn find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace(cx: &mut
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let host = sidebar_review_start(&fixture, cx);
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let (_runtime, _find) = attach_rescue_fixture(&fixture, &deleted, vcx);
     shell.update_in(vcx, |shell, window, cx| {
         let entry = sidebar_entry("placeholder-rescue", &deleted, ChatBackend::Claude);
         shell.resume_indexed_chat(&ChatRef::local("placeholder-rescue"), Some(entry), crate::find_sidebar::ResumeMode::RecreateDirectory, None, window, cx).unwrap();

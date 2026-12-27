@@ -1,4 +1,6 @@
 //! Runtime identities belong to panes, independently of saved layout IDs.
+mod recreate;
+
 use gitterm_core::session::{self, SavedIdentity, Target};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -822,7 +824,6 @@ impl crate::Shell {
                     source: Source::Folder(dir.clone()),
                     tasks: vec![],
                     focus: Default::default(),
-                    documents: None,
                 }));
             created.push((id, dir.clone()));
             let facts = crate::work_sidebar::WorkspaceFacts {
@@ -837,7 +838,6 @@ impl crate::Shell {
                 open_chats: Default::default(),
                 owned_chats: vec![],
                 chat_owners: Default::default(),
-                running_by_repo: Default::default(),
                 selected_checkout: None,
             };
             let sidebar =
@@ -898,7 +898,6 @@ impl crate::Shell {
                                 source: gitterm_core::work::state::Source::Folder(dir),
                                 tasks: vec![],
                                 focus: focus.clone(),
-                                documents: None,
                             },
                         ),
                     );
@@ -3222,20 +3221,14 @@ impl crate::Shell {
                 "Resume as Chat requires a Claude chat whose recorded directory exists"
             );
         }
-        if !entry.cwd.exists() {
-            anyhow::ensure!(
-                mode == ResumeMode::RecreateDirectory,
-                "Recorded directory {} is gone; use Recreate directory & resume",
-                entry.cwd.display()
-            );
-            std::fs::create_dir_all(&entry.cwd).map_err(|error| {
-                anyhow::anyhow!(
-                    "Cannot recreate {} to resume {}: {error}",
-                    entry.cwd.display(),
-                    id.id
-                )
-            })?;
+        if mode == ResumeMode::RecreateDirectory {
+            return self.recreate_indexed_directory(id, entry, into, window, cx);
         }
+        anyhow::ensure!(
+            !entry.dead_cwd,
+            "Recorded directory {} is gone; use Recreate directory & resume",
+            entry.cwd.display()
+        );
         let catalog = self
             .owner
             .read(cx)

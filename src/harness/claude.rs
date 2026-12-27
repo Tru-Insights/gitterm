@@ -80,6 +80,31 @@ impl ClaudeSession {
         });
         (Self { inner: Some(inner) }, events)
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn spawn_attributed_runtime(
+        config: ClaudeSessionConfig,
+        marker: Option<uuid::Uuid>,
+        resolve_program: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) -> (
+        Self,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        mpsc::UnboundedReceiver<gitterm_core::chat::runtime::RuntimeEvent>,
+    ) {
+        use gitterm_core::codex_exec::CHAT_RUN_ENV;
+        let (inner, events) = Session::spawn_runtime(move |token| {
+            let mut launch = local_launch(config, resolve_program()?, token);
+            launch.environment.retain(|(name, _)| name != CHAT_RUN_ENV);
+            if let Some(marker) = marker {
+                launch
+                    .environment
+                    .push((CHAT_RUN_ENV.into(), marker.to_string().into()));
+            }
+            Ok(launch)
+        });
+        let pid = inner.process_id_handle();
+        (Self { inner: Some(inner) }, pid, events)
+    }
+
     /// Returns whether actual write receipts will follow channel acceptance.
     pub fn send_chat(
         &self,

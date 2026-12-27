@@ -303,6 +303,11 @@ impl Session {
         }
     }
 
+    #[cfg(all(feature = "agent-host", target_os = "macos"))]
+    pub fn process_id_handle(&self) -> Arc<AtomicU32> {
+        self.pid.clone()
+    }
+
     /// Stop an owned local process and join its I/O, snapshots and runtime.
     /// Remote ports retain their drop policy: detach unless explicitly owned.
     /// The caller supplies any timeout; cancelling this wait keeps the join

@@ -562,6 +562,7 @@ message TerminalOutput {
     bytes data = 1;
     SessionExited exited = 2;
     TerminalReplay replay = 3;
+    string run_url = 4;
   }
 }
 
@@ -922,6 +923,8 @@ message HostActionRequest {
     IndexOlderChatsAction index_older_chats = 13;
     ReleaseWorkerFolderAction release_worker_folder = 14;
     InspectTaskWorktreeAction inspect_task_worktree = 15;
+    ArchiveFinishedTasksAction archive_finished_tasks = 16;
+    SnapshotMaintenanceAction snapshot_maintenance = 17;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -934,11 +937,31 @@ message SendDelegationAction {
 message DismissDelegationAction { string session_uid = 1; string delegation_id = 2; }
 message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
 // JSON encoding of core work::pr_watch::Command; local owner only.
-message PrWatchAction { string command_json = 1; }
+message PrWatchAction {
+  string command_json = 1;
+  PrReviewScope review_scope = 2;
+}
+message PrReviewScope {
+  string workspace_uid = 1;
+  RepoCursor branches = 2;
+}
+message SnapshotMaintenanceAction {
+  oneof scope {
+    bool sweep = 1;
+    string chat_id = 2;
+    string workspace_uid = 3;
+  }
+}
 // JSON encoding of Option<plan_limits::RoutingPin>; null clears the pin.
 message SetRoutingPinAction { string pin_json = 1; }
 message IndexOlderChatsAction {}
 message ArchiveTaskAction { string task_id = 1; }
+message ArchiveFinishedTasksAction { TaskWorkspaceScope workspace = 1; }
+message TaskWorkspaceScope {
+  string dir = 1;
+  string root = 2;
+  optional string remote_id = 3;
+}
 message CancelTaskQueueAction { string task_id = 1; }
 message PublishTaskAction {
   enum Kind {
@@ -971,6 +994,8 @@ message WatchTasksRequest {
   bool pr_deltas = 1;
   // Opt in to standalone progress events. Older clients get worker snapshots only.
   bool progress = 2;
+  // A separate visibility-scoped stream. Only returns task_presence frames.
+  TaskWorkspaceScope presence = 3;
 }
 
 message SubsystemStatus {
@@ -1093,6 +1118,25 @@ message WatchTasksEvent {
   repeated SubsystemStatus subsystems = 6;
   // Local owner only. First snapshot replaces rows, later updates change individual rows.
   TaskProgressUpdate task_progress = 7;
+  TaskPresenceUpdate task_presence = 8;
+  // Absent on the first snapshot or when the recipient needs a fresh seed.
+  TaskDurableChanges durable_changes = 9;
+}
+message TaskDurableChanges {
+  repeated TaskStoreRow tasks = 1;
+  repeated TaskStoreRow delegations = 2;
+}
+message TaskStoreRow {
+  uint64 slot = 1;
+  string id = 2;
+}
+message TaskPresenceUpdate {
+  bool replace = 1;
+  repeated TaskPresenceRow rows = 2;
+}
+message TaskPresenceRow {
+  string task_id = 1;
+  bool missing = 2;
 }
 message TaskProgressUpdate {
   bool replace = 1;
@@ -1274,20 +1318,39 @@ message CatalogActivateRequest {
   optional string replace_catalog_id = 4;
 }
 
-message CatalogSnapshotRequest {}
+message CatalogSnapshotRequest {
+  // Opt in to the local owner's canonical path projection on Watch.
+  bool repo_keys = 1;
+}
 
 message CatalogDocument {
   string catalog_id = 1;
   uint64 revision = 2;
   bytes document_json = 3;
   bytes activation_json = 4;
+  // This Watch connection will publish repo keys or a feed error.
+  bool repo_keys_follow = 5;
 }
 
 message CatalogWatchEvent {
   oneof event {
     CatalogDocument snapshot = 1;
     bytes delta_json = 2;
+    CatalogRepoKeys repo_keys = 3;
   }
+}
+
+message CatalogRepoKeys {
+  uint64 revision = 1;
+  bool replace = 2;
+  repeated CatalogRepoKey rows = 3;
+  optional string error = 4;
+}
+
+message CatalogRepoKey {
+  string configured_path = 1;
+  // Native Unix path bytes. Absent on removal.
+  optional bytes canonical_path = 2;
 }
 
 message CatalogMutationRequest {
@@ -1574,12 +1637,25 @@ message WorkNotesStatus {
 
 message WorkWatchRequest {
   repeated string interest_keys = 1;
+  optional string documents_workspace_uid = 2;
+}
+
+message WorkDocuments {
+  // Empty when the document list is unchanged.
+  bytes json = 1;
+  optional string notice = 2;
+  WorkRunningCounts running = 3;
+}
+
+message WorkRunningCounts {
+  map<string, uint64> by_repo = 1;
 }
 
 message WorkSnapshot {
   string stream_id = 1;
   WorkNotesStatus notes = 2;
   repeated WorkIssue issues = 3;
+  bool documents_follow = 4;
 }
 
 message WorkEvent {
@@ -1589,12 +1665,14 @@ message WorkEvent {
     WorkNotesStatus notes = 2;
     WorkIssue issue = 3;
     WorkSnapshot reset = 4;
+    WorkDocuments documents = 6;
   }
 }
 
 message WorkSetInterestRequest {
   string stream_id = 1;
   repeated string keys = 2;
+  bool refresh_documents = 3;
 }
 
 message WorkSetInterestResponse {
@@ -1705,6 +1783,7 @@ service Repo {
   rpc GetDiff(RepoGetDiffRequest) returns (GitDiffResponse);
   rpc Review(RepoReviewRequest) returns (stream RepoReviewEvent);
   rpc AggregateReview(RepoAggregateReviewRequest) returns (RepoAggregateReviewResponse);
+  rpc ReviewContext(RepoReviewContextRequest) returns (RepoReviewContext);
   rpc ListBranches(RepoListBranchesRequest) returns (RepoListBranchesResponse);
   rpc WatchBranches(RepoWatchBranchesRequest) returns (stream RepoBranchesEvent);
   rpc WorktreeAction(RepoWorktreeActionRequest) returns (RepoWorktreeReceipt);
@@ -1833,6 +1912,19 @@ message RepoGetDiffRequest {
   string file = 4;
   bool staged = 5;
 }
+message RepoReviewContextRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+}
+message RepoReviewContext {
+  optional string base = 1;
+  optional string base_source = 2;
+  optional uint32 ahead = 3;
+  optional string head = 4;
+  bool dirty = 5;
+  optional string error = 6;
+}
+
 message RepoReviewRequest {
   string workspace_uid = 1;
   string checkout = 2;
@@ -2029,6 +2121,7 @@ message RepoAdoptedTab {
 
 // Stage 7, slice 3. Requires gitterm-stage7: v1.
 service Find {
+  rpc RecreateDirectory(FindRecreateDirectoryRequest) returns (FindRecreateDirectoryResponse);
   rpc Query(FindQueryRequest) returns (FindQueryResponse);
   rpc Watch(FindWatchRequest) returns (stream FindWatchEvent);
   rpc WatchOverview(FindWatchOverviewRequest) returns (stream FindOverviewEvent);
@@ -2065,6 +2158,12 @@ message FindEntry {
   optional string session_uid = 7;
   repeated string task_ids = 8;
 }
+
+message FindRecreateDirectoryRequest {
+  string conversation_id = 1;
+  string expected_cwd = 2;
+}
+message FindRecreateDirectoryResponse {}
 
 message FindQueryRequest {
   FindScope scope = 1;

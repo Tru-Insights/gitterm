@@ -186,6 +186,7 @@ pub struct ChatView {
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
+    external_runs_visible: bool,
     external_runs: std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
     roster_hidden: HashSet<String>,
     activity_tick: Option<Task<()>>,
@@ -373,6 +374,7 @@ impl ChatView {
             transcript_surface,
             visual_placements: Default::default(),
             external_runs: Default::default(),
+            external_runs_visible: true,
             roster_hidden: HashSet::new(),
             activity_tick: None,
             timed_cards: Vec::new(),
@@ -423,7 +425,7 @@ impl ChatView {
             _subscriptions: subscriptions,
         };
         this.refresh_external_roster();
-        this.sync_activity_tick(cx);
+        this.sync_card_and_activity_clocks(cx);
         this.open_folds_for_attention();
         this
     }
@@ -497,7 +499,7 @@ impl ChatView {
         }
         self.roster = rows;
         self.refresh_external_roster();
-        self.sync_activity_tick(cx);
+        self.sync_card_and_activity_clocks(cx);
         Self::notify_transcript(cx);
     }
 
@@ -565,7 +567,7 @@ impl ChatView {
         match &outcome {
             roster::RosterOutcome::Dismiss { id } => {
                 self.roster_hidden.insert(id.clone());
-                self.sync_activity_tick(cx);
+                self.sync_card_and_activity_clocks(cx);
             }
             roster::RosterOutcome::Open { id } => self.reveal_roster(id, window, cx),
             _ => unreachable!(),
@@ -620,13 +622,18 @@ impl ChatView {
             .collect();
     }
 
-    fn sync_activity_tick(&mut self, cx: &mut Context<Self>) {
+    fn sync_card_and_activity_clocks(&mut self, cx: &mut Context<Self>) {
         self.sync_card_clocks();
+        self.sync_activity_tick(cx);
+    }
+
+    fn sync_activity_tick(&mut self, cx: &mut Context<Self>) {
         let live = self.composer_state.streaming
-            || self
-                .roster
-                .iter()
-                .any(|row| row.state.is_live() && !self.roster_hidden.contains(&row.id));
+            || self.roster.iter().any(|row| {
+                row.state.is_live()
+                    && !self.roster_hidden.contains(&row.id)
+                    && (self.external_runs_visible || !row.id.starts_with("cx:"))
+            });
         if !live {
             self.activity_tick = None;
         } else if self.activity_tick.is_none() {
@@ -1396,7 +1403,7 @@ impl ChatView {
             self.settle_rows(following, cx);
         } else {
             self.refresh_external_roster();
-            self.sync_activity_tick(cx);
+            self.sync_card_and_activity_clocks(cx);
         }
         // Create the first card even before the transcript has ever been measured.
         self.pending_panel(window, cx);
@@ -1419,6 +1426,9 @@ impl ChatView {
             &state.history_source_times,
             self.composer_state.backend,
         );
+        for run in self.external_runs.values() {
+            self.model.upsert_codex_exec(run);
+        }
         for row in &mut self.model.rows {
             if let Some(request) = &mut row.request
                 && !request.resolved
@@ -1947,7 +1957,7 @@ impl ChatView {
         let following = self.scroller.read(cx).is_following_tail();
         let count = self.model.rows.len();
         let changed = self.model.apply(record);
-        self.sync_activity_tick(cx);
+        self.sync_card_and_activity_clocks(cx);
         self.refresh_rows(count, following, changed, cx);
     }
     fn queued_tag(&self, row: &Row) -> Option<crate::composer::QueuedTag> {
@@ -2130,7 +2140,7 @@ impl ChatView {
     /// `following` is whether the last change found the transcript at its end.
     fn settle_rows(&mut self, following: bool, cx: &mut Context<Self>) {
         self.refresh_external_roster();
-        self.sync_activity_tick(cx);
+        self.sync_card_and_activity_clocks(cx);
         if following && !self.find_open {
             self.trim_history(cx);
         }

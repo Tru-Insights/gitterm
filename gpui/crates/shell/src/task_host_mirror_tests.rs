@@ -96,7 +96,12 @@ impl MirrorLink for MirrorFake {
             return self.inspection_reply.lock().unwrap().take().ok_or("missing fixture inspection".into());
         }
         let resume = matches!(&action, MirrorAction::ResumeTaskWorker(_));
-        let has_reply = matches!(&action, MirrorAction::SetRoutingPin(_) | MirrorAction::IndexOlderChats(_));
+        let has_reply = matches!(
+            &action,
+            MirrorAction::SetRoutingPin(_)
+                | MirrorAction::IndexOlderChats(_)
+                | MirrorAction::ArchiveFinishedTasks(_)
+        );
         self.actions.lock().unwrap().push(action);
         if self.fail_action.load(std::sync::atomic::Ordering::Relaxed) {
             Err("fixture action rejected".into())

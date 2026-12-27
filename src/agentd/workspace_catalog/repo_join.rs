@@ -190,7 +190,7 @@ struct Row {
     repos: Vec<DiscoveredRepo>,
 }
 
-fn canonical(dir: &str) -> PathBuf {
+pub(super) fn canonical(dir: &str) -> PathBuf {
     let dir = Path::new(dir);
     dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }

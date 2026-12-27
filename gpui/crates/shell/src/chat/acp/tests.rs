@@ -319,7 +319,7 @@ fn read_only_acp_retries_on_window_activation_and_pane_click(cx: &mut gpui::Test
     };
     cx.run_until_parked();
     assert!(shell.read_with(cx, |shell, _| {
-        shell.visible_acp.borrow().contains_key(&pane.entity_id())
+        shell.visible_chats.borrow().contains_key(&pane.entity_id())
     }));
     read_only(cx, 1, false);
 

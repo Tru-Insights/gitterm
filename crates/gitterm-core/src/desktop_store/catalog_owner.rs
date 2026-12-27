@@ -186,6 +186,7 @@ impl CatalogOwner {
                 self.stale = None;
                 Ok(true)
             }
+            Some(catalog_watch_event::Event::RepoKeys(_)) => Ok(false),
             None => Err("Workspace catalog sent an empty update".into()),
         }
     }
@@ -421,7 +422,7 @@ pub(super) fn watch(
                 loop {
                     let connected = tokio::select! {
                         _ = stopped.changed() => return,
-                        result = backend.watch_catalog() => result,
+                        result = backend.watch_owner_catalog() => result,
                     };
                     let issue = match connected {
                         Ok(mut stream) => loop {
@@ -480,6 +481,7 @@ fn a_contiguous_receipt_updates_the_projection_without_another_rpc() {
             revision: 1,
             document_json: br#"{"workspaces":[],"active_workspace":0}"#.to_vec(),
             activation_json: vec![],
+            repo_keys_follow: false,
         },
     )
     .unwrap();
@@ -530,6 +532,7 @@ fn a_receipt_uses_a_queued_watch_delta_before_requesting_a_snapshot() {
             revision: 1,
             document_json: br#"{"workspaces":[],"active_workspace":0}"#.to_vec(),
             activation_json: vec![],
+            repo_keys_follow: false,
         },
     )
     .unwrap();

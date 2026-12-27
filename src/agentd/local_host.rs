@@ -800,6 +800,13 @@ impl LocalHost {
         self.pr_recipients_changed();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn watch_codex_sessions(&self, home: &Path) {
+        if let Some(chats) = self.chats.upgrade() {
+            chats.watch_codex_sessions(home);
+        }
+    }
+
     pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
         let Some(chats) = self.chats.upgrade() else {
             return Vec::new();
@@ -814,6 +821,15 @@ impl LocalHost {
                     .is_some_and(|r| r.start.gitterm_tools)
             })
             .collect()
+    }
+
+    pub(super) fn has_live_snapshot_chat(&self, id: &str) -> bool {
+        self.chats.upgrade().is_some_and(|chats| {
+            chats
+                .list_with_acp()
+                .iter()
+                .any(|chat| chat.claude_session_id.as_deref() == Some(id) || chat.session_uid == id)
+        })
     }
 
     pub(super) fn hosted_claude_sessions(&self) -> HashSet<String> {
@@ -5008,8 +5024,9 @@ mod tests {
         let options = WatchTasksRequest {
             pr_deltas: true,
             progress: true,
+            presence: None,
         };
-        let mut watch = owner.watch(options, phone.clone(), None);
+        let mut watch = owner.watch(options.clone(), phone.clone(), None);
         let initial = watch.next().await.unwrap().unwrap();
         assert!(initial.task_progress.unwrap().rows.is_empty());
         let bytes = std::fs::read(&path).unwrap();
@@ -5209,6 +5226,7 @@ mod tests {
             WatchTasksRequest {
                 pr_deltas: true,
                 progress: true,
+                presence: None,
             },
             phone,
             None,

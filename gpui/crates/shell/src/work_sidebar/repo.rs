@@ -61,6 +61,7 @@ impl Interest {
 pub(super) enum Update {
     Rows {
         snapshot: bool,
+        cursor: Option<pb::RepoCursor>,
         rows: Vec<BranchStatus>,
     },
     Unavailable(String),
@@ -267,6 +268,7 @@ async fn serve_owned(
     if owned.is_empty() {
         let _ = updates
             .send(Update::Rows {
+                cursor: None,
                 snapshot: true,
                 rows: vec![],
             })
@@ -314,6 +316,7 @@ async fn serve_owned(
         }
         if updates
             .send(Update::Rows {
+                cursor: event.cursor,
                 snapshot: event.snapshot,
                 rows,
             })
@@ -400,7 +403,7 @@ pub(crate) fn fixture_snapshot(
                 Err(anyhow::Error::msg(repo::message(*error)))
             },
             update = rx.recv() => match update {
-                Some(Update::Rows { snapshot: true, rows }) => Ok(rows),
+                Some(Update::Rows { snapshot: true, rows, .. }) => Ok(rows),
                 _ => Err(anyhow::anyhow!("Fixture agent did not send the Work branch snapshot")),
             },
         }

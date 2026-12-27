@@ -573,6 +573,11 @@ impl Backend {
     pub fn take_events(&self) -> crate::events::PendingEvents {
         self.events.take()
     }
+    #[cfg(feature = "test-local-pty")]
+    pub fn test_receive_run_url(&self, url: &str) {
+        self.events.report_run_url(url.to_owned());
+    }
+
     pub fn mode(&self) -> TermMode {
         self.last_content.terminal_mode
     }

@@ -1,8 +1,6 @@
 //! Agent registrations are link-scoped authority.
 use super::*;
-#[cfg(test)]
-use crate::local_agent::LocalAgentLink;
-use crate::local_agent::{Command, Connection, Event};
+use crate::local_agent::{Command, Connection, Event, LocalAgentLink};
 use gitterm_core::tasks::AgentDeliveryRecipient;
 use std::collections::HashMap;
 
@@ -54,6 +52,19 @@ impl AgentHost {
 impl TaskHostOwner {
     pub(crate) fn agent_chat_busy(&self, uid: &str) -> bool {
         self.agent.registrations.get(uid).is_some_and(|r| r.busy)
+    }
+
+    pub(crate) fn snapshot_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
+        #[cfg(test)]
+        if self.mirror.is_none()
+            && self.agent.linked()
+            && let Some(binding) = &self.agent.binding
+        {
+            return Ok(Arc::new(crate::local_agent::FixtureLink(
+                binding.agent.clone(),
+            )));
+        }
+        self.mirror_link()
     }
 
     #[cfg(test)]
@@ -346,6 +357,7 @@ impl TaskHostOwner {
                         binding.clone(),
                         commands,
                     ));
+                    cx.emit(super::AgentReady);
                 }
                 if self.mirror.is_some() {
                     self.notice = self.agent_task_failure.clone();

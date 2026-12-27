@@ -633,10 +633,15 @@ impl Stage4Session {
         Ok(())
     }
 
-    pub async fn watch_work(&self, keys: Vec<String>) -> Result<WorkStream, Stage4Error> {
+    pub async fn watch_work(
+        &self,
+        keys: Vec<String>,
+        documents_workspace_uid: Option<String>,
+    ) -> Result<WorkStream, Stage4Error> {
         Ok(pb::work_client::WorkClient::new(self.channel.clone())
             .watch(self.request(pb::WorkWatchRequest {
                 interest_keys: keys,
+                documents_workspace_uid,
             }))
             .await?
             .into_inner())
@@ -646,11 +651,13 @@ impl Stage4Session {
         &self,
         stream_id: &str,
         keys: Vec<String>,
+        refresh_documents: bool,
     ) -> Result<(), Stage4Error> {
         pb::work_client::WorkClient::new(self.channel.clone())
             .set_interest(self.request(pb::WorkSetInterestRequest {
                 stream_id: stream_id.into(),
                 keys,
+                refresh_documents,
             }))
             .await?;
         Ok(())

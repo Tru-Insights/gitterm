@@ -812,17 +812,63 @@ pub mod index {
     pub struct RefreshCounts {
         pub transcripts_parsed: usize,
         pub git_calls: usize,
+        pub rows_materialized: usize,
+        pub full_sorts: usize,
     }
 
     struct Transcript {
         stamp: crate::file_read_cache::Stamp,
         entry: Option<ChatIndexEntry>,
+        published_generation: u64,
     }
     struct Cwd {
         proof: Option<GitProof>,
         exists: bool,
         resolved: Option<(PathBuf, PathBuf)>,
         checked: std::time::Instant,
+    }
+    impl Cwd {
+        fn repo_root(&self) -> Option<&PathBuf> {
+            self.resolved.as_ref().map(|(root, _)| root)
+        }
+
+        fn is_worktree(&self) -> bool {
+            self.resolved
+                .as_ref()
+                .is_some_and(|(main, checkout)| main != checkout)
+        }
+    }
+
+    // A reparse can change the source stamp while producing the same row.
+    // Checkout fields are compared separately against the current CWD proof.
+    fn same_transcript_row(entry: &ChatIndexEntry, prior: &ChatIndexEntry) -> bool {
+        let ChatIndexEntry {
+            id,
+            backend,
+            path,
+            cwd,
+            branch,
+            title,
+            latest,
+            mtime,
+            size,
+            facts,
+            root_id,
+            repo_root: _,
+            is_worktree: _,
+            dead_cwd: _,
+        } = entry;
+        id == &prior.id
+            && backend == &prior.backend
+            && path == &prior.path
+            && cwd == &prior.cwd
+            && branch == &prior.branch
+            && title == &prior.title
+            && latest == &prior.latest
+            && mtime == &prior.mtime
+            && size == &prior.size
+            && facts == &prior.facts
+            && root_id == &prior.root_id
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1061,16 +1107,30 @@ pub mod index {
             })
         }
         pub fn try_refresh(&mut self, home: &Path) -> Result<Vec<ChatIndexEntry>, String> {
-            self.try_refresh_with(home, crate::file_read_cache::stamp, |path| {
-                std::fs::File::open(path).map(drop)
-            })
+            self.try_refresh_published(home, None)
+                .map(|entries| entries.expect("uncached refresh always builds rows"))
+        }
+        pub(super) fn try_refresh_published(
+            &mut self,
+            home: &Path,
+            prior: Option<&IndexSnapshot>,
+        ) -> Result<Option<Vec<ChatIndexEntry>>, String> {
+            self.try_refresh_with(
+                home,
+                prior,
+                crate::file_read_cache::stamp,
+                |path| std::fs::File::open(path).map(drop),
+                |_| {},
+            )
         }
         fn try_refresh_with(
             &mut self,
             home: &Path,
+            prior: Option<&IndexSnapshot>,
             mut stamp: impl FnMut(&Path) -> std::io::Result<Option<crate::file_read_cache::Stamp>>,
             mut open: impl FnMut(&Path) -> std::io::Result<()>,
-        ) -> Result<Vec<ChatIndexEntry>, String> {
+            order: impl FnOnce(&mut [(PathBuf, ChatBackend)]),
+        ) -> Result<Option<Vec<ChatIndexEntry>>, String> {
             let mut sources = Vec::new();
             let mut fallback = false;
             for (root, depth, backend) in source_roots(home) {
@@ -1079,17 +1139,18 @@ pub mod index {
                 collect_sources(&root, depth, &mut paths, &leaf, &mut fallback)?;
                 sources.extend(paths.into_iter().map(|path| (path, backend)));
             }
+            order(&mut sources);
             if self.home.as_deref() != Some(home) {
                 self.clear();
                 self.home = Some(home.to_owned());
             }
             self.counts = RefreshCounts::default();
             self.fallback = fallback;
-            let mut entries = Vec::new();
-            let mut seen = HashSet::new();
-            for (path, backend) in sources {
-                seen.insert(path.clone());
-                let before = match stamp(&path) {
+            let mut uncached = HashMap::new();
+            let mut seen = HashSet::with_capacity(sources.len());
+            for (path, backend) in &sources {
+                seen.insert(path);
+                let before = match stamp(path) {
                     Ok(stamp) => stamp,
                     Err(e) => {
                         eprintln!(
@@ -1097,79 +1158,85 @@ pub mod index {
                             path.display()
                         );
                         self.fallback = true;
-                        entries.extend(self.paths.get(&path).and_then(|old| old.entry.clone()));
                         continue;
                     }
                 };
                 let hit = before.as_ref().is_some_and(|stamp| {
-                    self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
+                    self.paths.get(path).is_some_and(|old| &old.stamp == stamp)
                 });
-                let entry = if hit {
-                    self.paths[&path].entry.clone()
-                } else {
-                    self.counts.transcripts_parsed += 1;
-                    match open(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            self.paths.remove(&path);
-                            continue;
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[chat-index] Read transcript {}: {e}; retaining cached entry",
-                                path.display()
-                            );
-                            self.fallback = true;
-                            entries.extend(self.paths.get(&path).and_then(|old| old.entry.clone()));
-                            continue;
-                        }
+                if hit {
+                    continue;
+                }
+                self.counts.transcripts_parsed += 1;
+                match open(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.paths.remove(path);
+                        continue;
                     }
-                    let entry = match backend {
-                        ChatBackend::Claude => index_transcript(&path, backend),
-                        ChatBackend::Codex => index_codex_transcript(&path),
-                        ChatBackend::Pi => index_pi_transcript(&path),
-                    };
-                    // A concurrent append/replacement or stat error must retry next pass.
-                    if let Some(before) = before {
-                        let after = match stamp(&path) {
-                            Ok(stamp) => stamp,
-                            Err(e) => {
-                                eprintln!(
-                                    "[chat-index] Recheck transcript {}: {e}; retaining cached entry",
-                                    path.display()
-                                );
-                                self.fallback = true;
-                                entries.extend(
-                                    self.paths.get(&path).and_then(|old| old.entry.clone()),
-                                );
-                                continue;
-                            }
-                        };
-                        self.paths.remove(&path);
-                        if after.as_ref() == Some(&before) {
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Read transcript {}: {e}; retaining cached entry",
+                            path.display()
+                        );
+                        self.fallback = true;
+                        continue;
+                    }
+                }
+                let entry = match *backend {
+                    ChatBackend::Claude => index_transcript(path, *backend),
+                    ChatBackend::Codex => index_codex_transcript(path),
+                    ChatBackend::Pi => index_pi_transcript(path),
+                };
+                // A concurrent append/replacement or stat error must retry next pass.
+                if let Some(before) = before {
+                    match stamp(path) {
+                        Ok(Some(after)) if after == before => {
                             self.paths.insert(
                                 path.clone(),
                                 Transcript {
                                     stamp: before,
-                                    entry: entry.clone(),
+                                    entry,
+                                    published_generation: 0,
                                 },
                             );
+                            continue;
                         }
-                    } else {
-                        self.paths.remove(&path);
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "[chat-index] Recheck transcript {}: {e}; retaining cached entry",
+                                path.display()
+                            );
+                            self.fallback = true;
+                            continue;
+                        }
                     }
-                    entry
-                };
+                }
+                self.paths.remove(path);
                 if let Some(entry) = entry {
-                    entries.push(entry);
+                    uncached.insert(path, entry);
                 }
             }
             self.paths.retain(|path, _| seen.contains(path));
+            let entries: Vec<_> = sources
+                .iter()
+                .filter_map(|(path, _)| {
+                    if let Some(source) = self.paths.get(path) {
+                        source
+                            .entry
+                            .as_ref()
+                            .map(|row| (row, source.published_generation))
+                    } else {
+                        uncached.get(path).map(|row| (row, 0))
+                    }
+                })
+                .collect();
             let now = std::time::Instant::now();
             let mut proofs = ProofStats::default();
             let mut seen_cwds = HashSet::new();
-            for entry in &mut entries {
-                if seen_cwds.insert(entry.cwd.clone()) {
+            for (entry, _) in &entries {
+                if seen_cwds.insert(&entry.cwd) {
                     let exists = entry.cwd.exists();
                     let proof = proofs.proof(&entry.cwd);
                     let stale = self.cwds.get(&entry.cwd).is_none_or(|old| {
@@ -1208,17 +1275,90 @@ pub mod index {
                         );
                     }
                 }
-                let cwd = &self.cwds[&entry.cwd];
-                entry.dead_cwd = !cwd.exists;
-                entry.repo_root = cwd.resolved.as_ref().map(|(root, _)| root.clone());
-                entry.is_worktree = cwd
-                    .resolved
-                    .as_ref()
-                    .is_some_and(|(main, checkout)| main != checkout);
             }
             self.cwds.retain(|cwd, _| seen_cwds.contains(cwd));
+
+            if let Some(prior) = prior.filter(|prior| {
+                prior.entries.len() == entries.len()
+                    && prior.checkout_revision == self.checkout_revision
+            }) {
+                let mut seen_positions = vec![false; entries.len()];
+                let unchanged = entries.iter().all(|(entry, published)| {
+                    let Some(&position) = prior.positions.get(&entry.path) else {
+                        return false;
+                    };
+                    let previous = &prior.entries[position];
+                    let cwd = &self.cwds[&entry.cwd];
+                    let dead_cwd = !cwd.exists;
+                    if (*published != prior.generation && !same_transcript_row(entry, previous))
+                        || previous.dead_cwd != dead_cwd
+                        || previous.repo_root.as_ref() != cwd.repo_root()
+                        || previous.is_worktree != cwd.is_worktree()
+                    {
+                        return false;
+                    }
+                    // In a stable mtime sort, the preceding row in a tie must
+                    // already have been visited in walker order.
+                    if position > 0
+                        && prior.entries[position - 1].mtime == previous.mtime
+                        && !seen_positions[position - 1]
+                    {
+                        return false;
+                    }
+                    !std::mem::replace(&mut seen_positions[position], true)
+                });
+                if unchanged {
+                    if self.counts.transcripts_parsed != 0 {
+                        self.mark_published(prior);
+                    }
+                    return Ok(None);
+                }
+            }
+            let count = &mut self.counts.rows_materialized;
+            self.counts.full_sorts += 1;
+            let mut entries: Vec<_> = entries
+                .into_iter()
+                .map(|(entry, _)| {
+                    let cwd = &self.cwds[&entry.cwd];
+                    let mut row = entry.clone();
+                    *count += 1;
+                    row.dead_cwd = !cwd.exists;
+                    row.repo_root = cwd.repo_root().cloned();
+                    row.is_worktree = cwd.is_worktree();
+                    row
+                })
+                .collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
-            Ok(entries)
+            Ok(Some(entries))
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_ordered_walk(
+            &mut self,
+            home: &Path,
+            prior: Option<&IndexSnapshot>,
+            reverse: bool,
+        ) -> Result<Option<Vec<ChatIndexEntry>>, String> {
+            self.try_refresh_with(
+                home,
+                prior,
+                crate::file_read_cache::stamp,
+                |path| std::fs::File::open(path).map(drop),
+                |sources| {
+                    sources.sort_by(|a, b| a.0.cmp(&b.0));
+                    if reverse {
+                        sources.reverse();
+                    }
+                },
+            )
+        }
+
+        pub(super) fn mark_published(&mut self, snapshot: &IndexSnapshot) {
+            for path in snapshot.positions.keys() {
+                if let Some(source) = self.paths.get_mut(path) {
+                    source.published_generation = snapshot.generation;
+                }
+            }
         }
     }
 
@@ -1251,6 +1391,7 @@ pub mod index {
                 let result = index
                     .try_refresh_with(
                         &home,
+                        None,
                         |input| {
                             stamps += 1;
                             if input == path
@@ -1274,7 +1415,9 @@ pub mod index {
                                 std::fs::File::open(input).map(drop)
                             }
                         },
+                        |_| {},
                     )
+                    .unwrap()
                     .unwrap();
                 assert_eq!(result, original, "retain snapshot on {stage} failure");
                 assert!(index.paths.contains_key(&path));
@@ -1342,7 +1485,9 @@ pub mod index {
                 index.counts(),
                 RefreshCounts {
                     transcripts_parsed: parses,
-                    git_calls: git
+                    git_calls: git,
+                    rows_materialized: result.len(),
+                    full_sorts: 1,
                 }
             );
             assert_eq!(result, build_local_index(home));
@@ -1549,13 +1694,22 @@ pub mod index {
                 index.counts(),
                 RefreshCounts {
                     transcripts_parsed: 3000,
-                    git_calls: 0
+                    git_calls: 0,
+                    rows_materialized: 3000,
+                    full_sorts: 1,
                 }
             );
             let start = std::time::Instant::now();
             assert_eq!(index.refresh(&home).len(), 3000);
             let elapsed = start.elapsed();
-            assert_eq!(index.counts(), RefreshCounts::default());
+            assert_eq!(
+                index.counts(),
+                RefreshCounts {
+                    rows_materialized: 3000,
+                    full_sorts: 1,
+                    ..RefreshCounts::default()
+                }
+            );
             eprintln!("3000 transcripts / 150 cwds: warm refresh {elapsed:?}; parses=0 git=0");
             index.clear_repo_roots();
             assert_eq!(index.refresh(&home).len(), 3000);
@@ -1564,6 +1718,8 @@ pub mod index {
                 RefreshCounts {
                     transcripts_parsed: 0,
                     git_calls: 0,
+                    rows_materialized: 3000,
+                    full_sorts: 1,
                 }
             );
         }

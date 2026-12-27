@@ -24,10 +24,21 @@ const REPO_OPERATIONS: &[&str] = &[
     "launch::restored_terminal_paths",
     "turn_snapshots::maintain_projected_cancellable",
     "gh_identity::repository_slug_for",
+    "task_worktree_missing",
+    "missing_task_worktrees",
+    "sync_task_worktree_presence",
+    "ScanDocuments",
+    "CatalogDocuments",
+    "scan_work_documents",
+    "DOCUMENTS_POLL",
+    "poll_work_overview",
+    "running_by_repo",
 ];
 
 const FIND_OPERATIONS: &[&str] = &[
     "FixtureScope",
+    "create_dir_all(&entry.cwd)",
+    "entry.cwd.exists()",
     "find::shared_local_index",
     "claude_transcript_exists(",
     "load_claude_session_replay(",
@@ -113,29 +124,7 @@ fn scan(
     }
 }
 
-// Exact call sites deferred to §1.6 of AGENT-ONLY-stage-7-implementation.md.
-const EXCEPTIONS: &[(&str, &str, &str)] = &[
-    (
-        "shell/src/chat.rs",
-        "review_request::review_context",
-        "review popover context",
-    ),
-    (
-        "shell/src/remote_shell.rs",
-        "launch::restored_terminal_paths",
-        "terminal restore paths",
-    ),
-    (
-        "shell/src/chat/background.rs",
-        "turn_snapshots::maintain_projected_cancellable",
-        "turn snapshot maintenance",
-    ),
-    (
-        "shell/src/work_sidebar.rs",
-        "gh_identity::repository_slug_for",
-        "PR review checkout matching",
-    ),
-];
+const EXCEPTIONS: &[(&str, &str, &str)] = &[];
 
 struct Parsed {
     rules: &'static [&'static str],

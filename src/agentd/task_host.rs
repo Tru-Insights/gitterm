@@ -40,7 +40,10 @@ use super::{
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
+mod durable_changes;
 pub(super) mod progress;
+#[cfg(target_os = "macos")]
+mod snapshot_maintenance;
 #[cfg(target_os = "macos")]
 mod transfer;
 
@@ -320,6 +323,8 @@ pub struct AgentTaskHost {
     attention: Option<Arc<super::attention_service::AttentionHub>>,
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     progress: Arc<progress::Inbox>,
+    #[cfg(target_os = "macos")]
+    presence: Arc<super::task_presence::Hub>,
     prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
     pr_runtime: Mutex<Option<PrRuntime>>,
     pr_commands: tokio::sync::RwLock<()>,
@@ -333,6 +338,7 @@ pub struct AgentTaskHost {
     runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
+    durable_changes: Arc<durable_changes::Changes>,
     prs_stream: Arc<super::pr_stream::PrStream>,
     legacy_prs: watch::Sender<Option<Arc<String>>>,
     browser: RwLock<Option<super::browser_host::BrowserHost>>,
@@ -628,6 +634,10 @@ impl AgentTaskHost {
             Arc::new(|| Err("PR client not supplied by test".into()));
         #[cfg(target_os = "macos")]
         let local_services = services.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &pr_home {
+            local.watch_codex_sessions(home);
+        }
         let prs = gitterm_core::work::pr_watch::LivePrs::new(
             work_root.to_path_buf(),
             task_store_path,
@@ -650,7 +660,15 @@ impl AgentTaskHost {
         let prs = watch_legacy_workspaces(prs, root);
         #[cfg(target_os = "macos")]
         let attention = local.attention().filter(|_| !preview).cloned();
+        let durable_changes = Arc::new(durable_changes::Changes::default());
         if let Some(store) = executor.host.store_mut().as_mut() {
+            durable_changes.seed(store.revision());
+            let changes = Arc::downgrade(&durable_changes);
+            store.add_commit_observer(move |store, tasks, delegations| {
+                if let Some(changes) = changes.upgrade() {
+                    changes.committed(store, tasks, delegations);
+                }
+            });
             prs.use_committed_tasks(store);
             if !preview {
                 progress.reset_tasks();
@@ -678,6 +696,23 @@ impl AgentTaskHost {
                 });
             }
         }
+        #[cfg(target_os = "macos")]
+        let presence = {
+            let presence = Arc::new(super::task_presence::Hub::default());
+            let store = executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("task store loaded");
+            presence.seed(store);
+            let observed = Arc::downgrade(&presence);
+            store.add_commit_observer(move |store, tasks, _| {
+                if let Some(presence) = observed.upgrade() {
+                    presence.committed(store, tasks);
+                }
+            });
+            presence
+        };
         #[cfg(target_os = "macos")]
         let worker_index = {
             let store = executor
@@ -717,6 +752,8 @@ impl AgentTaskHost {
             store_revision: 0,
             subsystems: task_subsystems("", ""),
             task_progress: None,
+            task_presence: None,
+            durable_changes: None,
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -770,6 +807,8 @@ impl AgentTaskHost {
             attention,
             executor: executor.clone(),
             progress,
+            #[cfg(target_os = "macos")]
+            presence,
             prs: RwLock::new(prs.clone()),
             pr_runtime: Mutex::new(None),
             pr_commands: tokio::sync::RwLock::new(()),
@@ -784,6 +823,7 @@ impl AgentTaskHost {
             connection: Mutex::new(Some(connection)),
             snapshots,
             prs_stream: Arc::default(),
+            durable_changes,
             legacy_prs: watch::channel(None).0,
             browser: RwLock::new(browser),
             browser_root: RwLock::new(browser_root.to_owned()),
@@ -903,6 +943,26 @@ impl AgentTaskHost {
                                 recovery.finish_background(&executor, &receipt_root, &lock, job.await).await;
                             }
                             let result = recovery.release_folder(&executor, &receipt_root, &lock, request).await;
+                            let _ = reply.send(result);
+                            let exec = executor.lock().await;
+                            if let Some(owner) = weak.upgrade() {
+                                owner.publish(&exec);
+                            }
+                            continue;
+                        }
+                        if let Some(Action::ArchiveFinishedTasks(request)) = action.action {
+                            #[cfg(target_os = "macos")]
+                            let result = {
+                                let executor = executor.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    super::task_panel::archive_finished(&mut executor.blocking_lock(), request)
+                                }).await.map_err(|error| format!("Archive finished tasks: {error}")).and_then(|result| result)
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let result = {
+                                let _ = request;
+                                Err("Archive Finished requires a Mac agent".into())
+                            };
                             let _ = reply.send(result);
                             let exec = executor.lock().await;
                             if let Some(owner) = weak.upgrade() {
@@ -1194,6 +1254,30 @@ impl AgentTaskHost {
         self.stopped.clone()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_view(&self) -> Option<Arc<TaskStore>> {
+        self.presence.store_view()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_changes(
+        &self,
+        previous: u64,
+        next: u64,
+    ) -> Option<super::protocol::v6::TaskDurableChanges> {
+        self.durable_changes.since(previous, next)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_updates(&self) -> watch::Receiver<WatchTasksEvent> {
+        self.snapshots.subscribe()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_stream(&self) -> Arc<super::pr_stream::PrStream> {
+        self.prs_stream.clone()
+    }
+
     pub(super) fn task_store_path(&self) -> PathBuf {
         PathBuf::from(&self.snapshots.borrow().store_path)
     }
@@ -1372,6 +1456,16 @@ impl AgentTaskHost {
         self.commands.dispatch(operation, caller).await
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn watch_presence(
+        &self,
+        scope: super::task_presence::Scope,
+    ) -> Result<tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>>, Status>
+    {
+        self.presence.watch(scope, self.stopped.clone())
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn watch(
         &self,
@@ -1385,6 +1479,7 @@ impl AgentTaskHost {
             receiver
         });
         let mut snapshots = self.snapshots.subscribe();
+        let durable_changes = self.durable_changes.clone();
         let progress = self.progress.clone();
         let (mut initial_progress, mut progress_rx) = if options.progress {
             let (snapshot, receiver) = progress.subscribe();
@@ -1439,6 +1534,10 @@ impl AgentTaskHost {
                                 readiness
                             },
                             task_progress: initial_progress.take(),
+                            task_presence: None,
+                            durable_changes: seen.as_ref().and_then(|previous| {
+                                durable_changes.since(previous.store_revision, event.store_revision)
+                            }),
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),
@@ -1524,9 +1623,38 @@ impl AgentTaskHost {
             })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn review_pr_head(&self, key: &gitterm_core::merge_plan::PrKey) -> Option<String> {
+        let id = key.id();
+        self.prs().read(|snapshot| {
+            let pr = snapshot.watch.prs.get(&id).or_else(|| {
+                snapshot
+                    .groups
+                    .values()
+                    .flatten()
+                    .flat_map(|group| &group.prs)
+                    .find(|pr| pr.key == *key)
+            })?;
+            let head = &pr.snapshot.core.as_ref()?.head_ref;
+            (!head.is_empty()).then(|| head.clone())
+        })
+    }
+
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
         use super::protocol::v6::host_action_request::Action;
         match &request.action {
+            Some(Action::SnapshotMaintenance(action)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.snapshot_maintenance(action).await?;
+                    return Ok(Value::Null);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = action;
+                    return Err("Snapshot maintenance requires the Mac owner".into());
+                }
+            }
             Some(Action::PrWatch(action)) => {
                 let _admission = self.pr_commands.read().await;
                 let command = serde_json::from_str(&action.command_json)

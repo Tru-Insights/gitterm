@@ -507,6 +507,9 @@ pub(super) async fn action(
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
+        Action::ArchiveFinishedTasks(_) => {
+            return Err("Archive Finished requires the blocking task runner".into())
+        }
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
         Action::CleanupTaskWorktree(_)
         | Action::InspectTaskWorktree(_)
@@ -539,7 +542,7 @@ pub(super) async fn action(
                 .map(ActionResult::Ready)
                 .map_err(|e| format!("Encode saved plan limits: {e}"));
         }
-        Action::PrWatch(_) | Action::IndexOlderChats(_) => {
+        Action::PrWatch(_) | Action::IndexOlderChats(_) | Action::SnapshotMaintenance(_) => {
             return Err("Host action must bypass the task executor queue".into());
         }
         Action::SendDelegation(action) => {

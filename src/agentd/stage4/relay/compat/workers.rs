@@ -517,6 +517,7 @@ fn catalog_frame(
             revision,
             document_json: serde_json::to_vec(&document).map_err(encoding)?,
             activation_json: vec![],
+            repo_keys_follow: false,
         })
     };
     Ok(pb::CatalogWatchEvent { event: Some(event) })
