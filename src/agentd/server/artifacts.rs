@@ -20,9 +20,9 @@ use super::GitTermAgentService;
 use crate::agentd::{
     local_owner_server::owner_proof,
     protocol::v6::{
-        artifacts_server::Artifacts, CreateArtifactRequest, CreateArtifactResponse,
-        OpenInEditorRequest, OpenInEditorResponse, PrepareImageRequest, PrepareImageResponse,
-        ReadFileRequest,
+        artifacts_server::Artifacts, prepare_image_part, CreateArtifactRequest,
+        CreateArtifactResponse, OpenInEditorRequest, OpenInEditorResponse, PrepareImagePart,
+        PrepareImageRequest, PrepareImageResponse, ReadFileRequest,
     },
 };
 use gitterm_core::{
@@ -32,7 +32,7 @@ use gitterm_core::{
 };
 
 pub(super) const CAPABILITY: &str = "artifacts_v1";
-use gitterm_core::remote::ARTIFACT_HTML_LIMIT;
+use gitterm_core::remote::{ARTIFACT_HTML_LIMIT, IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT};
 const IMAGE_LIMIT: usize = 30 * 1024 * 1024;
 pub(in crate::agentd) const MESSAGE_LIMIT: usize = IMAGE_LIMIT + 4096;
 const ARTIFACT_COUNT: usize = 200;
@@ -60,8 +60,7 @@ pub(super) struct State {
     receipts: Mutex<VecDeque<Receipt>>,
     create: Arc<Semaphore>,
     editor: Arc<Semaphore>,
-    owner_image: Arc<Semaphore>,
-    shared_image: Arc<Semaphore>,
+    image: Arc<Semaphore>,
 }
 
 impl State {
@@ -89,8 +88,7 @@ impl State {
             receipts: Mutex::default(),
             create: Arc::new(Semaphore::new(1)),
             editor: Arc::new(Semaphore::new(1)),
-            owner_image: Arc::new(Semaphore::new(1)),
-            shared_image: Arc::new(Semaphore::new(1)),
+            image: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -334,15 +332,10 @@ impl Artifacts for ArtifactService {
                 "prepare image at the owning agent",
             ));
         }
-        let lane = if self.is_owner(&request) {
-            &self.state.owner_image
-        } else {
-            &self.state.shared_image
-        };
-        let permit = lane
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("an image is already being prepared; retry"))?;
+        let permit =
+            self.state.image.clone().try_acquire_owned().map_err(|_| {
+                Status::resource_exhausted("an image is already being prepared; retry")
+            })?;
         let input = request.into_inner();
         request_id(&input.request_id)?;
         let root = self.state.root.clone();
@@ -352,6 +345,40 @@ impl Artifacts for ArtifactService {
         let result = tokio::spawn(async move {
             let _permit = permit;
             prepare_image(root, input, cancel, SIPS).await
+        })
+        .await
+        .map_err(|error| Status::internal(format!("prepare image: {error}")))??;
+        Ok(Response::new(result))
+    }
+
+    async fn prepare_image_stream(
+        &self,
+        request: Request<tonic::Streaming<PrepareImagePart>>,
+    ) -> RpcResult<Response<PrepareImageResponse>> {
+        if request.metadata().contains_key(CONNECTION) {
+            return Err(Status::permission_denied(
+                "prepare image at the owning agent",
+            ));
+        }
+        // Take the lane before polling the body. Queued requests stay behind
+        // HTTP/2 flow control, with only the active upload creating a file.
+        let permit = self
+            .state
+            .image
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("image lane remains open");
+        let root = self.state.root.clone();
+        let (scratch, long_side, keep_png) =
+            tokio::time::timeout(SIPS_TIMEOUT, receive_image(root, request.into_inner()))
+                .await
+                .map_err(|_| Status::deadline_exceeded("image upload exceeded 30 seconds"))??;
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let result = tokio::spawn(async move {
+            let _permit = permit;
+            encode_image(scratch, long_side, keep_png, cancel, SIPS).await
         })
         .await
         .map_err(|error| Status::internal(format!("prepare image: {error}")))??;
@@ -426,8 +453,20 @@ fn image_geometry(input: &PrepareImageRequest) -> RpcResult<(u16, bool)> {
     if input.bytes.len() > IMAGE_LIMIT {
         return Err(Status::invalid_argument("image exceeds 30 MiB"));
     }
+    validate_source_image_type(&input.media_type)?;
+    let (header, pixels) = input
+        .bytes
+        .split_first_chunk::<18>()
+        .ok_or_else(|| Status::invalid_argument("missing TGA image header"))?;
+    let long_side = image_dimensions(header, pixels.len())?;
+    let keep_png = input.media_type == "image/png"
+        && pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255);
+    Ok((long_side, keep_png))
+}
+
+fn validate_source_image_type(media_type: &str) -> RpcResult<()> {
     if !matches!(
-        input.media_type.as_str(),
+        media_type,
         "image/png"
             | "image/jpeg"
             | "image/gif"
@@ -444,10 +483,10 @@ fn image_geometry(input: &PrepareImageRequest) -> RpcResult<(u16, bool)> {
     ) {
         return Err(Status::invalid_argument("unsupported source image type"));
     }
-    let (header, pixels) = input
-        .bytes
-        .split_first_chunk::<18>()
-        .ok_or_else(|| Status::invalid_argument("missing TGA image header"))?;
+    Ok(())
+}
+
+fn image_dimensions(header: &[u8; 18], pixel_bytes: usize) -> RpcResult<u16> {
     let width = u16::from_le_bytes([header[12], header[13]]);
     let height = u16::from_le_bytes([header[14], header[15]]);
     if header[..12] != [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -457,15 +496,101 @@ fn image_geometry(input: &PrepareImageRequest) -> RpcResult<(u16, bool)> {
         || usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|n| n.checked_mul(4))
-            != Some(pixels.len())
+            != Some(pixel_bytes)
     {
         return Err(Status::invalid_argument(
             "expected first-frame BGRA TGA pixels",
         ));
     }
-    let keep_png = input.media_type == "image/png"
-        && pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255);
-    Ok((width.max(height), keep_png))
+    Ok(width.max(height))
+}
+
+fn image_scratch(root: PathBuf) -> RpcResult<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(IMAGE_SCRATCH_PREFIX)
+        .rand_bytes(IMAGE_SCRATCH_SUFFIX)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .map_err(|error| io_status("create image scratch directory", error))
+}
+
+async fn receive_image(
+    root: PathBuf,
+    mut input: tonic::Streaming<PrepareImagePart>,
+) -> RpcResult<(tempfile::TempDir, u16, bool)> {
+    use prepare_image_part::Part;
+    use tokio::io::AsyncWriteExt as _;
+    let Some(Part::Start(start)) = input.message().await?.and_then(|frame| frame.part) else {
+        return Err(Status::invalid_argument(
+            "image upload must start with its size and media type",
+        ));
+    };
+    request_id(&start.request_id)?;
+    validate_source_image_type(&start.media_type)?;
+    if start.size > IMAGE_INPUT_LIMIT {
+        return Err(Status::resource_exhausted(
+            "Image exceeds the 256 MiB preparation limit.",
+        ));
+    }
+    if start.size < 18 {
+        return Err(Status::invalid_argument("missing TGA image header"));
+    }
+    let size = start.size as usize;
+    let scratch = task::spawn_blocking(move || image_scratch(root))
+        .await
+        .map_err(|error| Status::internal(format!("create image scratch: {error}")))??;
+    let mut file = tokio::fs::File::create(scratch.path().join("input"))
+        .await
+        .map_err(|error| io_status("create image pixels", error))?;
+    let mut header = [0; 18];
+    let mut longest_side = None;
+    let mut written = 0usize;
+    let mut keep_png = false;
+    while let Some(frame) = input.message().await? {
+        let Some(Part::Pixels(bytes)) = frame.part else {
+            return Err(Status::invalid_argument("expected image pixel data"));
+        };
+        if bytes.is_empty() || bytes.len() > IMAGE_INPUT_CHUNK || bytes.len() > size - written {
+            return Err(Status::invalid_argument(
+                "image chunk does not match the declared size",
+            ));
+        }
+        if written < header.len() {
+            let n = (header.len() - written).min(bytes.len());
+            header[written..written + n].copy_from_slice(&bytes[..n]);
+            if written + n == header.len() {
+                longest_side = Some(image_dimensions(&header, size - header.len())?);
+            }
+        }
+        if start.media_type == "image/png" && !keep_png {
+            // The first alpha byte is byte 21 (18-byte TGA header, then BGRA).
+            let alpha = if written < 21 {
+                21 - written
+            } else {
+                21usize.wrapping_sub(written) % 4
+            };
+            keep_png = bytes
+                .get(alpha..)
+                .is_some_and(|pixels| pixels.iter().step_by(4).any(|alpha| *alpha < 255));
+        }
+        file.write_all(&bytes)
+            .await
+            .map_err(|error| io_status("write image pixels", error))?;
+        written += bytes.len();
+    }
+    if written != size {
+        return Err(Status::invalid_argument(
+            "image upload ended before its declared size",
+        ));
+    }
+    file.flush()
+        .await
+        .map_err(|error| io_status("finish writing image pixels", error))?;
+    Ok((
+        scratch,
+        longest_side.expect("validated TGA header"),
+        keep_png,
+    ))
 }
 
 async fn prepare_image(
@@ -475,22 +600,34 @@ async fn prepare_image(
     sips: impl AsRef<Path> + Send + 'static,
 ) -> RpcResult<PrepareImageResponse> {
     let preparing = cancel.clone();
-    let (scratch, mut child, keep_png, deadline) = task::spawn_blocking(move || {
+    let (scratch, long_side, keep_png) = task::spawn_blocking(move || {
         let (long_side, keep_png) = image_geometry(&input)?;
         if preparing.is_cancelled() {
             return Err(cancelled());
         }
-        let scratch = tempfile::Builder::new()
-            .prefix(IMAGE_SCRATCH_PREFIX)
-            .rand_bytes(IMAGE_SCRATCH_SUFFIX)
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(root)
-            .map_err(|error| io_status("create image scratch directory", error))?;
-        let source = scratch.path().join("input");
-        fs::write(&source, input.bytes).map_err(|error| io_status("write image pixels", error))?;
+        let scratch = image_scratch(root)?;
+        fs::write(scratch.path().join("input"), input.bytes)
+            .map_err(|error| io_status("write image pixels", error))?;
+        Ok((scratch, long_side, keep_png))
+    })
+    .await
+    .map_err(|error| Status::internal(format!("write image: {error}")))??;
+    encode_image(scratch, long_side, keep_png, cancel, sips).await
+}
+
+async fn encode_image(
+    scratch: tempfile::TempDir,
+    long_side: u16,
+    keep_png: bool,
+    cancel: CancellationToken,
+    sips: impl AsRef<Path> + Send + 'static,
+) -> RpcResult<PrepareImageResponse> {
+    let preparing = cancel.clone();
+    let (scratch, mut child, deadline) = task::spawn_blocking(move || {
         if preparing.is_cancelled() {
             return Err(cancelled());
         }
+        let source = scratch.path().join("input");
         let mut command = Command::new(sips.as_ref());
         command.args(["-s", "format", if keep_png { "png" } else { "jpeg" }]);
         if !keep_png {
@@ -510,7 +647,7 @@ async fn prepare_image(
             .spawn()
             .map_err(|error| io_status("start sips", error))?;
         let deadline = tokio::time::Instant::now() + SIPS_TIMEOUT;
-        Ok((scratch, child, keep_png, deadline))
+        Ok((scratch, child, deadline))
     })
     .await
     .map_err(|error| Status::internal(format!("start image preparation: {error}")))??;

@@ -434,6 +434,7 @@ impl GitTermAgentService {
         #[cfg(target_os = "macos")]
         if self.artifacts.is_some() {
             capabilities.push(artifacts::CAPABILITY.into());
+            capabilities.push(gitterm_core::remote::IMAGE_STREAM_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if self.terminal_logs.is_some() {

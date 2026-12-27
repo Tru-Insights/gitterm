@@ -9,6 +9,7 @@ pub struct OpenCheckout {
 }
 
 mod attachments;
+pub use attachments::{ImageConnection, ImagePreparation, ImageRaster, ImageUpload};
 #[path = "copy.rs"]
 mod copy;
 #[path = "find.rs"]
@@ -202,7 +203,7 @@ pub struct ChatView {
     delegation_actions_live: bool,
     callback: Option<IntentCallback>,
     images: Vec<gitterm_core::chat::types::ImageAttachment>,
-    image_previews: Vec<Option<Arc<gpui::Image>>>,
+    image_previews: Vec<Option<Arc<gpui::RenderImage>>>,
     image_queue: VecDeque<attachments::Source>,
     preparing_image: Option<Task<()>>,
     submission: Option<Receipt>,
@@ -2430,7 +2431,10 @@ impl Render for ChatView {
                                     .child(receipt.state.label())
                             }),
                     )
-                    .children((!self.images.is_empty()).then(|| self.render_attachments(cx)))
+                    .children(
+                        (!self.images.is_empty() || self.preparing_image.is_some())
+                            .then(|| self.render_attachments(cx)),
+                    )
                     .child(self.composer_state.render(
                         &self.composer,
                         &self.review,

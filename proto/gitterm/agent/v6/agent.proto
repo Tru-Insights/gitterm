@@ -157,6 +157,7 @@ service Artifacts {
   rpc CreateArtifact(CreateArtifactRequest) returns (CreateArtifactResponse);
   rpc OpenInEditor(OpenInEditorRequest) returns (OpenInEditorResponse);
   rpc PrepareImage(PrepareImageRequest) returns (PrepareImageResponse);
+  rpc PrepareImageStream(stream PrepareImagePart) returns (PrepareImageResponse);
 }
 
 service TerminalLogs {
@@ -197,6 +198,20 @@ message PrepareImageRequest {
   // First-frame pixels encoded as uncompressed, top-left, 32-bit BGRA TGA,
   // with no metadata. This is the input to the desktop's existing sips stage.
   bytes bytes = 3;
+}
+
+// Send the size first, then bounded pieces of the same BGRA TGA representation.
+message PrepareImagePart {
+  oneof part {
+    PrepareImageStart start = 1;
+    bytes pixels = 2;
+  }
+}
+
+message PrepareImageStart {
+  string request_id = 1;
+  string media_type = 2;
+  uint64 size = 3;
 }
 
 message PrepareImageResponse {

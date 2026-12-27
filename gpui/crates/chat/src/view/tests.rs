@@ -1629,6 +1629,23 @@ fn image_paste_suppresses_text_adds_thumbnail_sends_payload_and_remove_restores_
     cx: &mut TestAppContext,
 ) {
     let (chat, cx) = setup(vec![], cx);
+    cx.update(|_, cx| {
+        cx.set_global(ImagePreparation(|_| {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let upload: ImageUpload = Box::new(|_| {
+                Box::pin(async {
+                    Ok(gitterm_core::chat::types::ImageAttachment {
+                        media_type: "image/png".into(),
+                        data: STANDARD.encode(include_bytes!(
+                            "../../../../../assets/icon.iconset/icon_32x32.png"
+                        )),
+                    })
+                })
+            });
+            Ok(Box::pin(async { Ok(upload) }))
+        }))
+    });
+
     let intents = Rc::new(std::cell::RefCell::new(Vec::new()));
     let captured = intents.clone();
     chat.update_in(cx, |view, window, cx| {
@@ -1689,6 +1706,85 @@ fn image_paste_suppresses_text_adds_thumbnail_sends_payload_and_remove_restores_
         assert!(view.image_previews.is_empty());
         assert!(view.composer.read(cx).focus_handle(cx).is_focused(window));
     });
+}
+
+#[gpui::test]
+fn removing_an_image_during_preparation_keeps_it_out_of_send(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Clone, Default)]
+    struct Pending {
+        started: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+    }
+    impl gpui::Global for Pending {}
+    struct Cancelled(Arc<AtomicBool>);
+    impl Drop for Cancelled {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let (chat, cx) = setup(vec![], cx);
+    let pending = Pending::default();
+    cx.update(|_, cx| {
+        cx.set_global(pending.clone());
+        cx.set_global(ImagePreparation(|cx| {
+            let pending = cx.global::<Pending>().clone();
+            let upload: ImageUpload = Box::new(move |_| {
+                Box::pin(async move {
+                    let _cancelled = Cancelled(pending.cancelled);
+                    pending.started.store(true, Ordering::Release);
+                    std::future::pending().await
+                })
+            });
+            Ok(Box::pin(async { Ok(upload) }))
+        }));
+    });
+    let intents = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let captured = intents.clone();
+    chat.update_in(cx, |view, window, cx| {
+        view.set_read_only(None, cx);
+        view.set_intent_callback(
+            Rc::new(move |intent, _| {
+                captured.borrow_mut().push(intent);
+                Receipt::rejected("fixture")
+            }),
+            cx,
+        );
+        view.composer.update(cx, |input, cx| {
+            input.set_value("Send this text", window, cx)
+        });
+        let image = gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../../../../assets/icon.iconset/icon_32x32.png").to_vec(),
+        );
+        view.paste_images(
+            &ClipboardItem {
+                entries: vec![gpui::ClipboardEntry::Image(image)],
+            },
+            cx,
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pending.started.load(Ordering::Acquire) {
+        draw(cx);
+        assert!(Instant::now() < deadline, "agent upload did not begin");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    chat.update_in(cx, |view, window, cx| view.send(window, cx));
+    assert!(intents.borrow().is_empty());
+    draw(cx);
+    let remove = cx
+        .debug_bounds("remove-pending-image")
+        .expect("remove the preparing image");
+    cx.simulate_click(remove.center(), gpui::Modifiers::none());
+    draw(cx);
+    assert!(pending.cancelled.load(Ordering::Acquire));
+    chat.update_in(cx, |view, window, cx| view.send(window, cx));
+    assert!(
+        matches!(&intents.borrow()[0], ChatIntent::Send { text, images }
+        if text == "Send this text" && images.is_empty())
+    );
 }
 
 #[gpui::test]

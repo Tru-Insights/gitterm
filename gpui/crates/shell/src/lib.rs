@@ -7457,6 +7457,9 @@ pub fn run(
         gpui_kit::init(cx);
         cx.set_global(restart_chain);
         cx.set_global(local_agent::lifecycle::HealthHub::new(health_handle));
+        cx.set_global(gitterm_gpui_chat::ImagePreparation(
+            content::client::prepare_image_connection,
+        ));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 lifetime::quit(cx);

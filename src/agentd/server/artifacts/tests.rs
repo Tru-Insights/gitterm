@@ -2,7 +2,7 @@ use super::*;
 use crate::agentd::{
     protocol::v6::{
         artifacts_client::ArtifactsClient, git_term_agent_client::GitTermAgentClient,
-        HandshakeRequest,
+        HandshakeRequest, PrepareImageStart,
     },
     server::{serve_bound, tests::workspace_test_service},
     stage4::rpc_tests::{fixture_with, request},
@@ -458,6 +458,23 @@ async fn prepare_image_matches_v6() {
             .into_inner();
         assert_eq!(got.media_type, format!("image/{format}"));
         assert_eq!(got.data, expected);
+        let start = PrepareImageStart {
+            request_id: "streamed-image".into(),
+            media_type: input_type.into(),
+            size: request.bytes.len() as u64,
+        };
+        let pieces: Vec<_> = request
+            .bytes
+            .chunks(19)
+            .map(|bytes| bytes.to_vec())
+            .collect();
+        let streamed = client
+            .prepare_image_stream(bearer(image_upload(start, pieces.into_iter()), SHARED))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(streamed.media_type, got.media_type);
+        assert_eq!(streamed.data, expected);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         let cancelled_token = CancellationToken::new();
         cancelled_token.cancel();
@@ -485,6 +502,61 @@ async fn prepare_image_matches_v6() {
         Code::InvalidArgument
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    server.abort();
+}
+
+fn image_upload(
+    start: PrepareImageStart,
+    pieces: impl Iterator<Item = Vec<u8>> + Send + 'static,
+) -> impl tokio_stream::Stream<Item = PrepareImagePart> + Send + 'static {
+    use prepare_image_part::Part;
+    tokio_stream::iter(
+        std::iter::once(Part::Start(start))
+            .chain(pieces.map(Part::Pixels))
+            .map(|part| PrepareImagePart { part: Some(part) }),
+    )
+}
+
+#[tokio::test]
+async fn prepare_48_megapixel_image_and_reject_oversize_before_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = GitTermAgentService::new("fixture".into()).with_artifacts_fixture(temp.path());
+    let (channel, server) = connect(service, SHARED).await;
+    let mut client = ArtifactsClient::new(channel);
+    let size = 8000 * 6000 * 4;
+    let mut header = [0; 18];
+    header[2] = 2;
+    header[12..14].copy_from_slice(&8000u16.to_le_bytes());
+    header[14..16].copy_from_slice(&6000u16.to_le_bytes());
+    header[16..18].copy_from_slice(&[32, 0x28]);
+    let start = PrepareImageStart {
+        request_id: "48mp".into(),
+        media_type: "image/jpeg".into(),
+        size: (size + 18) as u64,
+    };
+    let pieces = std::iter::once(header.to_vec()).chain(
+        (0..size)
+            .step_by(IMAGE_INPUT_CHUNK)
+            .map(move |offset| vec![255; IMAGE_INPUT_CHUNK.min(size - offset)]),
+    );
+    let result = client
+        .prepare_image_stream(bearer(image_upload(start.clone(), pieces), OWNER))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.media_type, "image/jpeg");
+    assert!(result.data.starts_with("/9j/"));
+    let start = PrepareImageStart {
+        size: IMAGE_INPUT_LIMIT + 1,
+        ..start
+    };
+    let error = client
+        .prepare_image_stream(bearer(image_upload(start, std::iter::empty()), OWNER))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert!(error.message().contains("256 MiB"));
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     server.abort();
 }
 

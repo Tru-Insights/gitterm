@@ -60,11 +60,16 @@ impl OwnerAgent {
         match self {
             Self::Live(session) => {
                 let backend = session.stage7_backend(None);
-                let capabilities = [content::CAPABILITY, "artifacts_v1", "logs_v1"]
-                    .into_iter()
-                    .filter(|capability| session.has_capability(capability))
-                    .map(str::to_owned)
-                    .collect();
+                let capabilities = [
+                    content::CAPABILITY,
+                    "artifacts_v1",
+                    "logs_v1",
+                    gitterm_core::remote::IMAGE_STREAM_CAPABILITY,
+                ]
+                .into_iter()
+                .filter(|capability| session.has_capability(capability))
+                .map(str::to_owned)
+                .collect();
                 Ok(Agent {
                     backend,
                     capabilities,
@@ -614,4 +619,68 @@ impl crate::Shell {
         }
         local_target(owner, workspace, path)
     }
+}
+
+pub(crate) fn prepare_image_connection(
+    cx: &App,
+) -> Result<gitterm_gpui_chat::ImageConnection, String> {
+    use gitterm_core::remote::{IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT};
+    static IMAGE_UPLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    let owner = OwnerAgent::for_app(cx)?;
+    let runtime = cx
+        .try_global::<HealthHub>()
+        .ok_or("The GitTerm agent runtime is unavailable.")?
+        .owner_transport()
+        .0;
+    Ok(Box::pin(async move {
+        let agent = run(&runtime, async move { owner.connect().await }).await?;
+        if !agent.has(gitterm_core::remote::IMAGE_STREAM_CAPABILITY) {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        let permit = IMAGE_UPLOAD
+            .acquire()
+            .await
+            .map_err(|_| "The image preparation queue has closed.")?;
+        let upload: gitterm_gpui_chat::ImageUpload = Box::new(move |raster| {
+            Box::pin(async move {
+                let size = (raster.header.len() + raster.pixels().len()) as u64;
+                if size > IMAGE_INPUT_LIMIT {
+                    return Err("Image exceeds the 256 MiB preparation limit.".into());
+                }
+                run(&runtime, async move {
+                    let _permit = permit;
+                    use pb::{PrepareImagePart, PrepareImageStart, prepare_image_part::Part};
+                    let start = Part::Start(PrepareImageStart {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        media_type: raster.media_type.into(),
+                        size,
+                    });
+                    let header = Part::Pixels(raster.header.to_vec());
+                    let pixels = raster.pixels().len();
+                    let chunks = (0..pixels).step_by(IMAGE_INPUT_CHUNK).map(move |start| {
+                        Part::Pixels(
+                            raster.pixels()[start..(start + IMAGE_INPUT_CHUNK).min(pixels)]
+                                .to_vec(),
+                        )
+                    });
+                    let parts = std::iter::once(start)
+                        .chain(std::iter::once(header))
+                        .chain(chunks)
+                        .map(|part| PrepareImagePart { part: Some(part) });
+                    let response = agent
+                        .backend
+                        .prepare_image_stream(tokio_stream::iter(parts))
+                        .await
+                        .map_err(message)?;
+                    Ok(gitterm_core::chat::types::ImageAttachment {
+                        media_type: response.media_type,
+                        data: response.data,
+                    })
+                })
+                .await
+            })
+        });
+        Ok(upload)
+    }))
 }

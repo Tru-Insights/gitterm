@@ -2640,6 +2640,7 @@ dependencies = [
 name = "gitterm-gpui-chat"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "gitterm-core",
  "gpui-component",
  "gpui-kit",
