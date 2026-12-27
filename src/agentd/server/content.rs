@@ -24,12 +24,12 @@ use super::{
     canonical_dir,
     content_fd::{self as fd, Kind, Opened, Root},
     GitTermAgentService, WorkspaceConfig, PICKER_WORKSPACE, READ_FILE_CHUNK_BYTES,
-    READ_FILE_DEFAULT_MAX_BYTES,
 };
 use crate::agentd::{
     protocol::v6::{
-        ContentDocument, DirEntry, FileSignature, ListDirRequest, ListDirResponse,
-        ListDocumentsResponse, ReadFileChunk, ReadFileRequest,
+        ContentDocument, DirEntry, EnsureGuidelinesRequest, FileSignature, GuidelinesKind,
+        ListDirRequest, ListDirResponse, ListDocumentsResponse, ListProviderConfigRequest,
+        ListProviderConfigResponse, ProviderConfigEntry, ReadFileChunk, ReadFileRequest,
     },
     stage4::connection_credentials::is_private_service_path,
 };
@@ -101,25 +101,24 @@ impl GitTermAgentService {
             "docs" => document_roots(root).1,
             id => {
                 if let Some(repo) = id.strip_prefix("repo:") {
-                    let configured = workspace.repos.iter().find(|path| path.as_str() == repo);
+                    let configured = workspace.repos.iter().find(|path| {
+                        path.as_str() == repo || gitterm_core::content::repo_content_id(path) == id
+                    });
                     PathBuf::from(configured.ok_or_else(grant_denied)?)
                 } else if let Some(task) = id.strip_prefix("task:") {
                     let owner = self.task_host().ok_or_else(grant_denied)?;
-                    let (repository, checkout) = owner
-                        .content_task_checkout(task, workspace)
-                        .ok_or_else(grant_denied)?;
-                    // Older task records identify their workspace by name
-                    // and repository path. A duplicate cannot prove which
-                    // workspace owns the checkout.
-                    let ambiguous = self.local_workspaces()?.iter().any(|row| {
-                        row.workspace_uid != workspace.workspace_uid
-                            && row.name == workspace.name
-                            && Self::checkout_grants(row).contains(&repository)
-                    });
-                    if ambiguous {
-                        return Err(grant_denied());
-                    }
-                    checkout
+                    owner
+                        .content_task_checkout(task, workspace, |repository| {
+                            // A duplicate cannot prove which workspace owns a legacy task.
+                            self.local_workspaces().map_or(true, |rows| {
+                                rows.iter().any(|row| {
+                                    row.workspace_uid != workspace.workspace_uid
+                                        && row.name == workspace.name
+                                        && Self::checkout_grants(row).contains(repository)
+                                })
+                            })
+                        })
+                        .ok_or_else(grant_denied)?
                 } else {
                     return Err(grant_denied());
                 }
@@ -133,15 +132,19 @@ impl GitTermAgentService {
         workspace: &WorkspaceConfig<String>,
         root_id: &str,
         name: &Path,
+        provider_checkout_id: &str,
     ) -> Result<Opened> {
-        let (path, checkout) = if root_id == "guidelines" {
-            (
-                gitterm_core::guidelines::guidelines_path(self.workspace_config_root()?),
-                None,
-            )
-        } else {
-            let listed_path = root_id.strip_prefix("provider:").ok_or_else(grant_denied)?;
-            self.provider_file_grant(workspace, Path::new(listed_path))?
+        let guidelines = gitterm_core::guidelines::guidelines_path;
+        let (path, checkout) = match root_id {
+            "guidelines" => (guidelines(self.workspace_config_root()?), None),
+            "workspace-guidelines" => {
+                let workspace = Path::new(&workspace.dir);
+                (guidelines(workspace), Some(workspace.to_owned()))
+            }
+            _ => {
+                let path = root_id.strip_prefix("provider:").ok_or_else(grant_denied)?;
+                self.provider_file_grant(workspace, Path::new(path), provider_checkout_id)?
+            }
         };
         if Some(name.as_os_str()) != path.file_name() {
             return Err(grant_denied());
@@ -153,11 +156,19 @@ impl GitTermAgentService {
         &self,
         workspace: &WorkspaceConfig<String>,
         request: &Path,
+        provider_checkout_id: &str,
     ) -> Result<(PathBuf, Option<PathBuf>)> {
         let home = self
             .transcript_home()
             .ok_or_else(grant_denied)?
             .join(".claude");
+        if !provider_checkout_id.is_empty() {
+            let checkout = self
+                .content_directory_grant(workspace, provider_checkout_id)?
+                .path;
+            let config = scan_provider_config(&home, &checkout);
+            return listed_provider_file(&config, request, &checkout).ok_or_else(grant_denied);
+        }
         // The sidebar follows the active tab's checkout. Consider only
         // configured/admitted checkouts and the workspace directory.
         let checkouts = std::iter::once(&workspace.dir)
@@ -176,19 +187,9 @@ impl GitTermAgentService {
             {
                 continue;
             }
-            let config = AgentConfig::load_with_json(&home, checkout, |path| {
-                let user_file =
-                    path == home.join("settings.json") || path == home.join(".mcp.json");
-                let file = named_file_grant(path, (!user_file).then_some(checkout)).ok()?;
-                serde_json::from_reader(file.file).ok()
-            });
-            if let Some(item) = SECTIONS
-                .iter()
-                .flat_map(|(_, key)| config.section(key))
-                .find(|item| item.file_path == request)
-            {
-                let checkout = (item.scope == ConfigScope::Project).then(|| checkout.to_owned());
-                return Ok((item.file_path.clone(), checkout));
+            let config = scan_provider_config(&home, checkout);
+            if let Some(grant) = listed_provider_file(&config, request, checkout) {
+                return Ok(grant);
             }
         }
         Err(grant_denied())
@@ -219,6 +220,7 @@ impl GitTermAgentService {
         request: ListDirRequest,
         stage8: bool,
     ) -> Result<ListDirResponse> {
+        let workspace_read = !request.workspace_uid.is_empty();
         let (workspace_id, root, path, directories_only, boundaries) =
             if request.workspace_uid.is_empty() {
                 let picker = request.workspace_id == PICKER_WORKSPACE;
@@ -253,6 +255,7 @@ impl GitTermAgentService {
             opened,
             request.show_hidden,
             directories_only,
+            workspace_read || directories_only,
         )
     }
 
@@ -271,8 +274,17 @@ impl GitTermAgentService {
         }
         let workspace = self.content_workspace(&request.workspace_uid)?;
         let name = relative(&request.relative_path, false)?;
-        if request.root_id == "guidelines" || request.root_id.starts_with("provider:") {
-            return self.content_file_grant(&workspace, &request.root_id, name);
+        if matches!(
+            request.root_id.as_str(),
+            "guidelines" | "workspace-guidelines"
+        ) || request.root_id.starts_with("provider:")
+        {
+            return self.content_file_grant(
+                &workspace,
+                &request.root_id,
+                name,
+                &request.provider_checkout_id,
+            );
         }
         let root = self.content_directory_grant(&workspace, &request.root_id)?;
         let path = canonical_file(&root.path.join(name))?;
@@ -294,6 +306,64 @@ impl GitTermAgentService {
             docs: list_documents(&docs, || cancel.is_cancelled())?,
         })
     }
+
+    pub(super) fn list_provider_config_entries(
+        &self,
+        request: ListProviderConfigRequest,
+    ) -> Result<ListProviderConfigResponse> {
+        let workspace = self.content_workspace(&request.workspace_uid)?;
+        let root = self.content_directory_grant(&workspace, &request.root_id)?;
+        let home = self
+            .transcript_home()
+            .ok_or_else(grant_denied)?
+            .join(".claude");
+        let config = scan_provider_config(&home, &root.path);
+        Ok(ListProviderConfigResponse {
+            entries: SECTIONS
+                .iter()
+                .flat_map(|(_, key)| {
+                    config.section(key).iter().map(|item| ProviderConfigEntry {
+                        section: (*key).into(),
+                        name: item.name.clone(),
+                        file_path: item.file_path.to_string_lossy().into_owned(),
+                        project: item.scope == ConfigScope::Project,
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    pub(super) fn ensure_content_guidelines(&self, request: EnsureGuidelinesRequest) -> Result<()> {
+        let workspace = self.content_workspace(&request.workspace_uid)?;
+        let directory = match GuidelinesKind::try_from(request.kind) {
+            Ok(GuidelinesKind::Shared) => self.workspace_config_root()?,
+            Ok(GuidelinesKind::Workspace) => Path::new(&workspace.dir),
+            _ => return Err(Status::invalid_argument("unknown guidelines kind")),
+        };
+        let directory = directory_grant(directory)?;
+        fd::ensure_guidelines(&directory)
+    }
+}
+
+fn scan_provider_config(home: &Path, checkout: &Path) -> AgentConfig {
+    AgentConfig::load_with_json(home, checkout, |path| {
+        let user_file = path == home.join("settings.json") || path == home.join(".mcp.json");
+        let file = named_file_grant(path, (!user_file).then_some(checkout)).ok()?;
+        serde_json::from_reader(file.file).ok()
+    })
+}
+
+fn listed_provider_file(
+    config: &AgentConfig,
+    request: &Path,
+    checkout: &Path,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let item = SECTIONS
+        .iter()
+        .flat_map(|(_, key)| config.section(key))
+        .find(|item| item.file_path == request)?;
+    let checkout = (item.scope == ConfigScope::Project).then(|| checkout.to_owned());
+    Some((item.file_path.clone(), checkout))
 }
 
 fn require_legacy_fields(workspace: &str, root: &str, path: &str, field: &str) -> Result<()> {
@@ -324,13 +394,17 @@ fn list_open_dir(
     opened: Opened,
     show_hidden: bool,
     directories_only: bool,
+    describe_symlinks: bool,
 ) -> Result<ListDirResponse> {
     let mut entries = Vec::new();
     fd::entries(&opened.file, |name, mode| {
         let raw = OsStr::from_bytes(name.to_bytes());
         let label = raw.to_string_lossy();
         let is_dir = mode == libc::S_IFDIR;
-        if (directories_only && !is_dir)
+        let points_to_dir = describe_symlinks
+            && mode == libc::S_IFLNK
+            && fd::symlink_points_to_directory(&opened.file, name);
+        if (directories_only && !(is_dir || points_to_dir))
             || matches!(label.as_ref(), "node_modules" | "target")
             || (!show_hidden && label.starts_with('.'))
         {
@@ -342,7 +416,7 @@ fn list_open_dir(
                 name: label.into_owned(),
                 is_git_repo: is_dir && fd::has_git_entry(&opened.file, name),
                 path: path.to_string_lossy().into_owned(),
-                is_dir,
+                is_dir: is_dir || points_to_dir,
             });
         }
         Ok(ControlFlow::Continue(()))
@@ -482,14 +556,9 @@ pub(super) fn stream_content(
     tx: tokio::sync::mpsc::Sender<Result<ReadFileChunk>>,
     path: PathBuf,
     total_size: u64,
-    max_bytes: u64,
+    read_limit: u64,
     mut signature: Option<FileSignature>,
 ) {
-    let read_limit = if max_bytes == 0 {
-        READ_FILE_DEFAULT_MAX_BYTES
-    } else {
-        max_bytes.min(READ_FILE_DEFAULT_MAX_BYTES)
-    };
     let truncated = total_size > read_limit;
     let mut remaining = read_limit;
     let mut buffer = vec![0; READ_FILE_CHUNK_BYTES];

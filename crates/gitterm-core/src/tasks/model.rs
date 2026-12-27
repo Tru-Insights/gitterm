@@ -66,6 +66,8 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<TaskCreator>,
     pub workspace: WorkspaceIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_uid: Option<String>,
     pub repository: RepositoryIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<IssueReference>,
@@ -151,6 +153,7 @@ impl TaskRecord {
             updated_at: timestamp,
             created_by: None,
             workspace: input.workspace,
+            workspace_uid: None,
             repository: input.repository,
             issue: input.issue,
             base: input.base,

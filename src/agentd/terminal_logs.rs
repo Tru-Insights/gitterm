@@ -5,6 +5,7 @@ pub(super) mod render;
 mod tests;
 
 use std::{
+    borrow::Cow,
     convert::Infallible,
     future::Future,
     io,
@@ -269,9 +270,13 @@ impl State {
             if path.is_empty() {
                 Some(Route::Index)
             } else {
-                let id = path.strip_prefix("s/")?;
+                let segment = path.strip_prefix("s/")?;
+                if segment.contains(['/', '+', '&', '=']) {
+                    return None;
+                }
+                let (id, _) = url::form_urlencoded::parse(segment.as_bytes()).next()?;
                 self.sessions
-                    .log_session(id)
+                    .log_session(&id)
                     .map(|session| Route::Session(id, session))
             }
         };
@@ -424,7 +429,7 @@ impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Connect
 
 enum Route<'a> {
     Index,
-    Session(&'a str, Arc<SessionHandle>),
+    Session(Cow<'a, str>, Arc<SessionHandle>),
 }
 
 pub(super) struct LogsService {

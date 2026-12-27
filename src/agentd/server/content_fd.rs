@@ -3,7 +3,7 @@
 use std::{
     ffi::{CStr, CString},
     fs::{File, Metadata},
-    io,
+    io::{self, Write},
     mem::MaybeUninit,
     ops::ControlFlow,
     os::{
@@ -359,6 +359,67 @@ fn entries_checked(
 
 pub(super) fn child_directory(dir: &File, name: &CStr) -> io::Result<File> {
     open_leaf(dir, name, Kind::Directory)
+}
+
+pub(super) fn symlink_points_to_directory(directory: &File, name: &CStr) -> bool {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    let result =
+        unsafe { libc::fstatat(directory.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), 0) };
+    result == 0 && unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn ensure_guidelines(root: &Root) -> Result<()> {
+    use gitterm_core::guidelines::{DEFAULT_GUIDELINES, GUIDELINES_FILE};
+
+    let name = c_name(GUIDELINES_FILE.as_bytes()).map_err(io_status)?;
+    let fd = root.descriptor.as_raw_fd();
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            fd,
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::NotFound {
+        return Err(io_status(error));
+    }
+    let scratch = CString::new(format!(".guidelines-{}", uuid::Uuid::new_v4())).unwrap();
+    let mut file = owned_file(unsafe {
+        libc::openat(
+            fd,
+            scratch.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    })
+    .map_err(io_status)?;
+    let result = file
+        .write_all(DEFAULT_GUIDELINES.as_bytes())
+        .and_then(|()| {
+            if unsafe { libc::linkat(fd, scratch.as_ptr(), fd, name.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::AlreadyExists => Ok(()),
+                _ => Err(error),
+            }
+        });
+    let cleanup = if unsafe { libc::unlinkat(fd, scratch.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    result
+        .and(cleanup)
+        .map_err(|error| Status::internal(format!("create guidelines: {error}")))
 }
 
 pub(super) fn child_file(dir: &File, name: &CStr) -> io::Result<File> {

@@ -598,6 +598,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             },
             timestamp.clone(),
         );
+        record.workspace_uid = self.callers.task_workspace_uid(
+            pending.caller.as_deref(),
+            &record.workspace.name,
+            &resolved.repository.top_level,
+        );
         record.created_by = Some(TaskCreator {
             kind: if pending.manual {
                 TaskCreatorKind::Manual

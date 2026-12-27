@@ -1,7 +1,7 @@
 //! GPUI-free task executor contracts (P3 S0). No timers, ingress, or processes
 //! start here. S1/S2/S3 add inherent `Executor` impls in their own modules and
 //! extend their own state files; only module registration belongs in this file.
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use super::{command::TerminalCommand, TaskHost};
 use crate::delegation_state::Caller;
@@ -159,6 +159,15 @@ pub trait CallerFacts: Send + Sync {
     /// Catalog facts for an open calling chat. Unknown, closed, app-not-Ready
     /// or remote-unsupported is an error carrying the reason.
     fn caller(&self, session_uid: &str) -> Result<Caller, String>;
+    /// Catalog identity of the workspace granting the task's repository.
+    fn task_workspace_uid(
+        &self,
+        _caller: Option<&str>,
+        _name: &str,
+        _repository: &Path,
+    ) -> Option<String> {
+        None
+    }
     /// `session::State` of every open non-worker chat (agent chats and
     /// app-reported pane chats). Worker sessions come from `WorkersState`.
     fn chat_sessions(&self) -> Vec<session::State>;

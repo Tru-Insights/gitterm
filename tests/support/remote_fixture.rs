@@ -204,6 +204,18 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     ) -> Result<Response<ListDocumentsResponse>, Status> {
         Err(Status::unimplemented("fixture"))
     }
+    async fn list_provider_config(
+        &self,
+        _: Request<ListProviderConfigRequest>,
+    ) -> Result<Response<ListProviderConfigResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
+    async fn ensure_guidelines(
+        &self,
+        _: Request<EnsureGuidelinesRequest>,
+    ) -> Result<Response<EnsureGuidelinesResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
     async fn git_status(
         &self,
         _request: Request<GitStatusRequest>,

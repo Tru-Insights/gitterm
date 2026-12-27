@@ -42,6 +42,15 @@ pub struct FileLoadSnapshot {
 }
 
 pub const MAX_INLINE_WEBVIEW_BYTES: u64 = 1_500_000;
+pub const MAX_IMAGE_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A stable selector for a configured repo without putting its path on the wire.
+#[cfg(feature = "runtime")]
+pub fn repo_content_id(catalog_path: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let digest = ring::digest::digest(&ring::digest::SHA256, catalog_path.as_bytes());
+    format!("repo:{}", URL_SAFE_NO_PAD.encode(digest))
+}
 pub const MAX_FULL_TEXT_LOAD_BYTES: u64 = 1_000_000;
 pub const LARGE_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 pub const LARGE_TEXT_PREVIEW_LINES: usize = 2000;
@@ -349,7 +358,7 @@ pub fn shape_source_file_load(
     snapshot
 }
 
-fn is_image_file(path: &Path) -> bool {
+pub fn is_image_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e: &std::ffi::OsStr| e.to_str())
         .map(|ext: &str| {

@@ -113,6 +113,8 @@ service GitTermAgent {
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
   rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
+  rpc ListProviderConfig(ListProviderConfigRequest) returns (ListProviderConfigResponse);
+  rpc EnsureGuidelines(EnsureGuidelinesRequest) returns (EnsureGuidelinesResponse);
   rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
   rpc GitDiff(GitDiffRequest) returns (GitDiffResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
@@ -183,6 +185,7 @@ message OpenInEditorRequest {
   string root_id = 3;
   string relative_path = 4;
   optional uint32 line = 5;
+  string provider_checkout_id = 6;
 }
 
 message OpenInEditorResponse {}
@@ -371,6 +374,8 @@ message ReadFileRequest {
   string root_id = 6;
   string relative_path = 7;
   FileSignature if_signature = 8;
+  // Workspace directory grant that supplied a ListProviderConfig entry.
+  string provider_checkout_id = 9;
 }
 
 message FileSignature {
@@ -404,6 +409,36 @@ message ContentDocument {
   string name = 1;
   string title = 2;
 }
+
+message ListProviderConfigRequest {
+  string workspace_uid = 1;
+  // A workspace, repo or task directory grant from the catalog.
+  string root_id = 2;
+}
+
+message ProviderConfigEntry {
+  string section = 1;
+  string name = 2;
+  string file_path = 3;
+  bool project = 4;
+}
+
+message ListProviderConfigResponse {
+  repeated ProviderConfigEntry entries = 1;
+}
+
+enum GuidelinesKind {
+  GUIDELINES_KIND_UNSPECIFIED = 0;
+  GUIDELINES_KIND_SHARED = 1;
+  GUIDELINES_KIND_WORKSPACE = 2;
+}
+
+message EnsureGuidelinesRequest {
+  string workspace_uid = 1;
+  GuidelinesKind kind = 2;
+}
+
+message EnsureGuidelinesResponse {}
 
 message GitStatusRequest {
   string workspace_id = 1;
@@ -511,6 +546,8 @@ message StartSessionRequest {
   // The agent configures the child environment and restricts terminal attachment.
   bool local_browser = 10;
   TerminalPlacement placement = 11;
+  // Local owner only, for a catalog workspace's agent launch instructions.
+  bool ensure_workspace_docs = 12;
 }
 
 enum TerminalArea {

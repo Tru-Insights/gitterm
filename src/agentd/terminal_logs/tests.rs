@@ -85,6 +85,20 @@ async fn terminal_logs_on_request() {
 }
 
 #[tokio::test]
+async fn terminal_log_index_links_use_one_path_segment() {
+    let (sessions, state, mut listener, url) = start().await;
+    let handle = sessions.log_test_session("a b+c%d/e", main_tab("Special ID"), true, false);
+    handle.log_test_write(b"linked terminal output\r\n");
+    let (_, _, index) = request(get(&url)).await;
+    let link = "s/a%20b%2Bc%25d%2Fe";
+    assert!(index.contains(&format!("href=\"{link}\"")));
+    let (status, _, page) = request(get(&format!("{url}{link}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("linked terminal output"));
+    state.stop(&mut listener).await;
+}
+
+#[tokio::test]
 async fn terminal_logs_hardening() {
     const CAPTURE: &str = "GITTERM_STAGE8_LOG_CAPTURE";
     let Some(token_file) = std::env::var_os(CAPTURE) else {
@@ -275,7 +289,12 @@ async fn stopping_logs_aborts_a_connection_that_does_not_read() {
     let aborting = listener.as_ref().unwrap().aborting.clone();
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    state.stop(&mut listener).await;
+    tokio::time::timeout(
+        STOP_TIMEOUT + Duration::from_secs(1),
+        state.stop(&mut listener),
+    )
+    .await
+    .expect("stalled reader prevented listener shutdown");
     assert!(
         aborting.is_cancelled(),
         "the stalled response must reach the abort path"
@@ -289,7 +308,10 @@ async fn stopping_logs_aborts_a_connection_that_does_not_read() {
         .await
         .expect("aborted connection still open");
     assert!(result.is_err(), "the stalled response finished after abort");
-    let _ = connection.await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), connection)
+        .await
+        .expect("connection task did not exit after shutdown")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -579,6 +601,18 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
     start
         .metadata_mut()
         .insert(WORKSPACE_UID_SELECTOR, "1".parse().unwrap());
+    let mut shared_start = tonic::Request::new(start.get_ref().clone());
+    *shared_start.metadata_mut() = start.metadata().clone();
+    shared_start
+        .metadata_mut()
+        .insert("authorization", "Bearer fixture-shared".parse().unwrap());
+    let shared_id = client
+        .start_session(shared_start)
+        .await
+        .unwrap()
+        .into_inner()
+        .session_id;
+    assert!(state.sessions.log_index().is_empty());
     let session = client.start_session(start).await.unwrap().into_inner();
     let id = session.session_id;
     assert_eq!(
@@ -599,6 +633,15 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
         area: TerminalArea::Bottom.into(),
         tab_title: "Bottom terminal".into(),
     };
+    let mut shared_attach = attach(Some(bottom.clone()));
+    shared_attach
+        .metadata_mut()
+        .insert("authorization", "Bearer fixture-shared".parse().unwrap());
+    drop(client.attach_terminal(shared_attach).await.unwrap());
+    assert_eq!(
+        state.sessions.log_index(),
+        [(id.clone(), "Main terminal".into())]
+    );
     drop(client.attach_terminal(attach(Some(bottom))).await.unwrap());
     assert!(state.sessions.log_session(&id).is_none());
     drop(client.attach_terminal(attach(None)).await.unwrap());
@@ -616,6 +659,12 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
     client
         .stop_session(authorize(tonic::Request::new(StopSessionRequest {
             session_id: id,
+        })))
+        .await
+        .unwrap();
+    client
+        .stop_session(authorize(tonic::Request::new(StopSessionRequest {
+            session_id: shared_id,
         })))
         .await
         .unwrap();

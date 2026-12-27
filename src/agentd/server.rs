@@ -20,14 +20,15 @@ use super::protocol::v6::{
     claude_chat_client_message, terminal_input, terminal_output, ChatEntry, ChatPreviewMessage,
     ChatPreviewRequest, ChatPreviewResponse, ClaudeChatClientMessage, ClaudeChatHistoryRequest,
     ClaudeChatHistoryResponse, ClaudeChatInfo, ClaudeChatOpened, ClaudeChatServerMessage,
-    ClaudeChatState, CreatePhonePairingRequest, CreatePhonePairingResponse, GitDiffRequest,
-    GitDiffResponse, GitStatusRequest, GitStatusResponse, HandshakeRequest, HandshakeResponse,
-    ListChatsRequest, ListChatsResponse, ListClaudeChatsRequest, ListClaudeChatsResponse,
-    ListDirRequest, ListDirResponse, ListDocumentsRequest, ListDocumentsResponse,
-    ListPhonesRequest, ListPhonesResponse, ListSessionsRequest, ListSessionsResponse, PairedPhone,
-    ReadFileChunk, ReadFileRequest, RevokePhoneRequest, RevokePhoneResponse, Session,
-    SessionExited, StartSessionRequest, StopSessionRequest, StopSessionResponse, TerminalInput,
-    TerminalOutput,
+    ClaudeChatState, CreatePhonePairingRequest, CreatePhonePairingResponse,
+    EnsureGuidelinesRequest, EnsureGuidelinesResponse, GitDiffRequest, GitDiffResponse,
+    GitStatusRequest, GitStatusResponse, HandshakeRequest, HandshakeResponse, ListChatsRequest,
+    ListChatsResponse, ListClaudeChatsRequest, ListClaudeChatsResponse, ListDirRequest,
+    ListDirResponse, ListDocumentsRequest, ListDocumentsResponse, ListPhonesRequest,
+    ListPhonesResponse, ListProviderConfigRequest, ListProviderConfigResponse, ListSessionsRequest,
+    ListSessionsResponse, PairedPhone, ReadFileChunk, ReadFileRequest, RevokePhoneRequest,
+    RevokePhoneResponse, Session, SessionExited, StartSessionRequest, StopSessionRequest,
+    StopSessionResponse, TerminalInput, TerminalOutput,
 };
 use super::sessions::{SessionManager, SessionOutput};
 #[cfg(target_os = "macos")]
@@ -1162,6 +1163,14 @@ impl GitTermAgentService {
         })
     }
 
+    fn is_content_owner<T>(&self, request: &Request<T>) -> bool {
+        !request
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION)
+            && (super::local_owner_server::owner_proof(request).is_some()
+                || request.extensions().get::<LegacyContentOwner>().is_some())
+    }
+
     fn transcript_home(&self) -> Option<PathBuf> {
         #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
         if let Some(home) = &self.transcript_fixture_home {
@@ -2109,7 +2118,17 @@ impl GitTermAgent for GitTermAgentService {
         let request = request.into_inner();
         let workspace_read = !request.workspace_uid.is_empty();
         let if_signature = request.if_signature;
-        let max_bytes = request.max_bytes;
+        let limit = if workspace_read
+            && gitterm_core::content::is_image_file(Path::new(&request.relative_path))
+        {
+            gitterm_core::content::MAX_IMAGE_PREVIEW_BYTES
+        } else {
+            READ_FILE_DEFAULT_MAX_BYTES
+        };
+        let read_limit = match request.max_bytes {
+            0 => limit,
+            max_bytes => max_bytes.min(limit),
+        };
         let service = self.clone();
         let opened = tokio::task::spawn_blocking(move || service.admit_content_read(&request))
             .await
@@ -2132,7 +2151,7 @@ impl GitTermAgent for GitTermAgentService {
                     tx,
                     opened.path,
                     total_size,
-                    max_bytes,
+                    read_limit,
                     signature,
                 );
             });
@@ -2167,6 +2186,55 @@ impl GitTermAgent for GitTermAgentService {
                 "workspace content requires a host catalog",
             ))
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn list_provider_config(
+        &self,
+        request: Request<ListProviderConfigRequest>,
+    ) -> Result<Response<ListProviderConfigResponse>, Status> {
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.clone();
+            tokio::task::spawn_blocking(move || {
+                service
+                    .list_provider_config_entries(request.into_inner())
+                    .map(Response::new)
+            })
+            .await
+            .map_err(|error| Status::internal(format!("list provider configuration: {error}")))?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            Err(Status::unimplemented(
+                "workspace content requires a host catalog",
+            ))
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn ensure_guidelines(
+        &self,
+        request: Request<EnsureGuidelinesRequest>,
+    ) -> Result<Response<EnsureGuidelinesResponse>, Status> {
+        if !self.is_content_owner(&request) {
+            return Err(Status::permission_denied("local owner required"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.clone();
+            tokio::task::spawn_blocking(move || {
+                service.ensure_content_guidelines(request.into_inner())
+            })
+            .await
+            .map_err(|error| Status::internal(format!("create guidelines: {error}")))??;
+            Ok(Response::new(EnsureGuidelinesResponse {}))
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(Status::unimplemented(
+            "workspace content requires a host catalog",
+        ))
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
@@ -2387,16 +2455,26 @@ impl GitTermAgent for GitTermAgentService {
         } else {
             None
         };
+        let content_owner = self.is_content_owner(&request);
         let mut request = request.into_inner();
+        if !content_owner {
+            request.placement = None;
+        }
         validate_terminal_placement(request.placement.as_ref())?;
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
+        }
+        if request.ensure_workspace_docs && (!content_owner || !catalog_workspace) {
+            return Err(Status::permission_denied(
+                "local catalog workspace required to create docs",
+            ));
         }
         let path_workspace = Path::new(&request.workspace_id).is_absolute();
         if path_workspace || catalog_workspace {
             let service = self.clone();
             let workspace_id = request.workspace_id.clone();
             let cwd = request.cwd;
+            let ensure_workspace_docs = request.ensure_workspace_docs;
             request.cwd = tokio::task::spawn_blocking(move || {
                 if path_workspace && !catalog_workspace {
                     return service
@@ -2408,7 +2486,20 @@ impl GitTermAgent for GitTermAgentService {
                 let workspace = service.admitted_workspace(|row| {
                     row.workspace_uid.as_deref() == Some(workspace_id.as_str())
                 })?;
-                workspace_cwd(&cwd, &workspace.dir, &workspace.repos)
+                let cwd = workspace_cwd(&cwd, &workspace.dir, &workspace.repos)?;
+                if ensure_workspace_docs {
+                    if let Some(places) =
+                        gitterm_core::guidelines::config_document_places(&workspace)
+                    {
+                        if let Err(error) = std::fs::create_dir_all(&places.docs_dir) {
+                            eprintln!(
+                                "[guidelines] cannot create the work's docs folder {}: {error}",
+                                places.docs_dir.display()
+                            );
+                        }
+                    }
+                }
+                Ok(cwd)
             })
             .await
             .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??;
@@ -2478,13 +2569,14 @@ impl GitTermAgent for GitTermAgentService {
         use tokio_stream::StreamExt;
 
         let local = self.is_local(&request);
+        let content_owner = self.is_content_owner(&request);
         let mut input = request.into_inner();
 
         let first = input
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("input stream closed before attach"))?;
-        let Some(terminal_input::Input::Attach(attach)) = first.input else {
+        let Some(terminal_input::Input::Attach(mut attach)) = first.input else {
             return Err(Status::invalid_argument(
                 "first message must be an attach request",
             ));
@@ -2508,6 +2600,9 @@ impl GitTermAgent for GitTermAgentService {
             return Err(Status::permission_denied(
                 "This desktop terminal requires the local owner token",
             ));
+        }
+        if !content_owner {
+            attach.placement = None;
         }
         validate_terminal_placement(attach.placement.as_ref())?;
         let handle = session.clone();
@@ -4695,6 +4790,9 @@ pub(super) async fn serve_bound(
         .await
 }
 
+#[derive(Clone)]
+struct LegacyContentOwner;
+
 #[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
 fn bearer_router(
     service: GitTermAgentService,
@@ -4729,7 +4827,7 @@ fn bearer_router(
     // When both bearer credentials are identical, only the proven
     // owner listener can distinguish a local owner from a shared client.
     let distinct_legacy_owner = expected != own;
-    let bearer = move |request: Request<()>| {
+    let bearer = move |mut request: Request<()>| {
         if request
             .metadata()
             .contains_key(gitterm_core::remote::metadata::CONNECTION)
@@ -4738,12 +4836,14 @@ fn bearer_router(
                 "connection relay requires the local owner listener",
             ));
         }
-        if is_authorized_metadata(request.metadata(), &expected)
-            || (request
-                .remote_addr()
-                .is_some_and(|address| address.ip().is_loopback())
-                && is_authorized_metadata(request.metadata(), &own))
-        {
+        let legacy_owner = request
+            .remote_addr()
+            .is_some_and(|address| address.ip().is_loopback())
+            && is_authorized_metadata(request.metadata(), &own);
+        if legacy_owner && distinct_legacy_owner {
+            request.extensions_mut().insert(LegacyContentOwner);
+        }
+        if legacy_owner || is_authorized_metadata(request.metadata(), &expected) {
             Ok(request)
         } else {
             Err(Status::unauthenticated("missing or invalid bearer token"))

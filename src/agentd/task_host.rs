@@ -1340,10 +1340,11 @@ impl AgentTaskHost {
         &self,
         task_id: &str,
         workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
-    ) -> Option<(PathBuf, PathBuf)> {
+        legacy_ambiguous: impl FnOnce(&Path) -> bool,
+    ) -> Option<PathBuf> {
         use gitterm_core::tasks::{ExecutorTarget, TaskWorktreeState, WorkspaceLocationIdentity};
 
-        let (directory, checkout, common) = {
+        let (directory, checkout, common, legacy) = {
             let exec = self.executor.blocking_lock();
             if !self.owns_tasks() {
                 return None;
@@ -1352,7 +1353,13 @@ impl AgentTaskHost {
             let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location else {
                 return None;
             };
-            if task.workspace.name != workspace.name
+            let legacy = task.workspace_uid.is_none();
+            let same_workspace = if legacy {
+                task.workspace.name == workspace.name
+            } else {
+                task.workspace_uid == workspace.workspace_uid
+            };
+            if !same_workspace
                 || task.executor != ExecutorTarget::Local
                 || task.archived_at.is_some()
                 || task.worktree.state != TaskWorktreeState::Ready
@@ -1363,12 +1370,16 @@ impl AgentTaskHost {
                 directory.clone(),
                 task.worktree.path.clone()?,
                 task.repository.common_dir.clone(),
+                legacy,
             )
         };
         // Tasks record the owning repository directory. Verify its grant and
         // the live Git registration outside the executor lock.
         let directory = directory.canonicalize().ok()?;
         if !super::server::GitTermAgentService::checkout_grants(workspace).contains(&directory) {
+            return None;
+        }
+        if legacy && legacy_ambiguous(&directory) {
             return None;
         }
         let checkout = checkout.canonicalize().ok()?;
@@ -1382,9 +1393,9 @@ impl AgentTaskHost {
             let name = repository.path().file_name()?.to_str()?;
             let registered = main.find_worktree(name).ok()?;
             registered.validate().ok()?;
-            (registered.path().canonicalize().ok()? == checkout).then_some((directory, checkout))
+            (registered.path().canonicalize().ok()? == checkout).then_some(checkout)
         } else {
-            (repository.path().canonicalize().ok()? == common).then_some((directory, checkout))
+            (repository.path().canonicalize().ok()? == common).then_some(checkout)
         }
     }
 
@@ -2170,6 +2181,42 @@ fn identity_hash(value: impl Hash) -> u64 {
     hash.finish()
 }
 impl CallerFacts for AgentCallerFacts {
+    #[cfg(target_os = "macos")]
+    fn task_workspace_uid(
+        &self,
+        caller: Option<&str>,
+        name: &str,
+        repository: &Path,
+    ) -> Option<String> {
+        let local = self.local.upgrade()?;
+        let writer = local.workspace_catalog()?;
+        let snapshot = writer.snapshot().ok()?;
+        let rows = snapshot.phone_rows.as_ref().ok()?;
+        let granted = |row: &&gitterm_core::workspace_config::WorkspaceConfig<String>| {
+            super::server::GitTermAgentService::checkout_grants(row).contains(repository)
+        };
+        if let Some(caller) = caller {
+            if let Some(chat) = local
+                .agent_chats()
+                .into_iter()
+                .find(|chat| chat.session_uid == caller)
+            {
+                if let Some(uid) = local.phone_workspace_uid(&chat.chat_id) {
+                    if rows
+                        .iter()
+                        .filter(granted)
+                        .any(|row| row.workspace_uid.as_ref() == Some(&uid))
+                    {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        let mut matches = rows.iter().filter(|row| row.name == name).filter(granted);
+        let uid = matches.next()?.workspace_uid.clone()?;
+        matches.next().is_none().then_some(uid)
+    }
+
     #[cfg(target_os = "macos")]
     fn workspace_document(
         &self,

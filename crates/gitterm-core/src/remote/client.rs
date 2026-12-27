@@ -1152,6 +1152,7 @@ impl RemoteAgentBackend {
                 terminal_uid: String::new(),
                 adopt_codex_session_id: None,
                 local_browser: false,
+                ensure_workspace_docs: false,
             },
             use_workspace_uid,
         )
@@ -1210,6 +1211,7 @@ impl RemoteAgentBackend {
                 terminal_uid,
                 adopt_codex_session_id: launch.adopt_codex_session_id,
                 local_browser: launch.local_browser,
+                ensure_workspace_docs: false,
             },
             use_workspace_uid,
         )

@@ -318,6 +318,7 @@ if [ "$1" = "--fail" ]; then exit 7; fi
             root_id: "workspace".into(),
             relative_path: "file with spaces.rs".into(),
             line: Some(17),
+            ..Default::default()
         };
         let log = home.join("argv");
         let ready = home.join("argv.ready");

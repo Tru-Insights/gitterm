@@ -227,6 +227,7 @@ impl ArtifactService {
                 workspace_uid: input.workspace_uid,
                 root_id: input.root_id,
                 relative_path: input.relative_path,
+                provider_checkout_id: input.provider_checkout_id,
                 ..Default::default()
             })?;
             let command = agent_editor_command(

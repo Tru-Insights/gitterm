@@ -1,3 +1,4 @@
+use super::super::READ_FILE_DEFAULT_MAX_BYTES;
 use super::*;
 use crate::agentd::{
     protocol::v6::{
@@ -378,6 +379,36 @@ async fn grant_set_reads() {
             }]
         );
     }
+    let task_host = fixture.service.task_host().unwrap();
+    task_host
+        .update_test_task_store(|store| {
+            let mut task = store.get("fixture-task").unwrap().clone();
+            task.workspace_uid = Some(WORKSPACE.into());
+            store.replace(task).unwrap();
+        })
+        .await;
+    let service = fixture.service.clone();
+    let mut renamed = service.content_workspace(WORKSPACE).unwrap();
+    renamed.name = "Renamed fixture".into();
+    tokio::task::spawn_blocking(move || {
+        let grant = service
+            .content_directory_grant(&renamed, "task:fixture-task")
+            .unwrap();
+        assert!(grant.path.ends_with("checkout"));
+        let mut duplicate = renamed;
+        duplicate.workspace_uid = Some("different-workspace".into());
+        duplicate.name = "Fixture".into();
+        assert_eq!(
+            service
+                .content_directory_grant(&duplicate, "task:fixture-task")
+                .err()
+                .unwrap()
+                .code(),
+            Code::PermissionDenied
+        );
+    })
+    .await
+    .unwrap();
     fixture
         .service
         .task_host()
@@ -659,7 +690,7 @@ fn list_dir_from_descriptor() {
     let opened = root.open_path(inside.clone(), Kind::Directory).unwrap();
     fs::rename(&inside, root_path.join("saved")).unwrap();
     symlink(&outside, &inside).unwrap();
-    let listing = list_open_dir(WORKSPACE.into(), &root.path, opened, true, false).unwrap();
+    let listing = list_open_dir(WORKSPACE.into(), &root.path, opened, true, false, true).unwrap();
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].name, "inside-repo");
     assert!(listing.entries[0].is_git_repo);
@@ -726,6 +757,57 @@ async fn root_case_and_tmp_aliases() {
                 .is_err());
         }
     }
+}
+
+#[tokio::test]
+async fn workspace_lists_symlinked_directories_and_streams_large_images() {
+    let fixture = Fixture::new().await;
+    fs::create_dir(fixture.workspace.join("inside")).unwrap();
+    symlink(
+        fixture.workspace.join("inside"),
+        fixture.workspace.join("internal"),
+    )
+    .unwrap();
+    symlink(&fixture.outside, fixture.workspace.join("external")).unwrap();
+    let listing = fixture
+        .service
+        .list_dir(stage8(Fixture::list("workspace", "")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listing.entries.iter().all(|entry| entry.is_dir));
+    assert!(fixture
+        .service
+        .list_dir(stage8(Fixture::list("workspace", "internal")))
+        .await
+        .is_ok());
+    let error = fixture
+        .service
+        .list_dir(stage8(Fixture::list("workspace", "external")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert!(!error
+        .message()
+        .contains(&*fixture.outside.to_string_lossy()));
+
+    let photo = fixture.workspace.join("photo.png");
+    let size = READ_FILE_DEFAULT_MAX_BYTES + 123;
+    File::create(&photo).unwrap().set_len(size).unwrap();
+    let chunks = fixture
+        .chunks(stage8(Fixture::read("workspace", "photo.png")))
+        .await
+        .unwrap();
+    assert!(chunks
+        .iter()
+        .all(|chunk| !chunk.truncated && chunk.data.len() <= READ_FILE_CHUNK_BYTES));
+    assert_eq!(bytes(chunks).len() as u64, size);
+    let chunks = fixture
+        .chunks(Request::new(legacy_read(&fixture.workspace, &photo)))
+        .await
+        .unwrap();
+    assert!(chunks.iter().all(|chunk| chunk.truncated));
+    assert_eq!(bytes(chunks).len() as u64, READ_FILE_DEFAULT_MAX_BYTES);
 }
 
 #[test]
@@ -882,7 +964,9 @@ async fn read_stream_bounded_and_cancellable() {
     let read = CountReads(File::open(&path).unwrap(), count.clone());
     let depth = super::super::READ_FILE_CHANNEL_DEPTH;
     let (tx, mut rx) = tokio::sync::mpsc::channel(depth);
-    let job = tokio::task::spawn_blocking(move || stream_content(read, tx, path, total, 0, None));
+    let job = tokio::task::spawn_blocking(move || {
+        stream_content(read, tx, path, total, READ_FILE_DEFAULT_MAX_BYTES, None)
+    });
     assert_eq!(
         rx.recv().await.unwrap().unwrap().data.len(),
         READ_FILE_CHUNK_BYTES
@@ -1041,6 +1125,9 @@ async fn content_principal_matrix() {
     let fixture = Fixture::new().await;
     let file = fixture.workspace.join("note.md");
     fs::write(&file, b"fixture").unwrap();
+    let home = fixture.home.join(".claude");
+    fs::create_dir_all(home.join("commands")).unwrap();
+    fs::write(home.join("commands/skill.md"), "# Skill contents").unwrap();
     let phones = PhoneRegistry::load(&fixture.source).unwrap();
     let phone = phones
         .redeem(
@@ -1084,6 +1171,15 @@ async fn content_principal_matrix() {
                 token,
             ))
             .await;
+        let config = client
+            .list_provider_config(authenticate(
+                ListProviderConfigRequest {
+                    workspace_uid: WORKSPACE.into(),
+                    root_id: "workspace".into(),
+                },
+                token,
+            ))
+            .await;
         if allowed {
             assert_eq!(
                 contents
@@ -1098,11 +1194,46 @@ async fn content_principal_matrix() {
             );
             assert_eq!(listing.unwrap().into_inner().entries[0].name, "note.md");
             assert!(documents.is_ok());
+            assert_eq!(config.unwrap().into_inner().entries[0].name, "skill");
         } else {
             assert_eq!(contents.unwrap_err().code(), Code::Unauthenticated);
             assert_eq!(listing.unwrap_err().code(), Code::Unauthenticated);
             assert_eq!(documents.unwrap_err().code(), Code::Unauthenticated);
+            assert_eq!(config.unwrap_err().code(), Code::Unauthenticated);
         }
+    }
+    for (kind, location) in [
+        (GuidelinesKind::Shared, &fixture.source),
+        (GuidelinesKind::Workspace, &fixture.workspace),
+    ] {
+        let request = EnsureGuidelinesRequest {
+            workspace_uid: WORKSPACE.into(),
+            kind: kind.into(),
+        };
+        let path = gitterm_core::guidelines::guidelines_path(location);
+        assert_eq!(
+            client
+                .ensure_guidelines(authenticate(request.clone(), SHARED))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert!(!path.exists());
+        client
+            .ensure_guidelines(authenticate(request.clone(), OWNER))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            gitterm_core::guidelines::DEFAULT_GUIDELINES
+        );
+        fs::write(&path, "Owner's text").unwrap();
+        client
+            .ensure_guidelines(authenticate(request, OWNER))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "Owner's text");
     }
     let handshake = client
         .handshake(authenticate(HandshakeRequest::default(), SHARED))
