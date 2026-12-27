@@ -530,6 +530,8 @@ pub(crate) struct ChatPane {
     discarding_unconfirmed_launch: bool,
     #[cfg(unix)]
     preview_start: Option<gpui::Task<()>>,
+    #[cfg(unix)]
+    preview_root: Option<Arc<gitterm_core::preview::Preview>>,
     durable_open_save: Option<gpui::Task<()>>,
     guidelines_status: Option<std::sync::mpsc::Receiver<bool>>,
     live_claim: Option<Arc<provider::ConversationClaim>>,
@@ -609,7 +611,14 @@ impl ChatPane {
         });
     }
 
-    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if self.controller.runtime.is_none()
+            && self.preview_start.is_none()
+            && let Some(preview) = self.preview_root.clone()
+        {
+            self.connect_preview_agent(preview, cx);
+        }
         self.view
             .update(cx, |view, cx| view.focus_composer(window, cx));
     }
@@ -796,6 +805,8 @@ impl ChatPane {
             discarding_unconfirmed_launch: false,
             #[cfg(unix)]
             preview_start: None,
+            #[cfg(unix)]
+            preview_root: None,
             durable_open_save: None,
             #[cfg(test)]
             notification_attention: Default::default(),
@@ -853,6 +864,7 @@ impl ChatPane {
     ) {
         #[cfg(unix)]
         {
+            self.preview_root = Some(preview.clone());
             let root = preview.root().to_path_buf();
             let cwd = self.saved.cwd.clone();
             let uid = self.controller.target.session_uid.clone();
@@ -860,6 +872,7 @@ impl ChatPane {
                 view.set_read_only(Some("Starting Claude Preview agent".into()), cx);
             });
             let launch = cx.background_executor().spawn(preview_agent::launch(
+                crate::preview_launch::Launcher::current(cx),
                 root,
                 cwd,
                 uid,
@@ -873,9 +886,24 @@ impl ChatPane {
                         return;
                     }
                     match result {
-                        Ok((runtime, events)) => {
+                        Ok((mut runtime, events)) => {
+                            let ended = runtime._preview_agent.as_mut().and_then(|agent| agent.ended.take());
                             pane.controller.remote = true;
                             pane.attach_runtime(runtime, events, cx);
+                            let source = pane.controller.source.clone();
+                            if let Some(ended) = ended {
+                                cx.spawn(async move |pane, cx| {
+                                    let _ = ended.await;
+                                    let _ = pane.update(cx, |pane, cx| {
+                                        if pane.controller.source == source && pane.controller.runtime.is_some() {
+                                            pane.shutdown_runtime(cx);
+                                            pane.view.update(cx, |view, cx| {
+                                                view.set_read_only(Some("Claude Preview agent stopped. Reopen this chat to start it again.".into()), cx);
+                                            });
+                                        }
+                                    });
+                                }).detach();
+                            }
                         }
                         Err(error) => pane.view.update(cx, |view, cx| {
                             view.set_status_error(
@@ -1269,6 +1297,8 @@ impl ChatPane {
             discarding_unconfirmed_launch: false,
             #[cfg(unix)]
             preview_start: None,
+            #[cfg(unix)]
+            preview_root: None,
             durable_open_save: None,
             #[cfg(test)]
             notification_attention: Default::default(),

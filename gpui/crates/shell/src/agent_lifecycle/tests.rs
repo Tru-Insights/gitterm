@@ -332,3 +332,99 @@ fn render_agent_lifecycle_offscreen() {
         }
     }
 }
+
+#[test]
+#[ignore = "renders the Preview lifecycle panel via offscreen Metal"]
+fn render_preview_panels_offscreen() {
+    use gpui::{HeadlessAppContext, IntoElement, size};
+
+    let output = PathBuf::from(std::env::var_os("GITTERM_PREVIEW_RENDER_DIR").unwrap());
+    std::fs::create_dir_all(&output).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_apple::AppleTextSystem::new()),
+        Arc::new(()),
+        || {
+            Ok(Some(Box::new(
+                gpui_apple::metal_renderer::MetalHeadlessRenderer::new()?,
+            )))
+        },
+    );
+    cx.update(gpui_component::init);
+    let health = cx.update(|cx| {
+        let fixture = HealthFixture::install(&runtime, cx);
+        HealthHub::mount(Mode::Preview, cx);
+        fixture
+    });
+    struct Settings(Entity<HealthPanel>);
+    impl Render for Settings {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = crate::theme::Palette::current(cx);
+            div()
+                .size_full()
+                .px(px(18.))
+                .py(px(16.))
+                .bg(rgb(palette.mantle))
+                .child(self.0.clone())
+        }
+    }
+    let env = environment();
+    let ready_row = |preview_agents| {
+        env.health(
+            Mode::Preview,
+            &pb::AgentHealth {
+                state: pb::LifecycleState::Ready.into(),
+                agent_version: "6.0.0".into(),
+                activity: Some(pb::AgentActivity {
+                    preview_agents,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        cx.update(|cx| crate::theme::apply(dark, None, cx));
+        for (state, row, supervised) in [
+            ("supervised", ready_row(1), Some(true)),
+            ("stopped", ready_row(0), None),
+            (
+                "compatibility-old",
+                Row::new("Installed GitTerm agent reachable").detail("Agent version 6.0.0"),
+                Some(false),
+            ),
+            (
+                "compatibility-absent",
+                Row::new("The GitTerm agent isn't installed on this Mac."),
+                Some(false),
+            ),
+            ("installed-down", env.preview_down(), None),
+        ] {
+            let running = cx.update(|cx| {
+                health.change(row, cx);
+                supervised.map(|supervised| {
+                    cx.global::<HealthHub>()
+                        .preview_launcher()
+                        .running(supervised)
+                })
+            });
+            let window = cx
+                .open_window(size(px(820.), px(160.)), |_, cx| {
+                    let panel = health_panel(cx, true).unwrap();
+                    cx.new(|_| Settings(panel))
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(output.join(format!("{theme}-{state}.png")))
+                .unwrap();
+            cx.update_window(window.into(), |_, window, _| window.remove_window())
+                .unwrap();
+            drop(running);
+        }
+    }
+}

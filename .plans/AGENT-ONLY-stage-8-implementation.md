@@ -82,7 +82,7 @@ the code comes back.
 | L2 | `C/log_server.rs:94-124` routes `/`, `/tab/{id}`, `/file/{id}`, plus `C/plans.rs` document routes | core, run by GPUI | `/file/{id}` has no GPUI writer. Plans/docs routes have no GPUI reader: the GPUI plans viewer reads files natively | `/` and `/tab` move to the agent log route. `/file` and the plans routes are dropped (D6) |
 | L3 | `S/view_preferences.rs:161-178` (`toggle_log_mirroring`, saves `terminal_log_mirroring_enabled`), `:182-297` (`sync_log_mirroring`) | GPUI | When **Mirror:on** (`S/bottom_panel.rs:180-186`), exports every main terminal in every workspace, hidden ones included, every 15 s (`:287`) into L1's memory | Deleted. The setting becomes a `HostSettings` field the agent reads (Stage 4 owns settings). No export loop |
 | L4 | `S/lib.rs:1565-1581` | GPUI | Pushes the active workspace's `plans_dir`/`docs_dir` into L1 on every visibility pass | Deleted with L1 |
-| L5 | `S/task_host.rs:350-368,551-589`; `A/server/preview_tasks.rs:104-137` | Agent | Task and browser MCP bind in the agent. The Preview child binds its own listener; the GPUI startup listener is L1 | Moved in 1(b) and Stage 6 slice 7 |
+| L5 | `A/server/preview_tasks.rs`; `A/server/preview_agent.rs` | Agent | Task and browser MCP bind in the agent. The supervised Preview child binds its own ephemeral listener; the GPUI startup listener is L1 | Moved in 1(b) and Stage 6 slice 7. Preview supervision in 5C-2 |
 | L6 | `S/task_host_mirror.rs` | GPUI client | Mirror reconnect uses the agent. The former `resume_task_host` and `resume_browser_host` binders are gone, including from fixtures | Moved in 1(b) and Stage 6 slice 7 |
 
 ### 1.2 Client artifact writes and temp files
@@ -96,7 +96,7 @@ the code comes back.
 | W5 | `S/content/session.rs:557-565`; `gpui/crates/review/src/view/aggregate.rs:321-349` | Agent or Preview memory | Live submits viewed marks to Stage 4; Preview holds marks in memory | Moved in Stage 4 |
 | W6 | `S/lifetime.rs:11,155-195` | GPUI, every launch | Still writes and removes `.gpui-shutdown-pending`; leftover marker guards recovery | Stage 6 gap (§1.8). Remove the write and keep the in-memory barrier before the Stage 8 guard |
 | W7 | `S/safe_mode.rs:33-39` (`LaunchMarker::begin` writes a UUID token to `<root>/startup-launch`; cleared after 60 s or at quit, `:40-56`) | GPUI, every launch | A marker left by a crashed launch starts the next launch in Safe Mode | **Exception, kept.** It detects GPUI's own crash loop and has to work while the agent is down. It is the guard's second client-file exception, after `gpui.stderr.log` (D9): one file of 36 bytes, written only by `S/safe_mode.rs` |
-| W8 | `S/task_host_preview.rs:41-60`; `S/task_host.rs:176-216` (fixture only) | GPUI Preview | The shipped path creates scratch directories and copies the desktop task seed into the child's scratch `desktop/tasks.json`. The old Iced seeder exists only in tests | Earlier-stage gap (§1.8). Move the production seed and scratch writes with Preview supervision (§3.6). The compatibility path needs an agent-side seed before the Stage 8 guard can close |
+| W8 | `A/server/preview_agent.rs`; `S/task_host_preview.rs` (compatibility) | Agent and GPUI compatibility | The supervising agent creates private scratch space and copies the desktop task seed into the child’s scratch `desktop/tasks.json`. The app-run path seeds its own scratch tree until Stage 9 | Moved in 5C-2 (§3.6) |
 | W9 | `S/task_host.rs:875-886,915-923` | GPUI | Removes the per-launch instance directory after the desktop log server and terminals drain | 1(b) gap (§1.8). Remove with the remaining desktop host/log lifecycle |
 | W10 | `S/sessions.rs:3225-3237` | GPUI | **Recreate directory & resume** creates the saved conversation directory when the user explicitly selects that action | Agent, in the resume operation for the owning host (§5 slice 5) |
 | W11 | `S/startup_retry.rs` | GPUI startup | A successful automatic startup retry leaves an empty `gitterm-v6-startup-<uuid>` file in the account's Darwin temporary directory | **Exception, kept.** The matching relaunch removes the 0-byte file and carries the spent retry in its restart arguments (§3.2) |
@@ -109,7 +109,7 @@ the code comes back.
 | E2 | `S/content/actions.rs:146-169,194-216`; `S/lib.rs:2314-2330` | Agent PTY | The app submits editor-in-terminal as a terminal launch | Moved in 1(d); the Stage 8 guard preserves agent ownership |
 | E3 | `S/content/actions.rs:48-71` (`open_file` → `cx.open_url(file://…)`); `cx.open_url` at `S/work_sidebar.rs:1464`, `S/lib.rs:4896`, `S/terminal_setup.rs:256`, `S/content/window.rs:180,506`, `S/content/session.rs:399` | GPUI | Platform opener on a click | **Stays in the client** (presentation). Only the URL's source changes (W1/W2) |
 | E4 | `G/macos.rs:24-38` | GPUI dev terminal window | Spawns `/usr/bin/open -- <url>` from a background thread | `cx.open_url` (no spawn) |
-| E5 | `S/chat/preview_agent.rs:157-176`, `S/task_host_preview.rs:112-139` | GPUI Preview | Two child-agent launches, P1 and P2 | The local agent supervises them (D11, §3.6) |
+| E5 | `A/server/preview_agent.rs`; `S/chat/preview_agent.rs` and `S/task_host_preview.rs` (compatibility) | Agent and GPUI compatibility | Two child-agent launches, P1 and P2 | The local agent supervises them as of 5C-2 (D11, §3.6) |
 | E6 | `S/chat/provider.rs:185-218,277-305,733-750`, `S/chat.rs:2763-2778`, `gpui/crates/terminal/src/lib.rs:12-13` and `pty.rs:62` | Agent in shipped GPUI | The old provider launch has a fixture caller only. The local PTY is gated to tests or the explicit `test-local-pty` fixture feature | Moved in 1(a–d); keep the shipped dependency and source guards |
 | E7 | `S/task_host_mirror.rs`; `A/task_host.rs` and `C/task_host/exec/` | Agent | The desktop delegation runner `S/task_host_runs.rs` is gone; the agent owns task execution | Moved in 1(b) |
 
@@ -179,10 +179,10 @@ pop-out windows and in inactive workspaces behave as in v6.
 - **W6 (Stage 6).** The production recovery marker is still written in
   `S/lifetime.rs:178-195` and removed in `:155-167`. Keep the in-memory
   barrier when the marker is retired.
-- **W8 (1(b)/2(c)).** Production Preview still creates scratch and seeds
-  `desktop/tasks.json` from the desktop task store
-  (`S/task_host_preview.rs:41-60`). The former Iced-specific
-  `seed_copy` survives only under `cfg(test)` (`S/task_host.rs:176-216`).
+- **W8 (1(b)/2(c)).** The agent creates and seeds Preview task scratch as
+  of 5C-2. The compatibility launcher still seeds `desktop/tasks.json`
+  from the desktop task store. The former Iced-specific `seed_copy`
+  survives only under `cfg(test)`.
 - **W9 (1(b)).** Slice 5B removed the per-launch instance-directory cleanup
   with the desktop log listener. The task-host reaper still drains terminals
   and holds the lifetime lock until shutdown finishes.
@@ -1105,9 +1105,8 @@ versions.
     `GITTERM_V6_AGENT_CONFIG_DIR` when set, sets `TMPDIR=<scratch>` and
     runs with cwd `<scratch>`. The child binds ephemeral loopback and
     prints its address. The launcher rejects ports 8797–8799.
-  Both entry points currently resolve the agent through `attach_binary`,
-  with the installed-binary fallback D11 removes. The Stage 8 paths use
-  the corresponding argument vectors above and the bundle binary.
+  Both entry points used `attach_binary` at the Stage 7 pin. The
+  Stage 8 paths use the same argument vectors and the bundle binary.
 
 - **Preview** gets its agents from the local agent (D11): a local-owner
   `PreviewAgent { root, package, kind }` stream (`preview_agent_v1`), where
@@ -1121,24 +1120,50 @@ versions.
   with no user store. It copies the binary into
   `<agent root>/preview/<sha256>/gitterm-v6-agent`, checks the copy's
   hash, and runs that copy with P1's or P2's argument vector, so the bundle
-  cannot be changed between check and exec. It returns the endpoint and
-  token file, and kills the child when the stream ends. The root is
-  validated with the existing storage-override refusal (`BIN/main.rs`
-  tests `storage_override_refuses_desktop_ancestors_children_and_aliases`).
-  Old copies beyond the newest three are removed at each start.
-  `PreviewAgent` needs a signed bundle: an unbundled dev run (`cargo run`,
-  no `Contents/MacOS`) has no package and gets no Preview agent.
+  cannot be changed between check and exec. The copy also passes
+  `codesign --verify --strict`. Preview skips the update-only version
+  comparison, live-store support check, and self-check against installed
+  stores. The stream returns the endpoint and token path. Closing the
+  stream or stopping the agent closes child stdin, reaps the child and
+  kills its dedicated group. An admitted Preview launch counts as open
+  work during startup and while the child is running. A when-idle update
+  lists Preview agents as a blocker. Update now stops them.
+
+  The shared agent storage check refuses equal, parent, child, case-aliased
+  and symlinked paths against the running agent and desktop roots. The
+  agent creates private scratch under the validated Preview root. It seeds
+  P2 from the desktop task file when present. The newest three copies are
+  retained. An inherited file lease protects a running binary across
+  supervisor restarts. Pruning runs on a launch and again after the child
+  exits. Preview serializes the copy directory’s file transactions on
+  blocking workers. Package inspection, copy, hash and process creation
+  also run on blocking workers.
+
+  The helper environment is built from scratch. `HOME` is the scratch
+  home, `TMPDIR` is the scratch directory, and both GitTerm config
+  overrides are in scratch. `PATH` comprises fixed system and standard
+  tool install directories, including the account’s `.local/bin` for
+  Claude Code discovery. `GITTERM_V6_PREVIEW_ACCOUNT_HOME` preserves the
+  helper’s protected-root checks and Claude’s existing Keychains link.
+  Claude gets its own fenced environment when the helper starts it. The
+  agent writes the tools JSON through stdin and discards helper stderr.
+  An unbundled development run has no package and gets no Preview agent.
+
 - **Preview never touches the user's Live job.** It never calls the
   activation module (§3.3), never sends `RequestUpdate`, and offers no
   **Start agent**, **Update agent** or **Update now**. Its lifecycle panel
   is shown, which v6 hides, and holds the installed agent's read-only
-  health connection only while the panel is visible. It reports two things: the Preview agent's
-  health, and whether the installed agent is reachable. When the installed
+  health connection only while the panel is visible. It reports the
+  Preview agent's health and whether the installed agent is reachable. When the
+  supervising agent restarts, the stream closes and Preview shows its
+  child as stopped. Refocusing a Preview chat or opening Tasks starts
+  another child on demand. When the installed
   agent is stopped, crash-looping, or refuses the token, the panel says
   "Preview needs the GitTerm agent. Start it from GitTerm." with **Show
   agent log** only. Preview does not spawn around it.
 - **Compatibility spawn, until a Stage 8 agent is installed.** When the
-  default root has no agent installed (§3.2 "Not installed"), or its agent
+  default root has no installation artifacts (launch plist, token, or
+  installed binary), or its agent
   answers `Handshake` without `preview_agent_v1`, `S/chat/preview_agent.rs`
   spawns P1 and P2 itself (P1 and P2 launch sites above). Only those two argument vectors are
   allowed. They run only in Preview mode, only from
@@ -1146,6 +1171,8 @@ versions.
   `~/.local/bin` fallback of `attach_binary`, `S/local_agent.rs:272-287`,
   is removed from this path), and the Preview panel says "Preview agent
   started by GitTerm Preview (the installed agent predates PreviewAgent)".
+  The app-run task agent keeps the existing app-side seed and scratch
+  setup until Stage 9.
   This is an app-run path chosen by agent capability, not a fallback for a
   down agent: it does not run when the agent is installed but unreachable.
   It is the second, named spawn exception in the slice 6 guard, and it is
@@ -1798,23 +1825,28 @@ source and dependency test:
     longer a GPUI reinstall. "Not installed" offers **Copy install
     command**, which on a fresh Mac needs Terminal. *Tell the owner.*
 13. **Preview's agents are started by the local agent**, which runs the
-    Preview bundle's own verified agent binary. Until a Stage 8 agent is
-    installed, Preview starts its own bundle's agents as today (two fixed
-    argument vectors). Preview never starts or updates the user's agent.
+    Preview bundle's own verified agent binary. The local agent owns the
+    new task scratch directory and seed. A running or starting Preview
+    child blocks a when-idle update and appears in its waiting reason.
+    Update now ends the child. The compatibility path keeps the app-side
+    seed and the two fixed argument vectors. Preview never starts or
+    updates the user's installed agent.
     *Tell the owner (with D11).*
 14. **Safe Mode shows the agent status** and allows **Start agent**,
     **Update now** and **Cancel**. The automatic request stays disabled.
 15. **Preview needs the installed agent**, except on the compatibility path
     (no agent installed, or one that predates `PreviewAgent`). With a
     Stage 8 agent installed but stopped, Preview's chats and tasks do not
-    start until the agent is started from GitTerm.
+    start until the agent is started from GitTerm. A closed supervision
+    stream shows the Preview child as stopped. Refocusing a chat or opening
+    Tasks starts a new child on demand.
 16. **Preview shows the lifecycle panel**, which v6 hides in Preview. It is
     read-only there and stays connected only while the panel is visible.
 17. **Unbundled dev runs lose Preview's agent.** The `~/.local/bin`
     fallback of `attach_binary` for a `cargo run` Preview is gone.
-    `PreviewAgent` needs a signed bundle (built by `scripts/bundle-gpui.sh`),
-    and so does the compatibility spawn (`Contents/MacOS` beside the
-    executable).
+    `PreviewAgent` verifies the signed bundle built by
+    `scripts/bundle-gpui.sh`. The compatibility spawn requires the regular
+    bundle binary in `Contents/MacOS` beside the running executable.
 18. **Terminal log pages replay up to 2 MiB of raw PTY output.** v6
     exported the desktop's configured scrollback grid. The agent uses
     10,000 lines when the host has no saved scrollback setting. Right
@@ -1905,8 +1937,9 @@ Three kinds, as the review settled them:
     the desktop folder, the move happens at that floor as one rename, with
     no link and no rollback rule, after deciding how the two stores combine.
 11. **D11 · Preview children are supervised by the local agent**, which
-    runs the Preview bundle's own agent binary after verifying it, not its
-    own. Preview never touches the user's Live job: no **Start agent**,
+    runs the Preview bundle's own agent binary after verifying it. The
+    child lives with the owner stream and counts as open work for updates.
+    Preview never touches the user's Live job: no **Start agent**,
     no update request. This amends Stage 6 slice 4, which had GPUI spawn
     them. *Coordinator; tell the owner, with behaviour change 13,* in
     these words: GitTerm Preview keeps one app-run spawn path. It is

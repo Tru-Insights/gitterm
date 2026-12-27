@@ -3811,6 +3811,9 @@ impl crate::Shell {
 
     /// Iced sets the host tab's sidebar to Tasks on entering the Overview.
     pub(crate) fn show_task_rail(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {
+            host.update(cx, |host, cx| host.use_preview_tasks(cx));
+        }
         self.update_regions(
             |regions| {
                 regions.sidebar_mode = crate::layout::SidebarMode::Tasks;

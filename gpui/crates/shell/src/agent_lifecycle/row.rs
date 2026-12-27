@@ -342,7 +342,7 @@ fn count(count: u64, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
-fn counts(activity: &pb::AgentActivity) -> [(u64, &'static str, &'static str, &'static str); 6] {
+fn counts(activity: &pb::AgentActivity) -> [(u64, &'static str, &'static str, &'static str); 7] {
     [
         (activity.workers, "worker", "workers", "workers"),
         (activity.chats_busy, "busy chat", "busy chats", "chats_busy"),
@@ -360,6 +360,12 @@ fn counts(activity: &pb::AgentActivity) -> [(u64, &'static str, &'static str, &'
             "delegations_open",
         ),
         (activity.terminals, "terminal", "terminals", "terminals"),
+        (
+            activity.preview_agents,
+            "Preview agent",
+            "Preview agents",
+            "preview_agents",
+        ),
     ]
 }
 

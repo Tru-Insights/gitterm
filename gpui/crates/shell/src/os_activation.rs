@@ -290,6 +290,25 @@ pub(crate) fn installed_for_auto_detection() -> bool {
             .is_ok_and(|home| installed_at(&home) && dirs::home_dir().as_ref() == Some(&home))
 }
 
+/// A damaged or inaccessible installation must not permit a compatibility spawn.
+pub(crate) fn preview_installation_absent(home: &Path, root: &Path) -> bool {
+    let installation = Installation::new(home.to_owned());
+    gitterm_core::state_lock::resolve_root(&installation.root())
+        .as_deref()
+        .ok()
+        == Some(root)
+        && [
+            installation.plist,
+            root.join("token"),
+            home.join(".local/bin/gitterm-v6-agent"),
+        ]
+        .into_iter()
+        .all(|path| {
+            path.symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+}
+
 fn installed_at(home: &Path) -> bool {
     plist_path(home).symlink_metadata().is_ok()
         && home.join(".config/gitterm-v6-agent/token").exists()
@@ -299,6 +318,27 @@ fn installed_at(home: &Path) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    #[test]
+    fn preview_requires_all_installation_artifacts_to_be_absent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let root = Installation::new(home.clone()).root();
+        assert!(preview_installation_absent(&home, &root));
+        assert!(!preview_installation_absent(&home, &home.join("custom")));
+        for marker in [
+            root.join("token"),
+            plist_path(&home),
+            home.join(".local/bin/gitterm-v6-agent"),
+        ] {
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            // A broken symlink is still an installation artifact.
+            symlink(home.join("missing"), &marker).unwrap();
+            assert!(!preview_installation_absent(&home, &root));
+            fs::remove_file(marker).unwrap();
+        }
+        assert!(preview_installation_absent(&home, &root));
+    }
 
     #[test]
     fn startup_retry_installation_requires_both_default_files() {

@@ -1,6 +1,8 @@
 //! Launch an isolated GitTerm agent and connect through the normal Claude RPC.
 use super::OwnedRuntime;
+use crate::preview_launch::Launcher;
 use anyhow::{Context as _, Result, ensure};
+use gitterm_core::remote::protocol::v6::{PreviewClaude, preview_agent_request::Kind};
 use gitterm_core::{
     chat::runtime::RuntimeEvent,
     remote::{
@@ -25,6 +27,7 @@ const REAP: Duration = Duration::from_secs(10);
 pub(super) struct ParentLink {
     stop: Option<oneshot::Sender<()>>,
     thread: std::thread::JoinHandle<()>,
+    pub(super) ended: Option<oneshot::Receiver<()>>,
 }
 
 impl ParentLink {
@@ -40,17 +43,24 @@ impl ParentLink {
     }
 }
 
+enum Launch {
+    App(Launcher),
+    #[cfg(test)]
+    Fixture(PathBuf),
+}
+
 pub(super) async fn launch(
+    launcher: Launcher,
     root: PathBuf,
     cwd: PathBuf,
     uid: String,
     tools: PreviewTools,
 ) -> Result<(OwnedRuntime, mpsc::UnboundedReceiver<RuntimeEvent>)> {
-    launch_with_agent(bundled_agent()?, root, cwd, uid, tools).await
+    launch_with(Launch::App(launcher), root, cwd, uid, tools).await
 }
 
-async fn launch_with_agent(
-    executable: PathBuf,
+async fn launch_with(
+    source: Launch,
     root: PathBuf,
     cwd: PathBuf,
     uid: String,
@@ -61,15 +71,18 @@ async fn launch_with_agent(
         .build()?;
     let (open_tx, open_rx) = oneshot::channel();
     let (stop, closed) = oneshot::channel();
-    let folder = root.clone();
-    let checkout = cwd.clone();
-    let caller = uid.clone();
+    let (finished, ended) = oneshot::channel();
+    let request = ChildRequest {
+        root: root.clone(),
+        cwd: cwd.clone(),
+        uid: uid.clone(),
+        tools,
+    };
     let thread = std::thread::Builder::new()
         .name("preview-agent".into())
         .spawn(move || {
-            deadline.block_on(supervise(
-                executable, folder, checkout, caller, tools, open_tx, closed,
-            ))
+            let _finished = finished;
+            deadline.block_on(open(source, request, open_tx, closed));
         })?;
     let endpoint = open_rx
         .await
@@ -124,6 +137,7 @@ async fn launch_with_agent(
             _preview_agent: Some(Box::new(ParentLink {
                 stop: Some(stop),
                 thread,
+                ended: Some(ended),
             })),
         },
         rx,
@@ -132,14 +146,7 @@ async fn launch_with_agent(
 
 #[cfg(not(test))]
 fn bundled_agent() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("resolve the GitTerm executable")?;
-    let home = dirs::home_dir().context("resolve home for the Preview agent executable")?;
-    let executable = crate::local_agent::attach_binary(&exe, &home);
-    ensure!(
-        executable.is_file(),
-        "Install the GitTerm agent to activate Claude Preview"
-    );
-    Ok(executable)
+    crate::preview_launch::bundled_binary()
 }
 
 #[cfg(test)]
@@ -154,15 +161,89 @@ fn bundled_agent() -> Result<PathBuf> {
     Ok(executable)
 }
 
-async fn supervise(
-    executable: PathBuf,
+struct ChildRequest {
     root: PathBuf,
     cwd: PathBuf,
     uid: String,
     tools: PreviewTools,
+}
+
+async fn open(
+    source: Launch,
+    request: ChildRequest,
     opened: oneshot::Sender<Result<PreviewEndpoint>>,
     mut closed: oneshot::Receiver<()>,
 ) {
+    #[cfg(not(test))]
+    let Launch::App(launcher) = source;
+    #[cfg(test)]
+    let launcher = match source {
+        Launch::App(launcher) => launcher,
+        Launch::Fixture(executable) => {
+            supervise(executable, request, opened, closed, None).await;
+            return;
+        }
+    };
+    let launch = async {
+        let kind = Kind::Claude(PreviewClaude {
+            cwd: request
+                .cwd
+                .to_str()
+                .context("Claude Preview checkout must be UTF-8")?
+                .to_owned(),
+            uid: request.uid.clone(),
+            tools: serde_json::to_vec(&request.tools)?,
+        });
+        launcher.supervise(&request.root, kind).await
+    };
+    let result = tokio::select! {
+        result = launch => result,
+        _ = &mut closed => return,
+    };
+    match result {
+        Ok(Some((endpoint, mut stream))) => {
+            let endpoint = (|| {
+                let endpoint = PreviewEndpoint {
+                    addr: endpoint.address.parse()?,
+                    token_file: endpoint.token_file.into(),
+                    workspace_uid: endpoint.workspace_uid,
+                };
+                validate_endpoint(&request.root, endpoint)
+            })();
+            let ready = endpoint.is_ok();
+            if opened.send(endpoint).is_ok() && ready {
+                let _running = launcher.running(true);
+                tokio::select! {
+                    _ = &mut closed => {}
+                    _ = stream.message() => {}
+                }
+            }
+        }
+        Ok(None) => match bundled_agent() {
+            Ok(executable) => supervise(executable, request, opened, closed, Some(launcher)).await,
+            Err(error) => {
+                let _ = opened.send(Err(error));
+            }
+        },
+        Err(error) => {
+            let _ = opened.send(Err(error));
+        }
+    }
+}
+
+async fn supervise(
+    executable: PathBuf,
+    request: ChildRequest,
+    opened: oneshot::Sender<Result<PreviewEndpoint>>,
+    mut closed: oneshot::Receiver<()>,
+    launcher: Option<Launcher>,
+) {
+    let ChildRequest {
+        root,
+        cwd,
+        uid,
+        tools,
+    } = request;
     let mut child = match Command::new(executable)
         .arg("serve")
         .arg("--preview-claude")
@@ -207,6 +288,7 @@ async fn supervise(
         .and_then(|endpoint| endpoint);
     let ready = endpoint.is_ok();
     if opened.send(endpoint).is_ok() && ready {
+        let _running = launcher.map(|launcher| launcher.running(false));
         tokio::select! {
             _ = &mut closed => {}
             status = child.wait() => {
@@ -230,6 +312,10 @@ fn check_endpoint(root: &Path, line: &[u8]) -> Result<PreviewEndpoint> {
         PreviewStartup::Ready(endpoint) => endpoint,
         PreviewStartup::Failed { error } => return Err(anyhow::Error::msg(error)),
     };
+    validate_endpoint(root, endpoint)
+}
+
+fn validate_endpoint(root: &Path, endpoint: PreviewEndpoint) -> Result<PreviewEndpoint> {
     let uid = uuid::Uuid::parse_str(&endpoint.workspace_uid)
         .context("invalid Preview workspace identity")?;
     let token_file = root
@@ -292,8 +378,8 @@ printf '%s\n' '{"addr":"127.0.0.1:4000","workspace_uid":"10000000-0000-4000-8000
         ).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let uid = "gpui-100-1";
-        let result = launch_with_agent(
-            program,
+        let result = launch_with(
+            Launch::Fixture(program),
             root.clone(),
             checkout.clone(),
             uid.into(),

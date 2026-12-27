@@ -227,6 +227,9 @@ fn tru150_browser_server_drop_cannot_retain_a_foreground_waker(cx: &mut TestAppC
     let (config, _sender) = fixture.config();
     let owner = cx
         .update(|cx| {
+            // Keep the real task transport out of this strict-scheduler
+            // check of the desktop host's shutdown.
+            cx.set_global(crate::safe_mode::SafeMode(true));
             cx.set_global(lifetime.barrier.clone());
             TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
         })

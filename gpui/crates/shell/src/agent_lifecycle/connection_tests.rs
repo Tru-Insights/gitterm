@@ -518,3 +518,68 @@ fn click(row: &Row) -> Option<String> {
         _ => None,
     })
 }
+
+#[tokio::test]
+async fn preview_compatibility_requires_absence_or_a_successful_older_handshake() {
+    use gitterm_core::remote::protocol::v6::{
+        PreviewClaude, PreviewTasks, preview_agent_request::Kind,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let preview = root.path().join("preview");
+    fs::create_dir(&preview).unwrap();
+    let old_root = root.path().join("old");
+    fs::create_dir(&old_root).unwrap();
+    let calls = Arc::default();
+    let old = Fixture::start(
+        &old_root,
+        Handshake {
+            calls: Arc::clone(&calls),
+            version: "6.0.0+1.fixture",
+            lifecycle: false,
+        },
+        None,
+    )
+    .await;
+    let old_agent = Arc::new(OwnerTransport::fixture(old_root.clone()));
+    let missing_agent = Arc::new(OwnerTransport::default());
+    let launcher = |owner| {
+        crate::preview_launch::Launcher::new(owner, Some(tokio::runtime::Handle::current()))
+    };
+    for kind in [
+        Kind::Tasks(PreviewTasks {}),
+        Kind::Claude(PreviewClaude {
+            cwd: "/fixture/checkout".into(),
+            uid: "preview-1".into(),
+            tools: b"{}".to_vec(),
+        }),
+    ] {
+        assert!(
+            launcher(old_agent.clone())
+                .supervise(&preview, kind.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            launcher(missing_agent.clone())
+                .supervise(&preview, kind)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    old.stop().await;
+    // The token and address still exist while the installed agent is stopped.
+    let stopped = launcher(Arc::new(OwnerTransport::fixture(old_root)));
+    for kind in [
+        Kind::Tasks(PreviewTasks {}),
+        Kind::Claude(PreviewClaude::default()),
+    ] {
+        let Err(error) = stopped.supervise(&preview, kind).await else {
+            panic!("Preview permitted a spawn around an unreachable installation");
+        };
+        assert_eq!(error.to_string(), crate::preview_launch::NEEDS_AGENT);
+    }
+}

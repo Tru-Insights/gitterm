@@ -42,6 +42,7 @@ pub(crate) struct HealthHub {
     mode: Mode,
     package: Arc<OnceCell<Option<connection::Bundle>>>,
     owner: Arc<OwnerTransport>,
+    preview: crate::preview_launch::Launcher,
     shared: Option<WeakEntity<AgentHealth>>,
     // Live needs its subscription with Settings closed, including Safe Mode.
     live: Option<Entity<AgentHealth>>,
@@ -50,11 +51,13 @@ impl Global for HealthHub {}
 
 impl HealthHub {
     pub(crate) fn new(runtime: tokio::runtime::Handle) -> Self {
+        let owner = Arc::default();
         Self {
-            runtime,
+            runtime: runtime.clone(),
             mode: Mode::Startup,
             package: Arc::default(),
-            owner: Arc::default(),
+            preview: crate::preview_launch::Launcher::new(Arc::clone(&owner), Some(runtime)),
+            owner,
             shared: None,
             live: None,
         }
@@ -64,10 +67,16 @@ impl HealthHub {
         (self.runtime.clone(), self.owner.clone())
     }
 
+    pub(crate) fn preview_launcher(&self) -> crate::preview_launch::Launcher {
+        self.preview.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(runtime: tokio::runtime::Handle, root: std::path::PathBuf) -> Self {
+        let owner = Arc::new(OwnerTransport::fixture(root));
         Self {
-            owner: Arc::new(OwnerTransport::fixture(root)),
+            preview: crate::preview_launch::Launcher::new(owner.clone(), Some(runtime.clone())),
+            owner,
             mode: Mode::Preview,
             ..Self::new(runtime)
         }
@@ -163,6 +172,8 @@ pub(crate) struct HealthPanel {
     displayed: Row,
     counter_timer: Option<gpui::Task<()>>,
     _subscription: gpui::Subscription,
+    preview: Option<crate::preview_launch::Status>,
+    _preview_updates: Option<gpui::Task<()>>,
 }
 
 pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<HealthPanel>> {
@@ -174,12 +185,38 @@ pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<Health
         let subscription = cx.observe(&health, move |panel, _, cx| {
             panel.health_changed(settings, cx);
         });
+        let preview = cx.global::<HealthHub>();
+        let mut status = (preview.mode == Mode::Preview).then(|| preview.preview.subscribe());
+        let preview = status.as_mut().map(|status| *status.borrow_and_update());
+        let preview_updates = status.map(|mut status| {
+            cx.spawn(async move |panel, cx| {
+                while status.changed().await.is_ok() {
+                    let next = *status.borrow_and_update();
+                    if panel
+                        .update(cx, |panel, cx| {
+                            if panel
+                                .preview
+                                .is_none_or(|current| current.message() != next.message())
+                            {
+                                panel.preview = Some(next);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
         HealthPanel {
             health,
             commands,
             displayed,
             counter_timer: None,
             _subscription: subscription,
+            preview,
+            _preview_updates: preview_updates,
         }
     }))
 }
@@ -247,7 +284,19 @@ impl Render for Banner {
 
 impl Render for HealthPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        render_row(&self.displayed, &self.commands, cx)
+        let palette = crate::theme::Palette::current(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(self.preview.map(|status| {
+                div()
+                    .px(px(8.))
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(status.message())
+            }))
+            .child(render_row(&self.displayed, &self.commands, cx))
     }
 }
 

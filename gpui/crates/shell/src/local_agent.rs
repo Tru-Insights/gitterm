@@ -276,18 +276,6 @@ pub(crate) fn workspace_catalog_owner(
     };
     Ok(crate::remote_client::fixture_backend(agent))
 }
-/// P1 bundles the bridge beside the desktop executable. Development installs
-/// use the per-user binary, never an arbitrary executable from PATH.
-// Its only caller (`chat::preview_agent::bundled_agent`) is compiled out of tests.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn attach_binary(exe: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
-    exe.parent()
-        .filter(|dir| dir.ends_with("Contents/MacOS"))
-        .map(|dir| dir.join("gitterm-v6-agent"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| home.join(".local/bin/gitterm-v6-agent"))
-}
-
 #[cfg(test)]
 pub(crate) struct SystemLink;
 

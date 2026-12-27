@@ -249,6 +249,7 @@ pub(crate) struct TaskHostOwner {
     host: TaskHost,
     mirror: Option<mirror::Mirror>,
     _mirror_poll: Option<Task<()>>,
+    preview_agent: Option<preview_child::Agent>,
     agent: agent::AgentHost,
     #[cfg(test)]
     _agent_link: Option<Task<()>>,
@@ -343,8 +344,6 @@ impl TaskHostOwner {
             decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
             ..Default::default()
         };
-        let roots = config.roots.clone();
-        let source = config.iced_config.clone();
         let owner = Self::start_with(config, Some(lock), None, startup, cx)?;
         if crate::safe_mode::active(cx) {
             owner.update(cx, |owner, cx| {
@@ -352,37 +351,66 @@ impl TaskHostOwner {
             });
             return Ok(owner);
         }
-        let (supervisor, shutdown) = std::sync::mpsc::sync_channel(1);
-        cx.global::<crate::lifetime::Barrier>()
-            .register("preview-task-agent", move || match shutdown.recv() {
-                Ok(child) => preview_child::Child::finish(child),
-                Err(_) => Ok(()),
-            });
-        // Start on the background executor before quit can wait on the barrier.
-        let start = cx.background_executor().spawn(async move {
-            let (child, link) = preview_child::start(&roots, &source)?;
-            supervisor
-                .send(child)
-                .map_err(|_| anyhow::anyhow!("Preview is closing"))?;
-            Ok::<_, anyhow::Error>(link)
-        });
-        owner.update(cx, |_, cx| {
-            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                let started = start.await;
-                _ = owner.update(cx, |owner, cx| match started {
-                    Ok(link) if !owner.is_shut_down() => {
-                        owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
-                        owner._mirror_poll = owner.start_task_mirror(None, cx);
-                    }
-                    Err(error) if !owner.is_shut_down() => {
-                        owner.raise(format!("Preview tasks: {error:#}"), cx)
-                    }
-                    _ => {}
-                });
-            })
-            .detach();
+        owner.update(cx, |owner, cx| {
+            owner.preview_agent = Some(preview_child::Agent::new(
+                cx.global::<crate::lifetime::Barrier>(),
+            ));
+            owner.use_preview_tasks(cx);
         });
         Ok(owner)
+    }
+
+    pub(crate) fn use_preview_tasks(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = &self.preview_agent else {
+            return;
+        };
+        if agent.attempt.is_some() || self.is_shut_down() {
+            return;
+        }
+        let start = agent.start(
+            crate::preview_launch::Launcher::current(cx),
+            self.roots.clone(),
+            self.iced_config.clone(),
+            cx,
+        );
+        let attempt = cx.spawn(async move |owner, cx| {
+            let started = start.await;
+            let ended = owner.update(cx, |owner, cx| {
+                if owner.is_shut_down() {
+                    return None;
+                }
+                match started {
+                    Ok((link, ended)) => {
+                        owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
+                        owner._mirror_poll = owner.start_task_mirror(None, cx);
+                        Some(ended)
+                    }
+                    Err(error) => {
+                        if let Some(agent) = &mut owner.preview_agent {
+                            agent.attempt.take();
+                        }
+                        owner.raise(format!("Preview tasks: {error:#}"), cx);
+                        None
+                    }
+                }
+            });
+            if let Ok(Some(ended)) = ended {
+                let _ = ended.await;
+                let _ = owner.update(cx, |owner, cx| {
+                    owner._mirror_poll = None;
+                    owner.agent_disconnected(cx);
+                    owner.mirror = None;
+                    owner.raise(
+                        "Preview task agent stopped. Open Tasks to start it again.".into(),
+                        cx,
+                    );
+                    if let Some(agent) = &mut owner.preview_agent {
+                        agent.attempt.take();
+                    }
+                });
+            }
+        });
+        self.preview_agent.as_mut().unwrap().attempt = Some(attempt);
     }
 
     pub(crate) fn start_live(
@@ -619,6 +647,7 @@ impl TaskHostOwner {
                 host,
                 mirror: decision.into_mirror(),
                 _mirror_poll: None,
+                preview_agent: None,
                 agent: agent::AgentHost::default(),
                 #[cfg(test)]
                 _agent_link: None,
@@ -791,6 +820,9 @@ impl TaskHostOwner {
             self._agent_link = None;
         }
         self._mirror_poll = None;
+        if let Some(agent) = &mut self.preview_agent {
+            agent.close();
+        }
         for uid in self.agent.registrations.keys() {
             self.host.revoke_caller(uid);
         }

@@ -197,7 +197,7 @@ impl OwnerTransport {
     }
 
     pub(crate) async fn for_preview(&self) -> Result<OwnerSocket, String> {
-        let unavailable = || "Preview needs the GitTerm agent. Start it from GitTerm.".to_owned();
+        let unavailable = || crate::preview_launch::NEEDS_AGENT.to_owned();
         let root = self.root();
         let root = root.map_err(|_| unavailable())?;
         match tokio::time::timeout(CONNECT_TIMEOUT, self.connect(root)).await {
@@ -205,6 +205,23 @@ impl OwnerTransport {
             Ok(Err(Down::ClientFloor)) => Err(APP_OLDER.into()),
             _ => Err(unavailable()),
         }
+    }
+
+    pub(crate) async fn preview_launch_socket(&self) -> Result<Option<OwnerSocket>, String> {
+        #[cfg(test)]
+        if self.fixture_root.is_none() {
+            return Ok(None);
+        }
+        let socket = self.for_preview().await;
+        #[cfg(not(test))]
+        if socket
+            .as_ref()
+            .is_err_and(|error| error == crate::preview_launch::NEEDS_AGENT)
+            && default_installation_absent(self.root()?).await
+        {
+            return Ok(None);
+        }
+        socket.map(Some)
     }
 
     pub(crate) async fn wait_for_close(&self) {
@@ -384,8 +401,25 @@ fn read_receipt(root: &Path) -> Option<ReceiptStatus> {
     serde_json::from_reader(file).ok()
 }
 
+#[cfg(not(test))]
+async fn default_installation_absent(root: PathBuf) -> bool {
+    if os_activation::isolated() {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        os_activation::account_home()
+            .is_ok_and(|home| os_activation::preview_installation_absent(&home, &root))
+    })
+    .await
+    .unwrap_or(false)
+}
+
 async fn classify(env: &Environment, mode: Mode, error: &Down, starting: Option<Instant>) -> Row {
     if mode == Mode::Preview {
+        #[cfg(not(test))]
+        if default_installation_absent(env.root.clone()).await {
+            return Row::new("The GitTerm agent isn't installed on this Mac.");
+        }
         return env.preview_down();
     }
     if matches!(error, Down::Authentication) {
@@ -636,7 +670,14 @@ async fn connected(
                 .as_ref()
                 .is_some_and(|target| target.sha256 == failure.sha256)
         });
-        let mut row = if let Some((failure, target)) = failed.zip(target.as_ref()) {
+        let mut row = if mode == Mode::Preview {
+            if let Some(health) = &connection.health {
+                env.health(mode, health)
+            } else {
+                Row::new("Installed GitTerm agent reachable")
+                    .detail(format!("Agent version {}", connection.hello.agent_version))
+            }
+        } else if let Some((failure, target)) = failed.zip(target.as_ref()) {
             env.failed_package(target.version, &failure.detail)
         } else if let Some(health) = connection.health.as_ref().filter(|health| {
             health.state() != pb::LifecycleState::Ready
