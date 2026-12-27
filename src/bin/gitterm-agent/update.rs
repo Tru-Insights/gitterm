@@ -216,6 +216,7 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
             }
             .into(),
             retry_failed_package: options.retry_failed,
+            expected_activity: None,
         });
         add_headers(&mut request, connection.bearer.as_deref())?;
         let receipt = LifecycleClient::new(channel)

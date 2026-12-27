@@ -619,8 +619,8 @@ pub(crate) fn show_window(
 ) -> anyhow::Result<()> {
     use gpui::AppContext as _;
     eprintln!("[gpui-startup] {error}");
-    cx.open_window(gpui::WindowOptions::default(), |_, cx| {
-        cx.new(|cx| {
+    cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+        let view = cx.new(|cx| {
             let mut view = MovingSettings {
                 source,
                 new_installation: matches!(error, ConnectError::NewInstallation(_)),
@@ -638,7 +638,8 @@ pub(crate) fn show_window(
                 view.waiting(cx);
             }
             view
-        })
+        });
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;
     Ok(())
 }

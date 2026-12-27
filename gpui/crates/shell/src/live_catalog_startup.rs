@@ -392,7 +392,7 @@ pub(crate) fn show_window(
     eprintln!("[gpui-startup] {}", waiting.message);
     cx.open_window(WindowOptions::default(), |window, cx| {
         let handle = window.window_handle();
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             let mut view = MovingWorkspaces {
                 source,
                 message: waiting.message,
@@ -411,7 +411,8 @@ pub(crate) fn show_window(
                 view.waiting(handle, cx);
             }
             view
-        })
+        });
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;
     Ok(())
 }
@@ -424,7 +425,7 @@ pub(super) fn show_detection_window(
 ) -> anyhow::Result<()> {
     cx.open_window(WindowOptions::default(), |window, cx| {
         let handle = window.window_handle();
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             let mut view = MovingWorkspaces {
                 source,
                 message: waiting.to_string(),
@@ -439,7 +440,8 @@ pub(super) fn show_detection_window(
             };
             view.waiting(handle, cx);
             view
-        })
+        });
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;
     Ok(())
 }
@@ -526,9 +528,14 @@ mod retry_tests {
             let window = cx.windows()[0];
             window
                 .update(cx, |view, _, cx| {
-                    view.downcast::<MovingWorkspaces>()
-                        .unwrap()
-                        .update(cx, |view, cx| view.open_preview(window, cx));
+                    let frame = view.downcast::<gpui_component::Root>().unwrap();
+                    let view = frame
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<MovingWorkspaces>()
+                        .unwrap();
+                    view.update(cx, |view, cx| view.open_preview(window, cx));
                 })
                 .unwrap();
         });
@@ -596,16 +603,21 @@ mod retry_tests {
             let window = cx.windows()[0];
             window
                 .update(cx, |view, _, cx| {
-                    view.downcast::<MovingWorkspaces>()
-                        .unwrap()
-                        .update(cx, |view, cx| {
-                            view.fixture = Some(Arc::new(move |last_saved, detecting| {
-                                assert!(detecting && !last_saved);
-                                detection_result(Ok(Ok(prepared_fixture(&root, &source))))
-                            }));
-                            view.retry(false, true, window, cx);
-                            view.open_preview(window, cx);
-                        });
+                    let frame = view.downcast::<gpui_component::Root>().unwrap();
+                    let view = frame
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<MovingWorkspaces>()
+                        .unwrap();
+                    view.update(cx, |view, cx| {
+                        view.fixture = Some(Arc::new(move |last_saved, detecting| {
+                            assert!(detecting && !last_saved);
+                            detection_result(Ok(Ok(prepared_fixture(&root, &source))))
+                        }));
+                        view.retry(false, true, window, cx);
+                        view.open_preview(window, cx);
+                    });
                 })
                 .unwrap();
         });
@@ -641,18 +653,23 @@ mod retry_tests {
             .unwrap();
             cx.windows()[0]
                 .update(cx, |view, _, cx| {
-                    view.downcast::<MovingWorkspaces>()
-                        .unwrap()
-                        .update(cx, |view, _| {
-                            let calls = calls.clone();
-                            view.fixture = Some(Arc::new(move |last_saved, detecting| {
-                                assert!(detecting && !last_saved);
-                                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    return Err(Waiting::agent_unavailable("fixture down".into()));
-                                }
-                                detection_result(Ok(Ok(prepared_fixture(&root, &source))))
-                            }));
-                        });
+                    let frame = view.downcast::<gpui_component::Root>().unwrap();
+                    let view = frame
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<MovingWorkspaces>()
+                        .unwrap();
+                    view.update(cx, |view, _| {
+                        let calls = calls.clone();
+                        view.fixture = Some(Arc::new(move |last_saved, detecting| {
+                            assert!(detecting && !last_saved);
+                            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                                return Err(Waiting::agent_unavailable("fixture down".into()));
+                            }
+                            detection_result(Ok(Ok(prepared_fixture(&root, &source))))
+                        }));
+                    });
                 })
                 .unwrap();
         });

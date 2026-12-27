@@ -15,6 +15,8 @@ message RequestAgentUpdateRequest {
   string request_id = 1;
   AgentUpdatePolicy policy = 2;
   bool retry_failed_package = 3;
+  // A Now request with counts may close admission only if they still match.
+  AgentActivity expected_activity = 4;
 }
 
 message CancelAgentUpdateRequest {

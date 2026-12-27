@@ -1993,8 +1993,17 @@ fn cold_live(roots: &Roots, negative: bool) {
             let windows = cx.windows();
             windows.len() == 1
                 && windows[0]
-                    .downcast::<live_catalog_startup::MovingWorkspaces>()
-                    .is_some()
+                    .downcast::<gpui_component::Root>()
+                    .is_some_and(|window| {
+                        window
+                            .update(cx, |root, _, _| {
+                                root.view()
+                                    .clone()
+                                    .downcast::<live_catalog_startup::MovingWorkspaces>()
+                                    .is_ok()
+                            })
+                            .unwrap_or(false)
+                    })
         })
     });
     if negative {

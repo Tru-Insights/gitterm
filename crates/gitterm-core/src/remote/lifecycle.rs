@@ -7,6 +7,10 @@ use tonic::{Code, Status};
 use super::protocol::v6::AgentUpdateError;
 
 pub const PACKAGE_FAILED_BEFORE: &str = "package_failed_before";
+pub const CHECKED_UPDATE: &str = "checked_agent_update_v1";
+pub const UPDATE_ACTIVITY_CHANGED: &str = "update_activity_changed";
+pub const UPDATE_ACTIVITY_CHANGED_MESSAGE: &str =
+    "Open work changed. Choose Update now again to review what will close.";
 
 pub fn fingerprint(mut binary: impl Read) -> io::Result<String> {
     let mut digest = Context::new(&SHA256);

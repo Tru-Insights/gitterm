@@ -5,7 +5,7 @@ use gitterm_core::remote::protocol::v6 as pb;
 use super::{Mode, connection::Command};
 use crate::os_activation::{Installation, Job};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
     Copy(&'static str, String),
     Log(&'static str, String),
@@ -20,13 +20,73 @@ impl Action {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row {
     pub(super) message: String,
     pub(super) detail: Option<String>,
     pub(super) actions: Vec<Action>,
     kind: Kind,
     pub(super) content_actions: ContentActions,
+    pub(super) update_offer: UpdateOffer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct UpdateOffer {
+    pub(super) activity: Option<pb::AgentActivity>,
+    pub(super) checks_activity: bool,
+}
+
+impl UpdateOffer {
+    pub(super) fn requires_confirmation(self) -> bool {
+        self.activity != Some(pb::AgentActivity::default())
+    }
+
+    pub(super) fn question(self) -> String {
+        let Some(activity) = self.activity else {
+            return if self.checks_activity {
+                "The agent hasn’t reported its open work. Updating now may close open terminals and stop workers and other running work.".into()
+            } else {
+                "The agent hasn’t reported its open work. It can install the update when its work finishes.".into()
+            };
+        };
+        if activity == pb::AgentActivity::default() {
+            return "The agent is now idle.".into();
+        }
+        if !self.checks_activity {
+            return format!(
+                "This agent can update after its open work finishes. Open work includes {}.",
+                activity_text(&activity),
+            );
+        }
+        let mut message = String::new();
+        if activity.terminals > 0 {
+            let terminals = count(activity.terminals, "terminal", "terminals");
+            message = format!("Updating now will close {terminals}");
+            if activity.workers > 0 {
+                let workers = count(activity.workers, "worker", "workers");
+                message.push_str(&format!(", including {workers}"));
+            }
+            message.push('.');
+        }
+        let other = pb::AgentActivity {
+            terminals: 0,
+            workers: if activity.terminals == 0 {
+                activity.workers
+            } else {
+                0
+            },
+            ..activity
+        };
+        if other != pb::AgentActivity::default() {
+            let work = activity_text(&other);
+            if message.is_empty() {
+                message = format!("Updating now will stop {work}.");
+            } else {
+                message.push_str(&format!(" It will also stop {work}."));
+            }
+        }
+        message
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +119,7 @@ impl Row {
             actions: Vec::new(),
             kind: Kind::Status,
             content_actions: ContentActions::Unavailable,
+            update_offer: UpdateOffer::default(),
         }
     }
 
@@ -100,7 +161,14 @@ impl Row {
             Kind::Status => self.clone(),
         };
         row.kind = Kind::Status;
+        row.update_offer = UpdateOffer::default();
         Some(row)
+    }
+
+    pub(super) fn update_offer(&self, id: &str) -> Option<UpdateOffer> {
+        self.actions.iter().any(|action| {
+            matches!(action, Action::Run(_, Command::UpdateNow(request)) if request == id)
+        }).then_some(self.update_offer)
     }
 
     pub(super) fn detail(mut self, detail: impl Into<String>) -> Self {
@@ -314,6 +382,11 @@ impl Environment {
                 row
             }
         };
+        if let Some(error) = &health.last_error
+            && error.code == gitterm_core::remote::lifecycle::UPDATE_ACTIVITY_CHANGED
+        {
+            row = row.detail(&error.detail);
+        }
         if health.state() == Ready
             && let Some(status) = &health.remote_access
         {

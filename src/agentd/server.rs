@@ -449,6 +449,7 @@ impl GitTermAgentService {
         #[cfg(target_os = "macos")]
         if self.updater.is_some() {
             capabilities.push(super::update::driver::CAPABILITY.into());
+            capabilities.push(gitterm_core::remote::lifecycle::CHECKED_UPDATE.into());
         }
         #[cfg(target_os = "macos")]
         if self.artifacts.is_some() {

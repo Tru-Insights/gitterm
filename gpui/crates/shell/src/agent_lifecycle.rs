@@ -2,10 +2,14 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, IntoElement as _,
-    ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
+    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
 };
-use gpui_component::{Sizable as _, button::Button};
+use gpui_component::{
+    Sizable as _, WindowExt,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogEntrance,
+};
 use tokio::sync::{OnceCell, mpsc, watch};
 
 #[path = "agent_lifecycle/connection.rs"]
@@ -238,7 +242,6 @@ impl Drop for AgentHealth {
 
 pub(crate) struct HealthPanel {
     health: Entity<AgentHealth>,
-    commands: mpsc::Sender<connection::Command>,
     displayed: Row,
     counter_timer: Option<gpui::Task<()>>,
     _subscription: gpui::Subscription,
@@ -251,7 +254,6 @@ pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<Health
     let health = cx.update_global::<HealthHub, _>(HealthHub::health);
     Some(cx.new(|cx: &mut Context<HealthPanel>| {
         let displayed = health.read(cx).row.clone();
-        let commands = health.read(cx).commands.clone();
         let subscription = cx.observe(&health, move |panel, _, cx| {
             panel.health_changed(settings, cx);
         });
@@ -281,7 +283,6 @@ pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<Health
         });
         HealthPanel {
             health,
-            commands,
             displayed,
             counter_timer: None,
             _subscription: subscription,
@@ -317,7 +318,7 @@ impl HealthPanel {
 
 pub(crate) struct Banner {
     row: Option<Row>,
-    commands: mpsc::Sender<connection::Command>,
+    health: WeakEntity<AgentHealth>,
     _subscription: gpui::Subscription,
 }
 
@@ -326,7 +327,6 @@ impl Banner {
         let health = cx.try_global::<HealthHub>()?.live.clone()?;
         Some(cx.new(|cx: &mut Context<Self>| {
             let row = health.read(cx).row.banner();
-            let commands = health.read(cx).commands.clone();
             let subscription = cx.observe(&health, |banner, health, cx| {
                 let next = health.read(cx).row.banner();
                 if banner.row != next {
@@ -336,7 +336,7 @@ impl Banner {
             });
             Self {
                 row,
-                commands,
+                health: health.downgrade(),
                 _subscription: subscription,
             }
         }))
@@ -348,7 +348,7 @@ impl Render for Banner {
         let Some(row) = self.row.as_ref() else {
             return gpui::Empty.into_any_element();
         };
-        render_row(row, &self.commands, cx).into_any_element()
+        render_row(row, &self.health, cx).into_any_element()
     }
 }
 
@@ -366,11 +366,11 @@ impl Render for HealthPanel {
                     .text_color(rgb(palette.text))
                     .child(status.message())
             }))
-            .child(render_row(&self.displayed, &self.commands, cx))
+            .child(render_row(&self.displayed, &self.health.downgrade(), cx))
     }
 }
 
-fn render_row(row: &Row, commands: &mpsc::Sender<connection::Command>, cx: &App) -> gpui::Div {
+fn render_row(row: &Row, health: &WeakEntity<AgentHealth>, cx: &App) -> gpui::Div {
     let palette = crate::theme::Palette::current(cx);
     div()
         .flex()
@@ -389,20 +389,97 @@ fn render_row(row: &Row, commands: &mpsc::Sender<connection::Command>, cx: &App)
                 .gap(px(6.))
                 .children(row.actions.iter().cloned().map(|action| {
                     let label = action.label();
-                    let commands = commands.clone();
-                    Button::new(label).small().label(label).on_click(
-                        move |_, _, cx| match &action {
+                    let health = health.clone();
+                    Button::new(label)
+                        .small()
+                        .label(label)
+                        .debug_selector(move || label.into())
+                        .on_click(move |_, window, cx| match &action {
                             Action::Copy(_, text) => {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
                             }
                             Action::Log(_, url) => cx.open_url(url),
-                            Action::Run(_, request) => {
-                                let _ = commands.try_send(request.clone());
+                            Action::Run(_, connection::Command::UpdateNow(id)) => {
+                                request_update_now(&health, id, None, window, cx);
                             }
-                        },
-                    )
+                            Action::Run(_, request) => {
+                                if let Some(health) = health.upgrade() {
+                                    let _ = health.read(cx).commands.try_send(request.clone());
+                                }
+                            }
+                        })
                 }))
         }))
+}
+
+fn request_update_now(
+    health: &WeakEntity<AgentHealth>,
+    id: &str,
+    confirmed: Option<row::UpdateOffer>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(entity) = health.upgrade() else {
+        return;
+    };
+    let Some(offer) = entity.read(cx).row.update_offer(id) else {
+        return;
+    };
+    if confirmed.map_or_else(|| !offer.requires_confirmation(), |shown| shown == offer) {
+        let _ = entity
+            .read(cx)
+            .commands
+            .try_send(connection::Command::ConfirmUpdateNow(id.into(), offer));
+        return;
+    }
+    confirm_update_now(health.clone(), id.into(), offer, window, cx);
+}
+
+fn confirm_update_now(
+    health: WeakEntity<AgentHealth>,
+    id: String,
+    offer: row::UpdateOffer,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let health = health.clone();
+        let id = id.clone();
+        let action = if offer.checks_activity {
+            "Update now"
+        } else {
+            "Update when idle"
+        };
+        dialog
+            .entrance(DialogEntrance::None)
+            .title("Update the GitTerm agent?")
+            .w(px(420.))
+            .centered()
+            .close_button(false)
+            .child(div().text_size(px(13.)).child(offer.question()))
+            .footer(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("cancel-update-now")
+                            .debug_selector(|| "cancel-update-now".into())
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("confirm-update-now")
+                            .debug_selector(|| "confirm-update-now".into())
+                            .danger()
+                            .label(action)
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                request_update_now(&health, &id, Some(offer), window, cx);
+                            }),
+                    ),
+            )
+    });
 }
 
 #[cfg(test)]

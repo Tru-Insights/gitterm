@@ -652,6 +652,7 @@ async fn waiting_update_activates_after_work_ends_without_a_desktop() {
             request_id: "rehearsal-when-idle".into(),
             policy: AgentUpdatePolicy::WhenIdle.into(),
             retry_failed_package: false,
+            expected_activity: None,
         }))
         .await
         .unwrap()
@@ -665,6 +666,30 @@ async fn waiting_update_activates_after_work_ends_without_a_desktop() {
         Receipt::read(&fixture.paths().root).unwrap().unwrap().state,
         UpdateState::UpdatePending
     );
+    lifecycle
+        .request_update(owner(RequestAgentUpdateRequest {
+            request_id: pending.request_id.clone(),
+            policy: AgentUpdatePolicy::Now.into(),
+            retry_failed_package: false,
+            expected_activity: Some(Default::default()),
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = Receipt::read(&fixture.paths().root).unwrap().unwrap();
+            if current.last_error.as_ref().is_some_and(|error| {
+                error.code == gitterm_core::remote::lifecycle::UPDATE_ACTIVITY_CHANGED
+            }) {
+                assert_eq!(current.state, UpdateState::UpdatePending);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the agent refused to close a terminal that was absent from the approved report");
+    assert_eq!(scratch_pid(&fixture.scratch), running);
     eprintln!("Update stayed pending with one live terminal.");
     assert!(
         terminal

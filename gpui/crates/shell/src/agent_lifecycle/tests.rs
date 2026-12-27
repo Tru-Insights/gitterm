@@ -428,3 +428,155 @@ fn render_preview_panels_offscreen() {
         }
     }
 }
+
+fn update_now_row(activity: Option<pb::AgentActivity>) -> Row {
+    let mut row = environment().health(
+        Mode::Live,
+        &pb::AgentHealth {
+            state: pb::LifecycleState::UpdatePending.into(),
+            pending_update: Some(pb::AgentUpdateReceipt {
+                request_id: "fixture-update".into(),
+                to_version: "6.0.0+2.fixture".into(),
+                blocked_by: vec!["terminals".into(), "workers".into()],
+                ..Default::default()
+            }),
+            activity,
+            ..Default::default()
+        },
+    );
+    row.update_offer = row::UpdateOffer {
+        activity,
+        checks_activity: true,
+    };
+    row
+}
+
+#[gpui::test]
+fn update_now_checks_the_current_activity_and_cancel_sends_nothing(cx: &mut gpui::TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (commands, mut requests) = mpsc::channel(1);
+    let initial = pb::AgentActivity {
+        terminals: 3,
+        workers: 1,
+        ..Default::default()
+    };
+    let health = cx.update(|cx| {
+        gpui_component::init(cx);
+        let health = HealthFixture::install(&runtime, cx);
+        health.0.update(cx, |health, _| health.commands = commands);
+        health.change(update_now_row(Some(initial)), cx);
+        health
+    });
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let panel = health_panel(cx, true).unwrap();
+        gpui_component::Root::new(panel, window, cx)
+    });
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |cx: &mut gpui::VisualTestContext, name| {
+        draw(cx);
+        let bounds = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw(cx);
+    };
+    click(cx, "Update now");
+    assert!(requests.try_recv().is_err());
+    click(cx, "cancel-update-now");
+    assert!(requests.try_recv().is_err());
+    assert!(cx.debug_bounds("confirm-update-now").is_none());
+
+    click(cx, "Update now");
+    let latest = pb::AgentActivity {
+        terminals: 4,
+        ..initial
+    };
+    cx.update(|_, cx| health.change(update_now_row(Some(latest)), cx));
+    click(cx, "confirm-update-now");
+    assert!(requests.try_recv().is_err());
+    click(cx, "confirm-update-now");
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        connection::Command::ConfirmUpdateNow(
+            "fixture-update".into(),
+            update_now_row(Some(latest)).update_offer
+        ),
+    );
+
+    cx.update(|_, cx| health.change(update_now_row(None), cx));
+    click(cx, "Update now");
+    assert!(requests.try_recv().is_err());
+    click(cx, "confirm-update-now");
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        connection::Command::ConfirmUpdateNow(
+            "fixture-update".into(),
+            update_now_row(None).update_offer
+        ),
+    );
+
+    let idle = update_now_row(Some(pb::AgentActivity::default()));
+    cx.update(|_, cx| health.change(idle.clone(), cx));
+    click(cx, "Update now");
+    assert!(cx.debug_bounds("confirm-update-now").is_none());
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        connection::Command::ConfirmUpdateNow("fixture-update".into(), idle.update_offer),
+    );
+}
+
+#[test]
+#[ignore = "renders the Update now confirmation offscreen"]
+fn render_update_confirmation_offscreen() {
+    use gpui::{HeadlessAppContext, size};
+
+    let output = PathBuf::from(std::env::var_os("GITTERM_LIFECYCLE_RENDER_DIR").unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_apple::AppleTextSystem::new()),
+        Arc::new(()),
+        || {
+            Ok(Some(Box::new(
+                gpui_apple::metal_renderer::MetalHeadlessRenderer::new()?,
+            )))
+        },
+    );
+    cx.update(gpui_component::init);
+    let health = cx.update(|cx| HealthFixture::install(&runtime, cx));
+    let busy = Some(pb::AgentActivity {
+        terminals: 3,
+        workers: 1,
+        ..Default::default()
+    });
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        cx.update(|cx| crate::theme::apply(dark, None, cx));
+        for (state, activity) in [("busy", busy), ("unknown", None)] {
+            cx.update(|cx| health.change(update_now_row(activity), cx));
+            let window = cx
+                .open_window(size(px(620.), px(300.)), |window, cx| {
+                    let panel = health_panel(cx, true).unwrap();
+                    cx.new(|cx| gpui_component::Root::new(panel, window, cx))
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                request_update_now(&health.0.downgrade(), "fixture-update", None, window, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(output.join(format!("{theme}-{state}.png")))
+                .unwrap();
+            cx.update_window(window.into(), |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    }
+}
