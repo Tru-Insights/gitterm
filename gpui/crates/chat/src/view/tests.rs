@@ -1696,6 +1696,7 @@ fn image_paste_suppresses_text_adds_thumbnail_sends_payload_and_remove_restores_
     assert!(
         matches!(&intents.borrow()[0], ChatIntent::Send { text, images } if text.is_empty() && images.len() == 1 && images[0].media_type == "image/png")
     );
+    assert!(cx.debug_bounds("remove-pending-image").is_none());
     let remove = cx
         .debug_bounds("remove-image-0")
         .expect("thumbnail remove control");
@@ -1774,6 +1775,7 @@ fn removing_an_image_during_preparation_keeps_it_out_of_send(cx: &mut TestAppCon
     chat.update_in(cx, |view, window, cx| view.send(window, cx));
     assert!(intents.borrow().is_empty());
     draw(cx);
+    assert!(cx.debug_bounds("remove-image-0").is_none());
     let remove = cx
         .debug_bounds("remove-pending-image")
         .expect("remove the preparing image");

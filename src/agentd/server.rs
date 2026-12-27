@@ -2116,6 +2116,8 @@ impl GitTermAgent for GitTermAgentService {
                 self.check_workspace_request(&request)?;
             }
         }
+        let document_read =
+            self.is_content_owner(&request) && content::is_document_read(request.get_ref());
         let request = request.into_inner();
         let workspace_read = !request.workspace_uid.is_empty();
         let if_signature = request.if_signature;
@@ -2128,6 +2130,8 @@ impl GitTermAgent for GitTermAgentService {
         };
         let read_limit = match request.max_bytes {
             0 => limit,
+            // The dedicated Plans Viewer has always read the full Markdown document.
+            max_bytes if document_read => max_bytes,
             max_bytes => max_bytes.min(limit),
         };
         let service = self.clone();
@@ -2194,6 +2198,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ListProviderConfigRequest>,
     ) -> Result<Response<ListProviderConfigResponse>, Status> {
+        if !self.is_content_owner(&request) {
+            return Err(Status::permission_denied("local owner required"));
+        }
         #[cfg(target_os = "macos")]
         {
             let service = self.clone();
@@ -2461,21 +2468,17 @@ impl GitTermAgent for GitTermAgentService {
         if !content_owner {
             request.placement = None;
         }
+        let ensure_workspace_docs =
+            request.ensure_workspace_docs && content_owner && catalog_workspace;
         validate_terminal_placement(request.placement.as_ref())?;
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
-        }
-        if request.ensure_workspace_docs && (!content_owner || !catalog_workspace) {
-            return Err(Status::permission_denied(
-                "local catalog workspace required to create docs",
-            ));
         }
         let path_workspace = Path::new(&request.workspace_id).is_absolute();
         if path_workspace || catalog_workspace {
             let service = self.clone();
             let workspace_id = request.workspace_id.clone();
             let cwd = request.cwd;
-            let ensure_workspace_docs = request.ensure_workspace_docs;
             request.cwd = tokio::task::spawn_blocking(move || {
                 if path_workspace && !catalog_workspace {
                     return service

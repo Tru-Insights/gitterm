@@ -175,7 +175,8 @@ impl Document {
         look: TextLook,
     ) -> Result<Self, String> {
         use gitterm_core::content::{
-            FileVersionSignature, is_image_file, source::SourceFileContent,
+            FileLoadSnapshot, FileVersionSignature, MAX_FULL_TEXT_LOAD_BYTES,
+            apply_large_text_preview, is_image_file, source::SourceFileContent,
         };
         let signature = file.signature.as_ref().and_then(|signature| {
             let seconds = u128::try_from(signature.mtime_seconds).ok()?;
@@ -187,9 +188,30 @@ impl Document {
         });
         if local && is_image_file(path) {
             if file.truncated {
-                return Err("This image exceeds the 64 MiB preview limit.".into());
+                use gitterm_core::{
+                    content::MAX_IMAGE_PREVIEW_BYTES, remote::content::UPDATE_AGENT,
+                };
+                return Err(if file.total_size > MAX_IMAGE_PREVIEW_BYTES {
+                    "This image exceeds the 64 MiB preview limit."
+                } else {
+                    UPDATE_AGENT
+                }
+                .into());
             }
             return Ok(Self::image(path, &file.bytes, dark, signature));
+        }
+        if local && !actions::is_rendered(path) && file.total_size > MAX_FULL_TEXT_LOAD_BYTES {
+            let mut load = FileLoadSnapshot {
+                tab_id: 0,
+                path: path.to_owned(),
+                file_signature: signature,
+                file_content: String::new(),
+                image_path: None,
+                webview_content: None,
+                file_preview_notice: None,
+            };
+            apply_large_text_preview(&mut load, &file.bytes, file.total_size);
+            return Self::text_load(path, load, dark, look);
         }
         if local
             && std::str::from_utf8(&file.bytes)

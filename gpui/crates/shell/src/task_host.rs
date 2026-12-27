@@ -799,6 +799,10 @@ impl TaskHostOwner {
         if let Some(runtime) = self.runtime.take() {
             let lock = self.lock.take();
             let reply = self.reap_reply.take();
+            let instance_dir = self.process_root().join(format!(
+                "instance-{}",
+                self.host.services().task_mcp().instance_id()
+            ));
             let reap = move || {
                 // Retain standalone host ownership until every shutdown phase
                 // completes. Production also has the shell's outer lock guard.
@@ -816,6 +820,15 @@ impl TaskHostOwner {
                             )
                             .context("close unpublished terminal before shutdown")?
                             .map_err(anyhow::Error::msg)?;
+                    }
+                    match std::fs::remove_dir_all(&instance_dir) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error).with_context(|| {
+                                format!("remove instance {}", instance_dir.display())
+                            });
+                        }
                     }
                     Ok(())
                 })();

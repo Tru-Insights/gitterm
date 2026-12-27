@@ -1208,6 +1208,11 @@ impl Shell {
                 self.remote.host_health = None;
                 self.remote.host_health_device = None;
                 self.remote.mirrors.disconnect_all();
+                self.owner.update(cx, |owner, _| {
+                    for (_, content) in owner.remote_content.drain() {
+                        content.disconnect();
+                    }
+                });
                 let mut changed = false;
                 for remote in &self.remote.remotes {
                     let connection = self
@@ -1283,6 +1288,13 @@ impl Shell {
         let active = self.active_machine(cx);
         let mut active_changed = false;
         let mut find_hosts = Vec::new();
+        if event.as_ref().is_none_or(|event| event.reset) {
+            self.owner.update(cx, |owner, _| {
+                for (_, content) in owner.remote_content.drain() {
+                    content.disconnect();
+                }
+            });
+        }
         if event
             .as_ref()
             .is_none_or(|event| event.snapshot || event.reset)
@@ -1297,6 +1309,11 @@ impl Shell {
                 {
                     *connection = Connection::Unreachable;
                     self.remote.mirrors.host_disconnected(id);
+                    self.owner.update(cx, |owner, _| {
+                        if let Some(content) = owner.remote_content.remove(id) {
+                            content.disconnect();
+                        }
+                    });
                     active_changed |= active.as_ref() == Some(id);
                     find_hosts.push(id.clone());
                     changed = true;
@@ -1318,7 +1335,16 @@ impl Shell {
                         self.remote.connections.get(&id),
                         Some(Connection::Connected { .. })
                     );
+                    let changed = self.remote.connections.get(&id) != Some(&connection);
                     self.owner.update(cx, |owner, cx| {
+                        if changed || !owner.remote_content.contains_key(&id) {
+                            let content = crate::content::client::RemoteContent::new(capabilities);
+                            if let Some(old) =
+                                owner.remote_content.insert(id.clone(), Arc::new(content))
+                            {
+                                old.disconnect();
+                            }
+                        }
                         owner.notification_agent_version(
                             Some(id.clone()),
                             row.agent_version,
@@ -1332,6 +1358,11 @@ impl Shell {
                 if self.remote.connections.get(&id) != Some(&connection) {
                     if !matches!(connection, Connection::Connected { .. }) {
                         self.remote.mirrors.host_disconnected(&id);
+                        self.owner.update(cx, |owner, _| {
+                            if let Some(content) = owner.remote_content.remove(&id) {
+                                content.disconnect();
+                            }
+                        });
                     }
                     active_changed |= active.as_ref() == Some(&id);
                     find_hosts.push(id.clone());

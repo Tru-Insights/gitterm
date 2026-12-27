@@ -24,7 +24,7 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
         fs::write(work.join("note.txt"), "read through Preview").unwrap();
         fs::write(
             work.join(".plans/example.md"),
-            "# Agent plan\n\nPlan contents",
+            format!("# Agent plan\n\n{}\nEnd of plan", "x".repeat(2_100_000)),
         )
         .unwrap();
         fs::write(work.join("folder/child.txt"), "listed through Preview").unwrap();
@@ -187,6 +187,17 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
             agent.documents(UID.into()).await.unwrap().plans[0].title,
             "Agent plan"
         );
+        let plans = work.join(".plans");
+        let plan = Target::new(
+            UID.into(),
+            "plans".into(),
+            &plans,
+            &plans.join("example.md"),
+        )
+        .unwrap();
+        let plan = agent.read_document(plan).await.unwrap();
+        assert!(!plan.truncated && plan.bytes.ends_with(b"End of plan"));
+
         let guidelines_path = gitterm_core::guidelines::guidelines_path(&source);
         let guidelines =
             Target::new(UID.into(), "guidelines".into(), &source, &guidelines_path).unwrap();
@@ -375,6 +386,8 @@ async fn remote_without_content_v1_reads_legacy_shape() {
             root: "/fixture".into(),
         },
         client: std::sync::Arc::new(crate::remote_client::AgentClient::default()),
+        content: None,
+        task_checkout: None,
     };
     let file = read_remote(
         &source,
@@ -634,4 +647,386 @@ fn terminal_logs_open_through_checkout_agent() {
         assert_eq!(url.host_str(), Some("127.0.0.1"));
         assert!(url.port().is_some());
     });
+}
+
+#[derive(Clone, Default)]
+struct ContentPeer<const SERVICE: u8 = 0> {
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+mod content_peer {
+    use super::*;
+    use std::{
+        convert::Infallible,
+        future::{Ready, ready},
+        task::{Context, Poll},
+    };
+    use tonic::{
+        Request, Response,
+        body::BoxBody,
+        codegen::{BoxFuture, Service, http},
+        server::{Grpc, NamedService, ServerStreamingService, UnaryService},
+    };
+
+    impl NamedService for ContentPeer<0> {
+        const NAME: &'static str = pb::git_term_agent_server::SERVICE_NAME;
+    }
+
+    impl NamedService for ContentPeer<1> {
+        const NAME: &'static str = pb::workspace_catalog_server::SERVICE_NAME;
+    }
+
+    impl NamedService for ContentPeer<2> {
+        const NAME: &'static str = pb::artifacts_server::SERVICE_NAME;
+    }
+
+    impl<const SERVICE: u8> Service<http::Request<BoxBody>> for ContentPeer<SERVICE> {
+        type Response = http::Response<BoxBody>;
+        type Error = Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<BoxBody>) -> Self::Future {
+            let service = self.clone();
+            Box::pin(async move {
+                let method = request.uri().path().rsplit('/').next().unwrap();
+                service.requests.lock().unwrap().push(method.into());
+                Ok(match method {
+                    "Handshake" => {
+                        Grpc::new(tonic::codec::ProstCodec::<
+                            pb::HandshakeResponse,
+                            pb::HandshakeRequest,
+                        >::default())
+                        .unary(service, request)
+                        .await
+                    }
+                    "ReadFile" => {
+                        Grpc::new(tonic::codec::ProstCodec::default())
+                            .server_streaming(service, request)
+                            .await
+                    }
+                    "ListHostRows" => {
+                        Grpc::new(tonic::codec::ProstCodec::<
+                            pb::CatalogHostRows,
+                            pb::CatalogHostRowsRequest,
+                        >::default())
+                        .unary(service, request)
+                        .await
+                    }
+                    "ResolveCheckout" => {
+                        Grpc::new(tonic::codec::ProstCodec::<
+                            pb::CatalogAdmission,
+                            pb::CatalogResolveCheckoutRequest,
+                        >::default())
+                        .unary(service, request)
+                        .await
+                    }
+                    "PrepareImage" => {
+                        Grpc::new(tonic::codec::ProstCodec::<
+                            pb::PrepareImageResponse,
+                            pb::PrepareImageRequest,
+                        >::default())
+                        .apply_max_message_size_config(Some(31 * 1024 * 1024), None)
+                        .unary(service, request)
+                        .await
+                    }
+                    other => panic!("unexpected content RPC {other}"),
+                })
+            })
+        }
+    }
+
+    impl<const SERVICE: u8> UnaryService<pb::HandshakeRequest> for ContentPeer<SERVICE> {
+        type Response = pb::HandshakeResponse;
+        type Future = Ready<Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, _: Request<pb::HandshakeRequest>) -> Self::Future {
+            ready(Ok(Response::new(pb::HandshakeResponse {
+                capabilities: vec![content::CAPABILITY.into()],
+                ..Default::default()
+            })))
+        }
+    }
+
+    impl<const SERVICE: u8> UnaryService<pb::CatalogHostRowsRequest> for ContentPeer<SERVICE> {
+        type Response = pb::CatalogHostRows;
+        type Future = Ready<Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, _: Request<pb::CatalogHostRowsRequest>) -> Self::Future {
+            ready(Ok(Response::new(pb::CatalogHostRows {
+                catalog_id: "catalog".into(),
+                rows: vec![pb::CatalogHostWorkspace {
+                    workspace_uid: UID.into(),
+                    root: "/fixture".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })))
+        }
+    }
+
+    impl<const SERVICE: u8> UnaryService<pb::CatalogResolveCheckoutRequest> for ContentPeer<SERVICE> {
+        type Response = pb::CatalogAdmission;
+        type Future = Ready<Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, request: Request<pb::CatalogResolveCheckoutRequest>) -> Self::Future {
+            let request = request.into_inner();
+            assert_eq!(
+                (request.catalog_id.as_str(), request.cwd.as_str()),
+                ("catalog", "/fixture")
+            );
+            ready(Ok(Response::new(pb::CatalogAdmission {
+                workspace_uid: UID.into(),
+                ..Default::default()
+            })))
+        }
+    }
+
+    impl<const SERVICE: u8> UnaryService<pb::PrepareImageRequest> for ContentPeer<SERVICE> {
+        type Response = pb::PrepareImageResponse;
+        type Future = Ready<Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, request: Request<pb::PrepareImageRequest>) -> Self::Future {
+            let request = request.into_inner();
+            assert_eq!(request.media_type, "image/png");
+            assert_eq!(request.bytes[2], 2);
+            assert_eq!(request.bytes.len(), 18 + 4 * 2048 * 3839);
+            ready(Ok(Response::new(pb::PrepareImageResponse {
+                media_type: "image/png".into(),
+                data: "image from unary".into(),
+            })))
+        }
+    }
+
+    impl<const SERVICE: u8> ServerStreamingService<pb::ReadFileRequest> for ContentPeer<SERVICE> {
+        type Response = pb::ReadFileChunk;
+        type ResponseStream = std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<Self::Response, Status>> + Send>,
+        >;
+        type Future = Ready<Result<Response<Self::ResponseStream>, Status>>;
+
+        fn call(&mut self, request: Request<pb::ReadFileRequest>) -> Self::Future {
+            use tokio_stream::StreamExt as _;
+            assert_eq!(
+                request
+                    .metadata()
+                    .get(gitterm_core::remote::metadata::STAGE8_CAPABILITY)
+                    .unwrap(),
+                "v1",
+            );
+            let request = request.into_inner();
+            assert_eq!(request.workspace_uid, UID);
+            assert!(request.path.is_empty());
+            let mut data = b"example".to_vec();
+            let stalls = request.relative_path == "endless.txt";
+            if stalls {
+                assert_eq!(request.max_bytes, 4);
+                data = b"0123456789".to_vec();
+            } else {
+                assert_eq!(request.relative_path, "example.txt");
+                assert_eq!(request.root_id, "task:remote-task");
+            }
+            let chunk = Ok(pb::ReadFileChunk {
+                total_size: data.len() as u64,
+                data,
+                ..Default::default()
+            });
+            let stream = tokio_stream::iter([chunk]);
+            let stream: Self::ResponseStream = if stalls {
+                Box::pin(stream.chain(tokio_stream::pending()))
+            } else {
+                Box::pin(stream)
+            };
+            ready(Ok(Response::new(stream)))
+        }
+    }
+}
+
+async fn content_peer() -> (
+    tempfile::TempDir,
+    crate::find_sidebar::agent::Job<Result<(), tonic::transport::Error>>,
+    RemoteSource,
+    Arc<Mutex<Vec<String>>>,
+) {
+    use gitterm_core::remote::config::{RemoteAgentAuthConfig, RemoteAgentConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = temp.path().canonicalize().unwrap().join("token");
+    fs::write(&token, "disposable-content-peer").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let job = crate::find_sidebar::agent::Job(tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(ContentPeer::<0> {
+                requests: requests.clone(),
+            })
+            .add_service(ContentPeer::<1> {
+                requests: requests.clone(),
+            })
+            .add_service(ContentPeer::<2> {
+                requests: requests.clone(),
+            })
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    ));
+    let source = RemoteSource {
+        spec: crate::remote_client::source::Spec {
+            remote: RemoteAgentConfig {
+                id: "content-peer".into(),
+                name: "Content peer".into(),
+                endpoint,
+                auth: RemoteAgentAuthConfig::Token {
+                    token_ref: format!("file:{}", token.display()),
+                },
+                shell_command: None,
+                session_commands: Default::default(),
+            },
+            workspace_id: "/fixture".into(),
+            root: "/fixture".into(),
+        },
+        client: Arc::new(crate::remote_client::AgentClient::default()),
+        content: Some(Arc::new(RemoteContent::new(&[content::CAPABILITY.into()]))),
+        task_checkout: Some(("remote-task".into(), "/worktrees/checkout".into())),
+    };
+    (temp, job, source, requests)
+}
+
+#[tokio::test]
+async fn remote_task_checkout_resolves_once_until_catalog_or_connection_changes() {
+    let (_temp, _job, source, requests) = content_peer().await;
+    let connection = source.content.as_ref().unwrap();
+    connection.catalog_changed(true);
+    let path = Path::new("/worktrees/checkout/example.txt");
+    for _ in 0..2 {
+        let result = read_remote(&source, path, None).await.unwrap();
+        assert_eq!(result.bytes, b"example");
+    }
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        ["ListHostRows", "ResolveCheckout", "ReadFile", "ReadFile"],
+    );
+    connection.catalog_changed(true);
+    read_remote(&source, path, None).await.unwrap();
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        ["ListHostRows", "ResolveCheckout", "ReadFile"],
+    );
+    connection.disconnect();
+    let reread = read_remote(&source, path, None).await.unwrap();
+    assert_eq!(reread.bytes, b"example");
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        ["Handshake", "ListHostRows", "ResolveCheckout", "ReadFile"],
+    );
+}
+
+#[tokio::test]
+async fn file_read_completes_at_the_client_limit_even_if_the_host_stalls() {
+    let (_temp, _job, source, _) = content_peer().await;
+    let mut client = remote_agent(&source)
+        .await
+        .unwrap()
+        .content(false)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.read(pb::ReadFileRequest {
+            workspace_uid: UID.into(),
+            root_id: "workspace".into(),
+            relative_path: "endless.txt".into(),
+            max_bytes: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.bytes, b"0123");
+    assert!(result.truncated);
+}
+
+#[tokio::test]
+async fn artifacts_only_host_accepts_unary_images_through_30_mib() {
+    let (_temp, _job, source, requests) = content_peer().await;
+    let agent = Agent {
+        backend: source.client.backend(&source.spec.remote).unwrap(),
+        capabilities: vec!["artifacts_v1".into()].into(),
+    };
+    let raster = |height| {
+        let frame = image::Frame::new(image::RgbaImage::new(2048, height));
+        gitterm_gpui_chat::ImageRaster::from_decoded(
+            "image/png",
+            Arc::new(gpui::RenderImage::new([frame])),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        agent.prepare_image(raster(3839)).await.unwrap().data,
+        "image from unary"
+    );
+    assert_eq!(
+        agent.prepare_image(raster(3840)).await.unwrap_err(),
+        content::UPDATE_AGENT
+    );
+    assert_eq!(*requests.lock().unwrap(), ["PrepareImage"]);
+}
+
+#[test]
+fn a_truncated_local_image_distinguishes_an_old_agent_from_an_oversized_image() {
+    use super::super::{Document, TextLook};
+    let image_error = |total_size| {
+        Document::from_agent(
+            Path::new("photo.png"),
+            FileBytes {
+                bytes: vec![],
+                total_size,
+                truncated: true,
+                signature: None,
+                unchanged: false,
+            },
+            true,
+            true,
+            TextLook::standard(true),
+        )
+        .err()
+        .unwrap()
+    };
+    assert_eq!(image_error(MAX_IMAGE_PREVIEW_BYTES), content::UPDATE_AGENT);
+    assert_eq!(
+        image_error(MAX_IMAGE_PREVIEW_BYTES + 1),
+        "This image exceeds the 64 MiB preview limit."
+    );
+}
+
+#[test]
+fn large_local_text_keeps_the_pre_cutover_lossy_preview() {
+    use super::super::{Document, TextLook};
+    let root = tempfile::tempdir().unwrap();
+    let path = Path::new("large.txt");
+    let mut bytes = vec![b'x'; MAX_FULL_TEXT_LOAD_BYTES as usize + 1];
+    bytes[5] = 0xff;
+    fs::write(root.path().join(path), &bytes).unwrap();
+    let original = Document::local_file(root.path(), path, true).unwrap();
+    let total_size = bytes.len() as u64;
+    bytes.truncate(MAX_FULL_TEXT_LOAD_BYTES as usize);
+    let loaded = Document::from_agent(
+        path,
+        FileBytes {
+            bytes,
+            total_size,
+            truncated: true,
+            signature: None,
+            unchanged: false,
+        },
+        true,
+        true,
+        TextLook::standard(true),
+    )
+    .unwrap();
+    assert_eq!(loaded.text, original.text);
+    assert_eq!(loaded.html(), original.html());
 }

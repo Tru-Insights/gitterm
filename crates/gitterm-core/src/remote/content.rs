@@ -59,6 +59,11 @@ impl ContentClient {
     }
 
     pub async fn read(&mut self, input: pb::ReadFileRequest) -> Result<FileBytes, Status> {
+        // Zero leaves the cap to the host.
+        let limit = match input.max_bytes {
+            0 => usize::MAX,
+            cap => usize::try_from(cap).unwrap_or(usize::MAX),
+        };
         let request = self.request(input)?;
         let mut stream = self.client.read_file(request).await?.into_inner();
         let mut bytes = Vec::new();
@@ -68,12 +73,18 @@ impl ContentClient {
         let mut unchanged = false;
         while let Some(chunk) = stream.message().await? {
             total_size = chunk.total_size;
-            truncated = chunk.truncated;
+            truncated |= chunk.truncated;
             if signature.is_none() && self.workspace_shape {
                 signature = chunk.signature;
             }
             unchanged |= self.workspace_shape && chunk.unchanged;
-            bytes.extend(chunk.data);
+            let remaining = limit - bytes.len();
+            let received = chunk.data.len();
+            bytes.extend_from_slice(&chunk.data[..received.min(remaining)]);
+            if bytes.len() == limit {
+                truncated |= received > remaining || total_size > bytes.len() as u64;
+                break;
+            }
         }
         Ok(FileBytes {
             bytes,

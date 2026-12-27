@@ -33,6 +33,28 @@ pub struct ImageRaster {
 }
 
 impl ImageRaster {
+    pub fn from_decoded(
+        media_type: &'static str,
+        decoded: Arc<gpui::RenderImage>,
+    ) -> Result<Self, String> {
+        let size = decoded.size(0);
+        let width = u16::try_from(size.width.0).map_err(|_| "Image is too wide to prepare")?;
+        let height = u16::try_from(size.height.0).map_err(|_| "Image is too tall to prepare")?;
+        if decoded.as_bytes(0).is_none() || width == 0 || height == 0 {
+            return Err("Image has no decoded pixels".into());
+        }
+        let mut header = [0; 18];
+        header[2] = 2;
+        header[12..14].copy_from_slice(&width.to_le_bytes());
+        header[14..16].copy_from_slice(&height.to_le_bytes());
+        header[16..18].copy_from_slice(&[32, 0x28]);
+        Ok(Self {
+            media_type,
+            header,
+            image: decoded,
+        })
+    }
+
     pub fn pixels(&self) -> &[u8] {
         self.image.as_bytes(0).expect("decoded raster has a frame")
     }
@@ -187,26 +209,11 @@ fn rasterize(source: Source, renderer: gpui::SvgRenderer) -> Result<ImageRaster,
     let decoded = image
         .to_image_data(renderer)
         .map_err(|e| format!("Decode attached image: {e}"))?;
-    let size = decoded.size(0);
-    let width = u16::try_from(size.width.0).map_err(|_| "Image is too wide to prepare")?;
-    let height = u16::try_from(size.height.0).map_err(|_| "Image is too tall to prepare")?;
-    if decoded.as_bytes(0).is_none() || width == 0 || height == 0 {
-        return Err("Image has no decoded pixels".into());
-    }
-    let mut header = [0; 18];
-    header[2] = 2;
-    header[12..14].copy_from_slice(&width.to_le_bytes());
-    header[14..16].copy_from_slice(&height.to_le_bytes());
-    header[16..18].copy_from_slice(&[32, 0x28]);
     let media_type = match image.format() {
         gpui::ImageFormat::Ico => "image/x-icon",
         format => format.mime_type(),
     };
-    Ok(ImageRaster {
-        media_type,
-        header,
-        image: decoded,
-    })
+    ImageRaster::from_decoded(media_type, decoded)
 }
 
 fn prepared(payload: ImageAttachment, renderer: gpui::SvgRenderer) -> Result<Prepared, String> {

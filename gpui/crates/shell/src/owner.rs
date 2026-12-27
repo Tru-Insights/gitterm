@@ -74,6 +74,8 @@ pub struct WorkspaceOwner {
     file_disconnect: Option<Task<()>>,
     files_workspace: Option<crate::WorkspaceId>,
     pub(crate) source_client: Arc<dyn crate::remote_client::RemoteClient>,
+    pub(crate) remote_content:
+        std::collections::HashMap<String, Arc<crate::content::client::RemoteContent>>,
     pub(crate) reviews: std::collections::HashMap<
         crate::data::WorkspaceId,
         Entity<gitterm_gpui_review::ReviewView>,
@@ -446,6 +448,7 @@ impl WorkspaceOwner {
             source_client: Arc::new(crate::remote_client::AgentClient::for_app(cx)),
             #[cfg(test)]
             source_client: Arc::new(crate::remote_client::Offline),
+            remote_content: Default::default(),
             file_sender,
             error: startup_error,
             workspace_recovery_notice: None,
@@ -1413,6 +1416,13 @@ impl WorkspaceOwner {
                 root: root.clone(),
             },
             client: self.source_client.clone(),
+            content: self.remote_content.get(remote_id).cloned(),
+            task_checkout: self
+                .model
+                .active_sessions
+                .get(&workspace)
+                .and_then(|id| self.model.session_contexts.get(id))
+                .and_then(|context| Some((context.task_id.clone()?, context.task_root.clone()?))),
         }))
     }
     pub(crate) fn terminal_directory_changed(

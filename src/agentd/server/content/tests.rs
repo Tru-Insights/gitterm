@@ -379,6 +379,21 @@ async fn grant_set_reads() {
             }]
         );
     }
+    let service = fixture.service.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut renamed = service.content_workspace(WORKSPACE).unwrap();
+        renamed.name = "Renamed fixture".into();
+        assert_eq!(
+            service
+                .content_directory_grant(&renamed, "task:fixture-task")
+                .err()
+                .unwrap()
+                .code(),
+            Code::PermissionDenied
+        );
+    })
+    .await
+    .unwrap();
     let task_host = fixture.service.task_host().unwrap();
     task_host
         .update_test_task_store(|store| {
@@ -1107,6 +1122,65 @@ async fn legacy_read_socket_and_list_unreadable_directory_keep_their_statuses() 
 }
 
 #[tokio::test]
+async fn terminal_launch_treats_docs_creation_as_best_effort_for_the_local_owner() {
+    use super::super::LegacyContentOwner;
+    use crate::agentd::protocol::v6::{StartSessionRequest, StopSessionRequest};
+    use gitterm_core::remote::catalog::WORKSPACE_UID_SELECTOR;
+
+    let fixture = Fixture::new().await;
+    let path = fixture.source.join("workspaces.json");
+    let mut workspaces: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    workspaces["workspaces"][0]["chats"] = json!(["fixture-chat"]);
+    fs::write(&path, workspaces.to_string()).unwrap();
+    let service = workspace_test_service(
+        GitTermAgentService::new("docs fixture".into()),
+        &fixture.source,
+    )
+    .await;
+    let docs = fixture.workspace.join("docs");
+    for (owner, catalog) in [(false, true), (true, false), (true, true), (true, true)] {
+        if docs.is_dir() {
+            fs::remove_dir(&docs).unwrap();
+            fs::write(&docs, "blocks directory creation").unwrap();
+        }
+        let mut request = catalog_capable(StartSessionRequest {
+            workspace_id: WORKSPACE.into(),
+            cwd: fixture.workspace.to_string_lossy().into_owned(),
+            command: vec!["/bin/sleep".into(), "1".into()],
+            kind: "terminal".into(),
+            cols: 80,
+            rows: 24,
+            ensure_workspace_docs: true,
+            ..Default::default()
+        });
+        if owner {
+            request.extensions_mut().insert(LegacyContentOwner);
+        }
+        if catalog {
+            request
+                .metadata_mut()
+                .insert(WORKSPACE_UID_SELECTOR, "1".parse().unwrap());
+        }
+        let launched = service.start_session(request).await.unwrap().into_inner();
+        service
+            .stop_session(Request::new(StopSessionRequest {
+                session_id: launched.session_id,
+            }))
+            .await
+            .unwrap();
+        if docs.is_file() {
+            assert_eq!(
+                fs::read_to_string(&docs).unwrap(),
+                "blocks directory creation"
+            );
+        } else {
+            assert_eq!(docs.is_dir(), owner && catalog);
+        }
+    }
+}
+
+#[tokio::test]
 async fn content_principal_matrix() {
     use crate::agentd::{
         mcp_credentials::Tokens,
@@ -1194,7 +1268,11 @@ async fn content_principal_matrix() {
             );
             assert_eq!(listing.unwrap().into_inner().entries[0].name, "note.md");
             assert!(documents.is_ok());
-            assert_eq!(config.unwrap().into_inner().entries[0].name, "skill");
+            if token == OWNER {
+                assert_eq!(config.unwrap().into_inner().entries[0].name, "skill");
+            } else {
+                assert_eq!(config.unwrap_err().code(), Code::PermissionDenied);
+            }
         } else {
             assert_eq!(contents.unwrap_err().code(), Code::Unauthenticated);
             assert_eq!(listing.unwrap_err().code(), Code::Unauthenticated);
@@ -1227,6 +1305,13 @@ async fn content_principal_matrix() {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             gitterm_core::guidelines::DEFAULT_GUIDELINES
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        let previous = tempfile::tempdir().unwrap();
+        let previous = gitterm_core::guidelines::ensure_guidelines_file(previous.path()).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            fs::metadata(previous).unwrap().permissions().mode() & 0o777
         );
         fs::write(&path, "Owner's text").unwrap();
         client

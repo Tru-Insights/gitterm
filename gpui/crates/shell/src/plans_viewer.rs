@@ -85,9 +85,9 @@ impl Request {
             let root = self.root();
             let file = root.join(name);
             let target = content::client::Target::new(uid, kind.into(), &root, &file)?;
-            let file = target.read(&agent, &file, None).await?;
+            let file = agent.read_document(target).await?;
             if file.truncated {
-                return Err("This document exceeds the inline preview limit.".into());
+                return Err(gitterm_core::remote::content::UPDATE_AGENT.into());
             }
             let text = String::from_utf8_lossy(&file.bytes);
             Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())

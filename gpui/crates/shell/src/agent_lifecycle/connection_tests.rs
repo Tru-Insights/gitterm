@@ -190,6 +190,73 @@ async fn row(rx: &mut watch::Receiver<Row>, check: impl Fn(&Row) -> bool) {
 }
 
 #[tokio::test]
+async fn preview_health_and_content_share_the_fixture_agent() {
+    const AMBIENT: &str = "GITTERM_TEST_PREVIEW_AMBIENT_AGENT";
+    let Some(ambient_root) = std::env::var_os(AMBIENT).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let ambient = root.path().join("ambient-agent");
+        let desktop = root.path().join("desktop");
+        fs::create_dir(&ambient).unwrap();
+        fs::create_dir(&desktop).unwrap();
+        let test = "local_agent::lifecycle::connection::tests::preview_health_and_content_share_the_fixture_agent";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(AMBIENT, &ambient)
+            .env("GITTERM_V6_AGENT_CONFIG_DIR", &ambient)
+            .env("GITTERM_V6_CONFIG_DIR", &desktop)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let fixture_handshake = Handshake {
+        calls: Arc::default(),
+        version: "6.0.0+2.fixture",
+        lifecycle: false,
+    };
+    let ambient_handshake = Handshake {
+        calls: Arc::default(),
+        version: "6.0.0+1.ambient",
+        lifecycle: false,
+    };
+    let fixture = Fixture::start(root.path(), fixture_handshake.clone(), None).await;
+    let ambient = Fixture::start(&ambient_root, ambient_handshake.clone(), None).await;
+    let transport = Arc::new(OwnerTransport::fixture(root.path().to_owned()));
+    let (_mode, modes) = watch::channel(Mode::Preview);
+    let (_commands, requests) = mpsc::channel(1);
+    let (publish, mut rows) = watch::channel(Row::new("fixture"));
+    let worker = tokio::spawn(run(
+        Arc::default(),
+        transport.clone(),
+        modes,
+        requests,
+        publish,
+    ));
+
+    row(&mut rows, |row| {
+        row.detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("Agent version "))
+    })
+    .await;
+
+    let version = transport.for_preview().await.unwrap().hello.agent_version;
+    worker.abort();
+    let _ = worker.await;
+    fixture.task.abort();
+    ambient.task.abort();
+    assert_eq!(version, fixture_handshake.version);
+    assert_eq!(fixture_handshake.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ambient_handshake.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn idle_lifecycle_does_no_work_and_handshakes_once_with_a_replacement() {
     let root = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));

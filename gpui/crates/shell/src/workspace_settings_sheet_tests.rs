@@ -293,7 +293,49 @@ fn edit_guidelines_opens_viewer_when_agent_admits_file(cx: &mut TestAppContext) 
             agent.state_dir.clone(),
         ));
     });
+    let path = gitterm_core::guidelines::guidelines_path(&f.source);
+    let guidelines = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    click(cx, "pstrip-settings");
+    click(cx, "settings-edit-guidelines");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(40));
+        draw(cx);
+        if cx.read(|cx| {
+            f.shell
+                .read(cx)
+                .settings_sheet
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .notice()
+                .is_some()
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing guidelines notice did not arrive"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.read(|cx| {
+        assert_eq!(
+            f.shell
+                .read(cx)
+                .settings_sheet
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .notice(),
+            Some("Edit guidelines · not available in preview"),
+        )
+    });
+    assert!(!path.exists());
+    std::fs::write(&path, guidelines).unwrap();
     let before = snapshot(&f.source);
+    cx.simulate_keystrokes("escape");
     click(cx, "pstrip-settings");
     click(cx, "settings-edit-guidelines");
     let deadline = Instant::now() + Duration::from_secs(8);

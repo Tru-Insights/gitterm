@@ -9,6 +9,7 @@ use crate::chat::types::MAX_IMAGE_BYTES;
 use tonic::{Request, Status};
 
 pub const ARTIFACT_HTML_LIMIT: usize = 16 * 1024 * 1024;
+pub const IMAGE_UNARY_INPUT_LIMIT: usize = 30 * 1024 * 1024;
 pub const IMAGE_INPUT_LIMIT: u64 = 256 * 1024 * 1024;
 pub const IMAGE_INPUT_CHUNK: usize = 256 * 1024;
 pub const IMAGE_STREAM_CAPABILITY: &str = "image_stream_v1";

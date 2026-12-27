@@ -275,6 +275,54 @@ fn gpui_host_shutdown_resolves_pending_replies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn quitting_cleans_up_live_launch_instructions(cx: &mut TestAppContext) {
+    use gitterm_core::preview::service::ServiceContext;
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let fixture = Fixture::new();
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    let app = cx.new_app();
+    let (config, _) = fixture.config();
+    let services = Arc::new(
+        ServiceContext::production(fixture.roots.root(), "instructions-test")
+            .unwrap()
+            .for_gpui_live(),
+    );
+    let owner = app
+        .update(|cx| {
+            cx.set_global(lifetime.barrier.clone());
+            TaskHostOwner::start_live_for_test(config, lifetime.lock.clone(), services, cx)
+        })
+        .unwrap();
+    let launch_file = app.update(|cx| {
+        owner
+            .read(cx)
+            .launch_instructions(
+                &fixture.iced,
+                gitterm_core::guidelines::InstructionFile::AgentsMd,
+                "fixture",
+                true,
+                cx,
+            )
+            .unwrap()
+            .path
+    });
+    assert!(launch_file.is_file());
+    let instance = launch_file.parent().unwrap();
+    assert!(
+        instance
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("instance-")
+    );
+    app.quit();
+    lifetime.finish().unwrap();
+    assert!(!instance.exists());
+}
+
+#[gpui::test]
 fn shell_lifetime_holds_host_lock_beyond_quit_and_reaper(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();

@@ -32,9 +32,10 @@ use gitterm_core::{
 };
 
 pub(super) const CAPABILITY: &str = "artifacts_v1";
-use gitterm_core::remote::{ARTIFACT_HTML_LIMIT, IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT};
-const IMAGE_LIMIT: usize = 30 * 1024 * 1024;
-pub(in crate::agentd) const MESSAGE_LIMIT: usize = IMAGE_LIMIT + 4096;
+use gitterm_core::remote::{
+    ARTIFACT_HTML_LIMIT, IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT, IMAGE_UNARY_INPUT_LIMIT,
+};
+pub(in crate::agentd) const MESSAGE_LIMIT: usize = IMAGE_UNARY_INPUT_LIMIT + 4096;
 const ARTIFACT_COUNT: usize = 200;
 const ARTIFACT_AGE: Duration = Duration::from_secs(24 * 3600);
 const RECEIPT_COUNT: usize = 256;
@@ -450,7 +451,7 @@ fn write_artifact(
 }
 
 fn image_geometry(input: &PrepareImageRequest) -> RpcResult<(u16, bool)> {
-    if input.bytes.len() > IMAGE_LIMIT {
+    if input.bytes.len() > IMAGE_UNARY_INPUT_LIMIT {
         return Err(Status::invalid_argument("image exceeds 30 MiB"));
     }
     validate_source_image_type(&input.media_type)?;

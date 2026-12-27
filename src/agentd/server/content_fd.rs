@@ -396,7 +396,7 @@ pub(super) fn ensure_guidelines(root: &Root) -> Result<()> {
             fd,
             scratch.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
+            0o666,
         )
     })
     .map_err(io_status)?;

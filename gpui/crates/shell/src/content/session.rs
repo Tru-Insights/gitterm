@@ -146,15 +146,20 @@ impl Shell {
             .or_else(|| saved_tab.as_ref().map(|tab| tab.dir.clone().into()))
             .or_else(|| self.data.terminal_cwd(workspace, cx));
         let task = self.session_task(id, cx);
-        let task_root = task
-            .as_ref()
-            .and_then(|id| {
-                self.task_records(cx)
-                    .into_iter()
-                    .find(|task| &task.task_id == id)
-            })
-            .and_then(|task| task.worktree.path)
-            .filter(|path| path.is_dir());
+        let task_root = task.as_ref().and_then(|id| {
+            if self.owner.read(cx).iced_workspace(workspace).is_some_and(|saved| {
+                matches!(saved.location, Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
+            }) {
+                return saved_tab.as_ref()
+                    .filter(|tab| tab.task_id.as_ref() == Some(id))
+                    .map(|tab| std::path::PathBuf::from(&tab.dir));
+            }
+            self.task_records(cx)
+                .into_iter()
+                .find(|task| &task.task_id == id)
+                .and_then(|task| task.worktree.path)
+                .filter(|path| path.is_dir())
+        });
         if let Some(cwd) = cwd {
             let repo = saved_tab
                 .as_ref()

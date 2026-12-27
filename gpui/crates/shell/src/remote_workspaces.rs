@@ -1093,13 +1093,18 @@ impl Shell {
                     Some(crate::remote_shell::Connection::Connected { .. })
                 )
         };
+        let owner = self.owner.read(cx);
         self.remote.mirrors.catalog_watches.retain(|id, (key, _)| {
-            eligible(id)
+            let keep = eligible(id)
                 && self
                     .remote
                     .remotes
                     .iter()
-                    .any(|remote| matches_worker_key(key, remote, ""))
+                    .any(|remote| matches_worker_key(key, remote, ""));
+            if !keep && let Some(content) = owner.remote_content.get(id) {
+                content.catalog_changed(false);
+            }
+            keep
         });
         self.remote
             .mirrors
@@ -1200,7 +1205,12 @@ impl Shell {
                             return false;
                         }
                         match event {
-                            Event::Unavailable(error) => s.host_catalog_notice(&id, error, cx),
+                            Event::Unavailable(error) => {
+                                if let Some(content) = s.owner.read(cx).remote_content.get(&id) {
+                                    content.catalog_changed(false);
+                                }
+                                s.host_catalog_notice(&id, error, cx);
+                            }
                             event => {
                                 let changed_tab_uids: Vec<_> = match &event {
                                     Event::Snapshot { workspaces, .. } => workspaces,
@@ -1225,6 +1235,12 @@ impl Shell {
                                     Arc::make_mut(rows.as_mut().expect("workspace projection")),
                                 ) {
                                     Ok(changed) => {
+                                        if (snapshot || changed)
+                                            && let Some(content) =
+                                                s.owner.read(cx).remote_content.get(&id)
+                                        {
+                                            content.catalog_changed(true);
+                                        }
                                         let active_tabs_changed = s
                                             .remote
                                             .mirrors
@@ -1268,6 +1284,11 @@ impl Shell {
                                         s.project_mirrors(&id, window, cx);
                                     }
                                     Err(error) => {
+                                        if let Some(content) =
+                                            s.owner.read(cx).remote_content.get(&id)
+                                        {
+                                            content.catalog_changed(false);
+                                        }
                                         s.host_catalog_notice(&id, error.clone(), cx);
                                         rejected = Some(generation);
                                         return restart.send((generation, error)).is_ok();
@@ -6464,6 +6485,8 @@ mod tests {
                 root: "/host/work".into(),
             },
             client: std::sync::Arc::new(Fake::default()),
+            content: None,
+            task_checkout: None,
         };
         let data =
             crate::data::IcedWorkData::read_remote(1, &file.workspaces[i], Some(&source)).unwrap();

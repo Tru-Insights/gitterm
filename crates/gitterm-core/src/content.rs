@@ -331,19 +331,7 @@ pub fn shape_source_file_load(
             format_bytes(total_size)
         ));
     } else if total_size > MAX_FULL_TEXT_LOAD_BYTES {
-        let cut = content.data.len().min(LARGE_TEXT_PREVIEW_BYTES);
-        let text = String::from_utf8_lossy(&content.data[..cut]);
-        snapshot.file_content = text
-            .lines()
-            .take(LARGE_TEXT_PREVIEW_LINES)
-            .collect::<Vec<_>>()
-            .join("\n");
-        snapshot.file_preview_notice = Some(format!(
-            "Large file ({}): showing first {} lines (~{} KB).",
-            format_bytes(total_size),
-            LARGE_TEXT_PREVIEW_LINES,
-            LARGE_TEXT_PREVIEW_BYTES / 1024
-        ));
+        apply_large_text_preview(&mut snapshot, &content.data, total_size);
     } else {
         snapshot.file_content = String::from_utf8_lossy(&content.data).to_string();
         if content.truncated {
@@ -401,13 +389,26 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Apply the same lossy, size- and line-limited text preview as a local file read.
+pub fn apply_large_text_preview(snapshot: &mut FileLoadSnapshot, bytes: &[u8], total_size: u64) {
+    snapshot.file_content = text_preview(bytes, LARGE_TEXT_PREVIEW_BYTES, LARGE_TEXT_PREVIEW_LINES);
+    snapshot.file_preview_notice = Some(format!(
+        "Large file ({}): showing first {} lines (~{} KB).",
+        format_bytes(total_size),
+        LARGE_TEXT_PREVIEW_LINES,
+        LARGE_TEXT_PREVIEW_BYTES / 1024
+    ));
+}
+
 fn read_text_preview(path: &Path, max_bytes: usize, max_lines: usize) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut buf = vec![0u8; max_bytes];
     let bytes_read = file.read(&mut buf)?;
-    buf.truncate(bytes_read);
+    Ok(text_preview(&buf[..bytes_read], max_bytes, max_lines))
+}
 
-    let text = String::from_utf8_lossy(&buf);
+fn text_preview(bytes: &[u8], max_bytes: usize, max_lines: usize) -> String {
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]);
     let mut out = String::new();
     for (idx, line) in text.lines().take(max_lines).enumerate() {
         if idx > 0 {
@@ -416,7 +417,7 @@ fn read_text_preview(path: &Path, max_bytes: usize, max_lines: usize) -> std::io
         out.push_str(line);
     }
 
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

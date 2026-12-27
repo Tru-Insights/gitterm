@@ -38,6 +38,12 @@ type Result<T> = std::result::Result<T, Status>;
 
 pub(super) const CAPABILITY: &str = "content_v1";
 
+pub(super) fn is_document_read(request: &ReadFileRequest) -> bool {
+    !request.workspace_uid.is_empty()
+        && matches!(request.root_id.as_str(), "plans" | "docs")
+        && gitterm_core::plans::is_safe_relative_md_path(&request.relative_path)
+}
+
 fn grant_denied() -> Status {
     Status::permission_denied("content root is outside this workspace's grants")
 }
@@ -563,7 +569,7 @@ pub(super) fn stream_content(
     let mut remaining = read_limit;
     let mut buffer = vec![0; READ_FILE_CHUNK_BYTES];
     while remaining > 0 && !tx.is_closed() {
-        let want = buffer.len().min(remaining as usize);
+        let want = remaining.min(buffer.len() as u64) as usize;
         match file.read(&mut buffer[..want]) {
             Ok(0) => break,
             Ok(n) => {

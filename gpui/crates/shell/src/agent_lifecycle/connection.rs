@@ -49,8 +49,8 @@ pub(super) struct Bundle {
     sha256: String,
 }
 
-fn environment() -> Result<Environment, String> {
-    let root = super::super::system_agent_root()?;
+fn environment(owner: &OwnerTransport) -> Result<Environment, String> {
+    let root = owner.root()?;
     let installation = (!os_activation::isolated())
         .then(os_activation::account_home)
         .and_then(Result::ok)
@@ -169,6 +169,19 @@ pub(crate) struct OwnerTransport {
 }
 
 impl OwnerTransport {
+    #[cfg(not(test))]
+    fn root(&self) -> Result<PathBuf, String> {
+        super::super::system_agent_root()
+    }
+
+    /// Tests share the user's environment, so only a fixture names a root.
+    #[cfg(test)]
+    fn root(&self) -> Result<PathBuf, String> {
+        self.fixture_root
+            .clone()
+            .ok_or_else(|| "tests never reach the installed agent".into())
+    }
+
     async fn connect(&self, root: PathBuf) -> Result<OwnerSocket, Down> {
         let mut connection = self.open.lock().await;
         if let Some(open) = connection.as_ref().filter(|open| {
@@ -185,14 +198,7 @@ impl OwnerTransport {
 
     pub(crate) async fn for_preview(&self) -> Result<OwnerSocket, String> {
         let unavailable = || "Preview needs the GitTerm agent. Start it from GitTerm.".to_owned();
-        #[cfg(not(test))]
-        let root = super::super::system_agent_root();
-        #[cfg(test)]
-        let root = self
-            .fixture_root
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(super::super::system_agent_root);
+        let root = self.root();
         let root = root.map_err(|_| unavailable())?;
         match tokio::time::timeout(CONNECT_TIMEOUT, self.connect(root)).await {
             Ok(Ok(connection)) => Ok(connection),
@@ -467,7 +473,8 @@ pub(super) async fn run(
     commands: mpsc::Receiver<Command>,
     rows: watch::Sender<Row>,
 ) {
-    let env = match tokio::task::spawn_blocking(environment).await {
+    let owner = transport.clone();
+    let env = match tokio::task::spawn_blocking(move || environment(&owner)).await {
         Ok(Ok(env)) => env,
         other => {
             let reason = match other {

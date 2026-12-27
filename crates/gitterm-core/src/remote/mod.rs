@@ -4,6 +4,7 @@ mod artifacts;
 #[cfg(feature = "runtime")]
 pub use artifacts::{
     ARTIFACT_HTML_LIMIT, IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT, IMAGE_STREAM_CAPABILITY,
+    IMAGE_UNARY_INPUT_LIMIT,
 };
 #[cfg(feature = "runtime")]
 pub mod attention;

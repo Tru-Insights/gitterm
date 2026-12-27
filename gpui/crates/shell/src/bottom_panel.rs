@@ -405,7 +405,12 @@ impl BottomPanel {
             })
             .aria_label(hint)
             .when(disabled, |s| {
-                s.aria_description("Turn on Mirror to open terminal logs")
+                let hint = "Turn on Mirror to open terminal logs";
+                s.aria_description(hint)
+                    .opacity(0.5)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+                    })
             })
             .when(tab, |s| s.aria_selected(selected))
             .flex()

@@ -183,8 +183,9 @@ pop-out windows and in inactive workspaces behave as in v6.
   `desktop/tasks.json` from the desktop task store
   (`S/task_host_preview.rs:41-60`). The former Iced-specific
   `seed_copy` survives only under `cfg(test)` (`S/task_host.rs:176-216`).
-- **W9 (1(b)).** The log-host shutdown path removes the per-launch instance
-  directory (`S/task_host.rs:875-886,915-923`).
+- **W9 (1(b)).** Slice 5B removed the per-launch instance-directory cleanup
+  with the desktop log listener. The task-host reaper still drains terminals
+  and holds the lifetime lock until shutdown finishes.
 
 The earlier owners removed L5/L6 and E7, moved E2 to the agent PTY and
 W5 to Stage 4, and moved the turn-review read to `Repo.Review`. E6's old
@@ -230,10 +231,11 @@ Stage 8 extends both RPCs:
   `relative_path`. When `workspace_uid` is set, the agent resolves the
   workspace in its catalog and the root from the workspace's **grant set**,
   never from a caller-supplied path. The fixed root IDs are `workspace`,
-  `plans`, `docs` and `guidelines`. `repo:<catalog path>`,
-  `task:<task ID>` and `provider:<listed file path>` select matching
-  agent-owned entries. The relative path for a named file grant is that
-  file's listed basename.
+  `plans`, `docs` and `guidelines`. The app uses an opaque repository
+  selector, `task:<task ID>` or `provider:<listed file path>` to select
+  agent-owned entries. The agent also accepts the earlier
+  `repo:<catalog path>` selector for compatibility. The relative path
+  for a named file grant is its listed basename.
 - The **grant set** of a workspace is: its directory, its granted repos and
   its live task checkouts (Stage 3 admission), and its document roots
   (`workspace_config::document_roots`, today's plans and docs). It also
@@ -282,7 +284,10 @@ Stage 8 extends both RPCs:
   whatever its other names are. Bytes are read only from the leaf
   descriptor. `ListDir` lists from the opened directory descriptor
   (`fdopendir` on a duplicate, then `fstatat(fd, name,
-  AT_SYMLINK_NOFOLLOW)` for each entry), never by path again.
+  AT_SYMLINK_NOFOLLOW)` for each entry), never by path again. A second
+  descriptor-relative lookup classifies a symlink's target as a directory
+  or file for display. Opening the link still uses the containment check.
+  Scoped image reads stream up to 64 MiB. Other read limits stay.
   A **file grant** is opened the same way. It matches when the leaf's
   `(dev, ino)` equals that of the grant's canonical path and the parent
   descriptor is the grant's parent directory.
@@ -295,13 +300,19 @@ Stage 8 extends both RPCs:
   and mtime), and the first `ReadFileChunk` carries `signature`. When the
   file still matches, the agent answers `unchanged` without streaming and
   the client keeps the shown document. This runs in every window and every
-  workspace, active or not (§1.7). Stage 8 adds no watcher and does not use
-  `Repo.WatchCheckout`. Remote content gains the same skip (v6 always
-  reloaded it).
+  workspace (§1.7). Visible local content uses the existing connection
+  state to mark retained results stale when the agent disconnects.
+  Stage 8 adds no file watcher and uses no `Repo.WatchCheckout` for this.
+  Capable remote hosts support the same conditional read. An older
+  remote host has no signature and is re-read on reopen.
 - `ListDocuments(workspace_uid)` uses the plans viewer's filtering and
   title rules for the workspace's document roots. It scans each Markdown
   file through its first H1 and stops discovery when the caller leaves.
-  Documents are then read with `ReadFile`.
+  Documents are then read with `ReadFile`. `ListProviderConfig` uses the
+  same principals and returns the agent's existing provider grant inventory.
+  The owner-only `EnsureGuidelines` accepts a workspace and a fixed kind
+  and creates the default file if missing. A managed terminal launch can
+  request creation of the workspace docs folder.
 - The **folder picker** keeps today's shape: `ListDir` with an absolute root,
   directories only. The remote picker already sends
   `workspace_id = workspace-picker`. On a Stage 8 request the agent
@@ -333,9 +344,9 @@ size limit. The legacy agent service retains its existing limit.
   agent-chosen name `<random>-<sanitised hint>.html`) and returns its
   absolute path. The client hands `file://<path>` to `cx.open_url` on the
   user's click. One path serves local and remote content: the viewer already
-  holds the rendered document (W1, W2). "Rendered content missing" opens the
-  original file URL, as v6 does, after `ReadFile` admission confirmed the
-  path is in the grant set.
+  holds the rendered document (W1, W2). With no rendered local page,
+  the client opens the original URL after `ReadFile` admission confirms
+  the path is in the grant set. A remote file still needs a loaded preview.
 - **Artifact sweep**, on each create and at agent start: delete artifacts
   older than 24 h, then the oldest beyond 200. No timer.
 - **`OpenInEditor { request_id, workspace_uid, root_id, relative_path, line }`**
@@ -346,14 +357,15 @@ size limit. The legacy agent service retains its existing limit.
   GUI editors open in the user's session. The launchd environment is the
   plist's (`BIN/install.rs:146-150`); slice 3 tests `code`, `zed` and
   `open -a` under it.
-- **`PrepareImage { request_id, media_type, bytes }`** (at most 30 MB in)
-  receives the original image's media type and the same first-frame BGRA
-  TGA bytes that the desktop already hands to `sips`. The desktop rasterizes
-  supported input formats in memory in slice 5, without writing scratch
-  files. The agent runs today's `sips` resize and encode in a 0700 directory
-  under the agent root, and returns the prepared payload and its media type.
-  `validate_images` runs on the result in the agent and again in the client
-  before send.
+- **`PrepareImageStream`** accepts a declaration of the first-frame BGRA
+  TGA size (up to 256 MiB) and media type, followed by chunks up to 256 KiB.
+  It checks the declaration and admits one active preparation across the
+  agent before reading the chunks. The client sends its decoded frame in
+  place and uses the returned payload to decode the thumbnail in process.
+  The agent runs the same `sips` arguments as v6 in a private 0700 scratch
+  directory. `validate_images` checks the resulting payload before send.
+  The previous 30 MiB unary `PrepareImage` remains for compatibility and
+  the other RPC limits remain in place.
 
 ### 2.4 Logs and maintenance
 
@@ -366,9 +378,11 @@ size limit. The legacy agent service retains its existing limit.
   attach declares main or bottom. A catalog terminal or task worker is listed
   only with explicit main placement. A session with no placement stays out.
   Titles use the task folder's name when present and the tab title otherwise.
-  GPUI publishes placement in slice 5 and keeps its own page until then.
-  The index lists names only. A session request copies its retained bytes and
-  replays them through a temporary terminal emulator on a blocking worker.
+  GPUI publishes placement and tab title over its owner connection in
+  slice 5B. Other callers' placement is ignored. The index lists names
+  only and encodes each session ID as a single URL path segment. A session
+  request copies its retained bytes and replays them through a temporary
+  terminal emulator on a blocking worker.
   Resize records are applied at their byte offsets. If the start was evicted,
   replay starts after the first line feed. If the first alternate-screen
   toggle leaves that screen, replay starts on it. If no toggle was retained,
@@ -1059,6 +1073,12 @@ could not observe macOS background-item notifications.
 | Stage 8 | Remote host before Stage 8 | Remote reads use the legacy `ReadFile`/`ListDir` shape (§2.2). Other Stage 8 actions do not apply to remote hosts |
 | any | Agent refuses the client's floor | "This GitTerm is older than its agent. Update GitTerm." |
 
+Install the slice 5B desktop only after both Macs' agents advertise
+`content_v1`, `artifacts_v1` and `logs_v1` from the Part A deployment.
+Ship the image uploader with an agent advertising `image_stream_v1` as
+well. The compatibility outcomes above remain available during mixed
+versions.
+
 ### 3.6 Preview, Safe Mode and custom roots
 
 - **The spawns GPUI Preview makes at the Stage 7 batch pin.**
@@ -1203,7 +1223,8 @@ collapse per 60 s.
   instead of once per GPUI instance, and also with GPUI closed. The first
   sweep is one hour after startup. A saved chat can still be cleaned on close.
 - Image preparation: one `sips` run per attached image, bounded to one
-  concurrent preparation per principal and 30 seconds per process.
+  concurrent preparation per agent and 30 seconds per process. Requests
+  stream bounded chunks. The composer queues preparations in order.
 
 ### 4.4 Budget tests
 
@@ -1527,8 +1548,8 @@ do not cover these operations. Tests use a fake supervisor (the existing
 
 **5. GPUI cutover.** Viewer, Files tree, plans viewer and folder picker read
 through §2.2. **Open in browser** uses `CreateArtifact`; **Open in editor**
-uses `OpenInEditor`; attachments use `PrepareImage` with in-process
-thumbnails; Mirror toggles the `HostSettings` field and **Open terminal
+uses `OpenInEditor`. Additive `PrepareImageStream` serves attachments
+with in-process thumbnails. Mirror toggles the `HostSettings` field and **Open terminal
 logs** opens the URL; `AgentHealth` and §3.2's states replace the loop;
 `S/os_activation.rs` holds G6 within the §3.3 bounds; `G/macos.rs` uses
 `cx.open_url`; Preview uses `PreviewAgent` (agent side in this slice:
@@ -1676,33 +1697,86 @@ source and dependency test:
    automatically, and an explicit rollback marks the package failed, so
    GPUI does not re-request it.
 5. **Terminal logs** are served by the agent on an OS-assigned port behind a
-   per-start capability URL, opened from **Open terminal logs**. The fixed,
-   unauthenticated 33030–34029 port band ends, so bookmarks break, and the
-   URL changes on every agent restart, updates included. Pages render the
-   current output on request, and work with GPUI closed. The desktop export
-   could be up to 15 s old. Copy, Search and Refresh stay. The plans/docs and
-   `/file` HTTP routes are gone. Each Mac's listener lists its own terminals.
-   The README is updated.
-6. **Open in browser** pages are written by the agent into its root and
-   removed after 24 h, instead of piling up in `$TMPDIR`.
-7. **Open in editor runs the editor as the agent's child**, with the
-   launchd environment (PATH from the plist). An editor that needs a login
-   shell's environment can behave differently.
-8. **File viewing, the Files tree, the plans viewer and the folder picker
-   read through the agent.** With the agent down, they show their last
-   content as stale and cannot load new files. Paths outside the workspace's
-   grant set are refused. v6's fallback to the current terminal's directory
-   (`S/content/session.rs:764`) is the workspace folder, which is in the
-   grant set anyway. A hard-linked file inside a root is still served.
-   Provider configuration is granted as the listed files only. Home
-   provider files and guidelines may link to an exact file in a dotfiles
-   directory. Provider links that leave a checkout are refused. A
-   re-opened file that has not changed is not re-read, now for remote
-   content too. Older remote Macs keep the legacy read shapes until the
-   Stage 9 floor.
-   *Tell the owner.*
-9. **Attaching an image needs a ready agent**, which prepares it with the
-   same `sips` settings.
+   per-start capability URL. **Mirror** saves the host setting and enables
+   **Open terminal logs** beside it. GitTerm passes the URL directly to the
+   platform opener. The fixed, unauthenticated 33030–34029 port band ends
+   and the URL changes on every restart, including updates. Pages render
+   on request and work with GPUI closed. The 15 s desktop export loop and
+   the desktop plans/docs feed are removed. Copy, Search and Refresh stay.
+   Each Mac lists its own main terminals. The local owner supplies tab
+   placement and titles at launch and attach. Attachments from other
+   principals ignore placement. When Mirror is off, **Open terminal logs**
+   is dimmed and its tooltip says “Turn on Mirror to open terminal logs.”
+   A GPUI harness launch still writes `agent-instructions-<hash>.md`
+   under `<state root>/instance-<id>/`. GPUI removes that instance
+   directory after terminals drain at shutdown (W9).
+6. **Open in browser** writes rendered local and remote pages to the local
+   agent's artifact root, where they are swept after 24 h. A local file
+   without a rendered page opens from its original location after agent
+   admission. Remote content still requires a loaded preview. GitTerm
+   invokes the platform URL opener.
+7. **Open in editor runs the editor as the agent's child**, passing the
+   requested line and using the launchd environment (PATH from the plist).
+   An editor that needs a login shell's environment can behave differently.
+   The existing nonzero-exit message and editor-in-terminal mode stay.
+8. **File viewing, pop-outs, Files, Plans and Docs, provider previews and
+   the folder picker use agent reads.** Live and Safe Mode reuse the
+   existing local-owner connection. Preview opens a single local-owner
+   connection on first use. If it cannot connect, it shows “Preview needs
+   the GitTerm agent. Start it from GitTerm.” An older local agent shows
+   “Update the agent to use this.” The shown document or listing stays
+   visible and is marked stale when the connection closes. A failed
+   reopen retains the document and surfaces the failure. On same-file
+   reopen, the document stays visible while the signature is checked. Older
+   remote Macs use the legacy shape, omit the Stage 8 header, and always
+   reload.
+   Files pages its retained listing. Symlinked folders are shown and
+   traversing them checks containment. The folder picker keeps the
+   absolute-root, directories-only listing. File reads use granted roots
+   and relative paths, with the provider path as part of the provider
+   selector. Provider inventory comes from this Mac’s agent and is
+   available only to its local owner. The previous sidebar read this Mac’s
+   provider configuration, including when a remote workspace was selected.
+   On a capable remote host, opening a file in the active task checkout
+   uses the task’s grant. An older task record without a workspace UID
+   still loses checkout access after a workspace rename.
+   The Plans Viewer reads the complete Markdown document, including files
+   above the ordinary viewer’s 1.5 MB inline limit. Large local plain text
+   retains its lossy preview of the first 2,000 lines within 256 KiB and
+   the existing large-file notice.
+   Guidelines creation uses a fixed kind and writes the default text
+   only if missing, with the existing permissions set by the agent’s
+   umask. Preview checks guidelines through the agent. An absent file
+   leaves the settings sheet open with its existing unavailable note.
+   The agent creates the workspace docs directory when the local owner
+   requests it on a catalog workspace’s harness launch. A directory
+   creation error is logged and the launch proceeds. The Stage 7
+   owning-agent directory recreation remains in place (W10).
+   Three desktop folder checks remain. Session selection checks the local
+   task checkout in `content/session.rs`. New Work recents check for a
+   `.git` directory in `sessions.rs`. Local chat resumption checks the
+   saved working directory and its workspace fallback in `chat/resume.rs`.
+   The Work sidebar’s checkout check runs only in its test fixture.
+   A test built the agent from the
+   checkout, admitted the same workspace UID that Preview showed from a
+   temporary catalog, and exercised ReadFile, ListDir and ListDocuments
+   with direct GPUI workspace reads denied. *Tell the owner.*
+9. **Attaching an image needs a ready agent.** The app reads the selected
+   file, rasterizes the first frame and decodes thumbnails in process off
+   the main thread. Each composer queues its attachments and the desktop
+   admits one raster upload at a time across its chats. It streams the
+   raster through `PrepareImageStream` and waits for preparation before
+   sending, as in v6. The receiver checks the
+   declared 256 MiB limit before buffering raster chunks. Only one image
+   is prepared at a time across the agent. Encoder settings, output
+   bytes, attachment limits and pre-send validation stay. Removing the
+   pending image or closing the chat cancels its preparation. Before 5B,
+   the composer showed only the completed thumbnail’s remove control.
+   While preparing a single image, the composer now shows one remove
+   control on the pending row. The completed thumbnail then has its own
+   remove control. An agent that advertises artifacts but lacks streaming
+   receives the legacy unary RPC for raster inputs up to 30 MiB. Larger
+   inputs show “Update the agent to use this.” Other RPC limits stay in place.
 10. **Agent logs rotate** at 20 MB and repeated lines collapse; v6 lets
     them grow.
 11. **Turn snapshot cleanup runs once per host in the agent**, also with
@@ -1738,7 +1812,10 @@ source and dependency test:
     after mirroring is enabled, there is at most 256 KiB of earlier
     output. Normal-screen text from before a full-screen program is lost
     once that program has written more than 2 MiB. Older output lost to the
-    ring, history limit or page cap is marked on the page.
+    ring, history limit or page cap is marked on the page. The listener
+    only generates pages when requested. Main placement is supplied by
+    the local owner, and task logs retain the task checkout folder name
+    when one is available.
 19. **`install-gpui.sh` exits non-zero when the agent update fails**
     (failed, rolled back or refused package), even though the GPUI install
     succeeded. Its last line says which part failed.

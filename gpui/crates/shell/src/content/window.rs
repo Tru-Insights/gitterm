@@ -827,7 +827,7 @@ impl ContentWindow {
             .as_ref()
             .and_then(|previous| self.entries.get_mut(previous))
         {
-            if previous.read.take().is_some() {
+            if previous.viewer.retained_document().is_some() && previous.read.take().is_some() {
                 previous.read_generation = 0;
             }
             previous.viewer.select(false, None);
@@ -1065,6 +1065,56 @@ mod tests {
                 None
             );
         });
+    }
+
+    #[gpui::test]
+    fn first_load_survives_selecting_another_file_or_leaving_the_tab(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| TestView(cx.new(|cx| ContentWindow::new(window, cx))));
+        let content = view.read_with(cx, |view, _| view.0.clone());
+        let origin = |pane| Origin {
+            workspace: 1,
+            pane,
+            source: "sample.txt".into(),
+        };
+        for next in [Some("another".to_owned()), None] {
+            let (send, pending) = tokio::sync::oneshot::channel();
+            cx.update(|window, cx| {
+                content.update(cx, |content, cx| {
+                    content.open_prepared(
+                        "first".into(),
+                        origin(1),
+                        async move { pending.await.map_err(|_| "closed".to_owned()) },
+                        window,
+                        cx,
+                    );
+                    content.select(Some("first".into()), cx);
+                    if next.is_some() {
+                        content.open_prepared(
+                            "another".into(),
+                            origin(2),
+                            std::future::ready(Ok(Document::plans_viewer("another".into()))),
+                            window,
+                            cx,
+                        );
+                    }
+                    content.select(next, cx);
+                })
+            });
+            assert!(
+                send.send(Document::plans_viewer("first loaded".into()))
+                    .is_ok()
+            );
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            content.update(cx, |content, cx| {
+                content.select(Some("first".into()), cx);
+                assert_eq!(content.document("first").unwrap().html(), "first loaded");
+                content.close("first");
+            });
+        }
     }
 
     #[gpui::test]

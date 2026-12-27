@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+use tokio::sync::OnceCell;
 
 use gitterm_core::{
     content::{
@@ -36,7 +38,7 @@ pub(crate) enum OwnerAgent {
 #[derive(Clone)]
 pub(crate) struct Agent {
     backend: RemoteAgentBackend,
-    capabilities: Vec<String>,
+    capabilities: Arc<[String]>,
 }
 
 impl OwnerAgent {
@@ -69,7 +71,8 @@ impl OwnerAgent {
                 .into_iter()
                 .filter(|capability| session.has_capability(capability))
                 .map(str::to_owned)
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
                 Ok(Agent {
                     backend,
                     capabilities,
@@ -82,7 +85,7 @@ impl OwnerAgent {
                         connection.channel,
                         env!("CARGO_PKG_VERSION"),
                     ),
-                    capabilities: connection.hello.capabilities,
+                    capabilities: connection.hello.capabilities.into(),
                 })
             }
         }
@@ -131,7 +134,7 @@ impl Agent {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             backend,
-            capabilities: handshake.capabilities,
+            capabilities: handshake.capabilities.into(),
         })
     }
 
@@ -180,6 +183,14 @@ impl Agent {
         self.content(false)
             .await?
             .documents(pb::ListDocumentsRequest { workspace_uid })
+            .await
+            .map_err(message)
+    }
+
+    pub(crate) async fn read_document(&self, target: Target) -> Result<FileBytes, String> {
+        self.content(false)
+            .await?
+            .read(target.read_request(u64::MAX, None)?)
             .await
             .map_err(message)
     }
@@ -330,21 +341,64 @@ impl Agent {
     }
 }
 
+type WorkspaceResolution = Arc<OnceCell<pb::CatalogHostWorkspace>>;
+
+/// Host health supplies capabilities. Catalog publications bound the lifetime of
+/// checkout resolutions. Requests already in flight hold their own cell.
+pub(crate) struct RemoteContent {
+    capabilities: Arc<[String]>,
+    catalog: Mutex<Option<HashMap<String, WorkspaceResolution>>>,
+    disconnected: std::sync::atomic::AtomicBool,
+}
+
+impl RemoteContent {
+    pub(crate) fn new(capabilities: &[String]) -> Self {
+        Self {
+            capabilities: capabilities.into(),
+            catalog: Mutex::new(None),
+            disconnected: false.into(),
+        }
+    }
+
+    pub(crate) fn catalog_changed(&self, live: bool) {
+        *self.catalog.lock().unwrap() = live.then(HashMap::new);
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.disconnected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.catalog_changed(false);
+    }
+
+    fn workspace(&self, root: &str) -> WorkspaceResolution {
+        self.catalog.lock().unwrap().as_mut().map_or_else(
+            || Arc::new(OnceCell::new()),
+            |catalog| catalog.entry(root.to_owned()).or_default().clone(),
+        )
+    }
+}
+
 pub(crate) async fn remote_agent(source: &RemoteSource) -> Result<Agent, String> {
     let backend = source.client.backend(&source.spec.remote)?;
+    // An open file keeps its source across a reconnect, so a stale connection
+    // asks the agent again.
+    if let Some(connection) = source.content.as_ref().filter(|connection| {
+        !connection
+            .disconnected
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }) {
+        return Ok(Agent {
+            backend,
+            capabilities: connection.capabilities.clone(),
+        });
+    }
     Agent::from_backend(backend).await
 }
 
-async fn remote_target(
+async fn resolve_remote_workspace(
     agent: &Agent,
-    source: &RemoteSource,
-    path: &Path,
-) -> Result<Target, String> {
-    let root = Path::new(&source.spec.root);
-    let key = &source.spec.workspace_id;
-    if !Path::new(key).is_absolute() {
-        return Target::new(key.clone(), "workspace".into(), root, path);
-    }
+    root: &str,
+) -> Result<pb::CatalogHostWorkspace, String> {
     let catalog = agent
         .backend
         .catalog_host_rows()
@@ -352,14 +406,47 @@ async fn remote_target(
         .map_err(|error| error.to_string())?;
     let admitted = agent
         .backend
-        .resolve_catalog_checkout(catalog.catalog_id, source.spec.root.clone())
+        .resolve_catalog_checkout(catalog.catalog_id, root.to_owned())
         .await
         .map_err(|error| error.to_string())?;
-    let row = catalog
+    catalog
         .rows
-        .iter()
+        .into_iter()
         .find(|row| row.workspace_uid == admitted.workspace_uid)
-        .ok_or("This workspace is unavailable in the agent catalog.")?;
+        .ok_or_else(|| "This workspace is unavailable in the agent catalog.".into())
+}
+
+async fn remote_target(
+    agent: &Agent,
+    source: &RemoteSource,
+    path: &Path,
+) -> Result<Target, String> {
+    let root = &source.spec.root;
+    let key = &source.spec.workspace_id;
+    let task_checkout = source
+        .task_checkout
+        .as_ref()
+        .filter(|(_, checkout)| path.starts_with(checkout));
+    let task_target = |uid: &str, (task, checkout): &(String, PathBuf)| {
+        Target::new(uid.to_owned(), format!("task:{task}"), checkout, path)
+    };
+    if !Path::new(key).is_absolute() {
+        return if let Some(task) = task_checkout {
+            task_target(key, task)
+        } else {
+            Target::new(key.clone(), "workspace".into(), Path::new(root), path)
+        };
+    }
+    let cell = source.content.as_ref().map_or_else(
+        || Arc::new(OnceCell::new()),
+        |connection| connection.workspace(root),
+    );
+    let row = cell
+        .get_or_try_init(|| resolve_remote_workspace(agent, root))
+        .await?;
+    if let Some(task) = task_checkout {
+        return task_target(&row.workspace_uid, task);
+    }
     let (root, id) = root_for(path, Path::new(&row.root), &row.repos)
         .ok_or("The path is outside this workspace's folders.")?;
     Target::new(row.workspace_uid.clone(), id, &root, path)
@@ -648,7 +735,6 @@ impl crate::Shell {
 pub(crate) fn prepare_image_connection(
     cx: &App,
 ) -> Result<gitterm_gpui_chat::ImageConnection, String> {
-    use gitterm_core::remote::{IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT};
     static IMAGE_UPLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     let owner = OwnerAgent::for_app(cx)?;
@@ -659,7 +745,7 @@ pub(crate) fn prepare_image_connection(
         .0;
     Ok(Box::pin(async move {
         let agent = run(&runtime, async move { owner.connect().await }).await?;
-        if !agent.has(gitterm_core::remote::IMAGE_STREAM_CAPABILITY) {
+        if !agent.has("artifacts_v1") {
             return Err(content::UPDATE_AGENT.into());
         }
         let permit = IMAGE_UPLOAD
@@ -668,43 +754,72 @@ pub(crate) fn prepare_image_connection(
             .map_err(|_| "The image preparation queue has closed.")?;
         let upload: gitterm_gpui_chat::ImageUpload = Box::new(move |raster| {
             Box::pin(async move {
-                let size = (raster.header.len() + raster.pixels().len()) as u64;
-                if size > IMAGE_INPUT_LIMIT {
-                    return Err("Image exceeds the 256 MiB preparation limit.".into());
-                }
                 run(&runtime, async move {
                     let _permit = permit;
-                    use pb::{PrepareImagePart, PrepareImageStart, prepare_image_part::Part};
-                    let start = Part::Start(PrepareImageStart {
-                        request_id: uuid::Uuid::new_v4().to_string(),
-                        media_type: raster.media_type.into(),
-                        size,
-                    });
-                    let header = Part::Pixels(raster.header.to_vec());
-                    let pixels = raster.pixels().len();
-                    let chunks = (0..pixels).step_by(IMAGE_INPUT_CHUNK).map(move |start| {
-                        Part::Pixels(
-                            raster.pixels()[start..(start + IMAGE_INPUT_CHUNK).min(pixels)]
-                                .to_vec(),
-                        )
-                    });
-                    let parts = std::iter::once(start)
-                        .chain(std::iter::once(header))
-                        .chain(chunks)
-                        .map(|part| PrepareImagePart { part: Some(part) });
-                    let response = agent
-                        .backend
-                        .prepare_image_stream(tokio_stream::iter(parts))
-                        .await
-                        .map_err(message)?;
-                    Ok(gitterm_core::chat::types::ImageAttachment {
-                        media_type: response.media_type,
-                        data: response.data,
-                    })
+                    agent.prepare_image(raster).await
                 })
                 .await
             })
         });
         Ok(upload)
     }))
+}
+
+impl Agent {
+    async fn prepare_image(
+        &self,
+        raster: gitterm_gpui_chat::ImageRaster,
+    ) -> Result<gitterm_core::chat::types::ImageAttachment, String> {
+        use gitterm_core::remote::{
+            IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT, IMAGE_STREAM_CAPABILITY, IMAGE_UNARY_INPUT_LIMIT,
+        };
+        use pb::{PrepareImagePart, PrepareImageStart, prepare_image_part::Part};
+
+        let size = raster.header.len() + raster.pixels().len();
+        let stream = self.has(IMAGE_STREAM_CAPABILITY);
+        if !stream && size > IMAGE_UNARY_INPUT_LIMIT {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        if size as u64 > IMAGE_INPUT_LIMIT {
+            return Err("Image exceeds the 256 MiB preparation limit.".into());
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let response = if stream {
+            let start = Part::Start(PrepareImageStart {
+                request_id,
+                media_type: raster.media_type.into(),
+                size: size as u64,
+            });
+            let header = Part::Pixels(raster.header.to_vec());
+            let pixels = raster.pixels().len();
+            let chunks = (0..pixels).step_by(IMAGE_INPUT_CHUNK).map(move |start| {
+                Part::Pixels(
+                    raster.pixels()[start..(start + IMAGE_INPUT_CHUNK).min(pixels)].to_vec(),
+                )
+            });
+            let parts = std::iter::once(start)
+                .chain(std::iter::once(header))
+                .chain(chunks)
+                .map(|part| PrepareImagePart { part: Some(part) });
+            self.backend
+                .prepare_image_stream(tokio_stream::iter(parts))
+                .await
+        } else {
+            let mut bytes = Vec::with_capacity(size);
+            bytes.extend_from_slice(&raster.header);
+            bytes.extend_from_slice(raster.pixels());
+            self.backend
+                .prepare_image(pb::PrepareImageRequest {
+                    request_id,
+                    media_type: raster.media_type.into(),
+                    bytes,
+                })
+                .await
+        }
+        .map_err(message)?;
+        Ok(gitterm_core::chat::types::ImageAttachment {
+            media_type: response.media_type,
+            data: response.data,
+        })
+    }
 }
