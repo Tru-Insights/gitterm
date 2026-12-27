@@ -24,7 +24,31 @@
 // (GitHub's runners) system tools such as lsof would load it too and abort.
 __attribute__((constructor)) static void keep_from_children(void) {
     unsetenv("DYLD_INSERT_LIBRARIES");
+    const char *probe = getenv("GITTERM_FIXTURE_KEYCHAIN_UI_PROBE");
+    if (probe) {
+        FILE *marker = fopen(probe, "wx");
+        if (!marker || fputs("Keychain isolation loaded\n", marker) < 0 ||
+            fclose(marker) != 0)
+            _exit(78);
+    }
 }
+
+static OSStatus disable_keychain_ui(void) {
+    Boolean allowed = true;
+    OSStatus result = SecKeychainSetUserInteractionAllowed(false);
+    if (result == errSecSuccess)
+        result = SecKeychainGetUserInteractionAllowed(&allowed);
+    return result == errSecSuccess && allowed ? errSecInteractionNotAllowed : result;
+}
+
+#ifdef STAGE8_KEYCHAIN_PREFLIGHT
+int main(void) {
+    OSStatus result = disable_keychain_ui();
+    if (result != errSecSuccess)
+        fprintf(stderr, "Mac Keychain interaction preflight failed: %d\n", (int)result);
+    return result == errSecSuccess ? 0 : 78;
+}
+#endif
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static SecKeychainRef keychain;
@@ -35,11 +59,11 @@ static void open_fixture_keychain(void) {
     const char password[] = "disposable-stage4-fixture";
     if (!path || path[0] != '/')
         return;
-#ifdef STAGE8_UPDATE_FIXTURE
-    status = SecKeychainSetUserInteractionAllowed(false);
+    // Security.framework calls Foundation here. Run after dyld initializers
+    // finish and fail closed before opening any Keychain.
+    status = disable_keychain_ui();
     if (status != errSecSuccess)
         return;
-#endif
     if (access(path, F_OK) == 0) {
         status = SecKeychainOpen(path, &keychain);
         if (status == errSecSuccess)

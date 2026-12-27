@@ -109,24 +109,42 @@ fn agent_config(paths: &Paths, package: &Path) {
 
 fn isolation_library(home: &Path, options: &[String]) -> PathBuf {
     let output = home.join("isolated-keychain.dylib");
-    run(Command::new("/usr/bin/cc")
-        .args([
-            "-Wno-deprecated-declarations",
-            "-dynamiclib",
-            "-framework",
-            "CoreFoundation",
-            "-framework",
-            "Security",
-        ])
-        .args(options)
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("gpui/crates/shell/tests/fixtures/stage4_agent_isolation.c"),
-        )
-        .arg("-o")
-        .arg(&output)
-        .env("TMPDIR", home));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("gpui/crates/shell/tests/fixtures/stage4_agent_isolation.c");
+    let compile = |option: &str, output: &Path| {
+        run(Command::new("/usr/bin/cc")
+            .args([
+                "-Wno-deprecated-declarations",
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "Security",
+            ])
+            .arg(option)
+            .args(options)
+            .arg(&source)
+            .arg("-o")
+            .arg(output)
+            .env("TMPDIR", home));
+    };
+    let preflight = home.join("keychain-preflight");
+    compile("-DSTAGE8_KEYCHAIN_PREFLIGHT", &preflight);
+    run(Command::new(preflight).env_clear().env("HOME", home));
+    compile("-dynamiclib", &output);
     output
+}
+
+fn assert_keychain_isolation_loaded(binary: &Path, home: &Path, env: &[(&str, String)]) {
+    let marker = home.join(format!("keychain-ui-{}", uuid::Uuid::new_v4()));
+    run(Command::new(binary)
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (*key, value)))
+        .env("GITTERM_FIXTURE_KEYCHAIN_UI_PROBE", &marker)
+        .arg("--version"));
+    assert_eq!(
+        fs::read_to_string(marker).expect("the tested executable must load the isolation library"),
+        "Keychain isolation loaded\n"
+    );
 }
 
 fn make_bundle(package: &Path) {
@@ -244,6 +262,8 @@ impl Rehearsal {
             .env("TMPDIR", &root));
         sign_bundle(&package);
 
+        assert_keychain_isolation_loaded(&paths.binary, &root, &env);
+        assert_keychain_isolation_loaded(current, &root, &env);
         let old_hash = hash_file(&paths.binary).unwrap();
         let old_plist = hash_file(&paths.plist).unwrap();
         let old_version = agent_version(old).await.unwrap();
@@ -350,6 +370,40 @@ fn scratch_inputs() -> (String, PathBuf, PathBuf) {
         configured_binary("GITTERM_STAGE8_LEGACY_AGENT"),
         configured_binary("GITTERM_STAGE8_RELEASE_AGENT"),
     )
+}
+
+#[tokio::test]
+async fn differently_signed_package_is_refused_before_copy_or_arm() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path().to_path_buf(), "org.example.signer-refusal");
+    private_agent_root(&paths);
+    fs::copy("/usr/bin/true", &paths.binary).unwrap();
+    let installed = hash_file(&paths.binary).unwrap();
+    let package = paths.home.join("Fixture.app");
+    make_bundle(&package);
+    fs::copy("/usr/bin/false", package_binary(&package)).unwrap();
+    sign_bundle(&package);
+    agent_config(&paths, &package);
+
+    let error = activation::stage(
+        &paths,
+        &package,
+        Some("fixture-different-signer"),
+        UpdateKind::Update,
+        UpdatePolicy::Now,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("same publisher"), "{error:#}");
+    let failed = Receipt::read(&paths.root).unwrap().unwrap();
+    assert_eq!(failed.state, UpdateState::Failed);
+    assert!(failed.finalized);
+    assert_eq!(failed.last_error.unwrap().code, "package_verification");
+    assert_eq!(hash_file(&paths.binary).unwrap(), installed);
+    assert!(!paths.next_binary().exists());
+    assert!(!paths.guard_binary().exists());
 }
 
 #[tokio::test]

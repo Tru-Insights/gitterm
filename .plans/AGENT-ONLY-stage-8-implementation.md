@@ -766,12 +766,16 @@ that is verified is the copy that will run:
    <package>` succeeds, the bundle identifier is `com.cree8.gitterm.gpui`,
    and the bundle and its agent binary are owned by the agent's user and
    not group- or world-writable. Record the SHA-256 of the package's agent
-   binary.
+   binary. If the installed agent is certificate-signed, the packaged
+   agent must satisfy its designated requirement. An unreadable signing
+   requirement refuses the update. An ad hoc installation uses the existing
+   integrity checks.
 2. Copy that binary to `~/.local/bin/gitterm-v6-agent.next` (0755,
    `create_new` after removing any old `.next`), fsync, and require its
    SHA-256 to equal step 1's.
 3. Run the checks **on `.next`**: `codesign --verify --strict` on the
-   binary's own embedded signature; `.next --version` is newer (update) or
+   binary's own embedded signature and the installed agent's designated
+   requirement when applicable; `.next --version` is newer (update) or
    equal (repair); `.next --store-support` names every active store
    receipt in the agent root (Stage 3, 4 and 6 handoffs). Each run has a
    10 s timeout and a cleared environment.
@@ -1752,16 +1756,18 @@ observer reconnects after each replacement. The retained Viewer check
 requires browser dispatch to wait during the outage and the visible file
 to reload when the owner returns.
 
-The update rehearsal verifies self-check refusal, startup rollback and
-restoration of an older binary with its original plist. It checks for
+The update checks verify signing-requirement refusal, self-check refusal,
+startup rollback and restoration of an older binary with its original plist. They check for
 unwanted retries after launchd's throttle interval. A separate transition
 runs the real Stage 8 agent to a finalized `done` and verifies the
 handshake and new plist. It confirms that guarded rollback refuses the
-pre-Stage-8 binary without `--store-support`. For offline recovery it
-unloads the two scratch jobs, checks that the saved files are unchanged,
-restores the verified pre-transition executable and plist, and restarts
-the old agent. Both versions read the same saved workspaces, chats and
-tasks.
+pre-Stage-8 binary without `--store-support`. The transition starts
+with no guard plist and starts the guard image the update installs.
+After `done`, the Stage 8 agent renames a workspace, archives a task, and
+saves the chat tab's session reference. The README's offline restore
+commands put back the retained pre-transition executable and plist and
+start the old agent. The old agent reads the renamed workspace, archived
+task, and saved chat.
 The closed-desktop rehearsal starts with that transition, requests a
 second update on the real running agent while a terminal is live, and
 watches the update finish when the terminal closes. Run the full release

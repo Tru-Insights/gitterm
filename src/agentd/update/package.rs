@@ -125,29 +125,104 @@ pub(in crate::agentd) async fn verify_bundle(package: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::agentd) async fn verify_binary_signature(binary: &Path) -> Result<()> {
-    capture(
-        Path::new("/usr/bin/codesign"),
-        &[
-            OsStr::new("--verify"),
-            OsStr::new("--strict"),
-            binary.as_os_str(),
-        ],
-    )
+async fn installed_requirement(installed: &Path) -> Result<Option<String>> {
+    async {
+        verify_signature(installed, None).await?;
+        let (requirements, signature) = capture_output(
+            Path::new("/usr/bin/codesign"),
+            &[
+                OsStr::new("--display"),
+                OsStr::new("--verbose=2"),
+                OsStr::new("-r-"),
+                installed.as_os_str(),
+            ],
+        )
+        .await?;
+        const AD_HOC: u32 = 0x0002; // kSecCodeSignatureAdhoc
+        let mut directories = signature
+            .lines()
+            .filter(|line| line.starts_with("CodeDirectory "));
+        let flags = directories
+            .next()
+            .and_then(|line| line.split_once(" flags=0x"))
+            .and_then(|(_, flags)| flags.split_once('('))
+            .context("codesign did not report the installed signature flags")?;
+        if directories.next().is_some() {
+            bail!("codesign reported ambiguous installed signature flags");
+        }
+        if u32::from_str_radix(flags.0, 16)? & AD_HOC != 0 {
+            return Ok::<_, anyhow::Error>(None);
+        }
+        // codesign prints an implicit designated requirement as a comment.
+        let requirements = String::from_utf8(requirements)?;
+        let requirement = requirements
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .find_map(|line| line.strip_prefix("designated => "))
+            .filter(|requirement| !requirement.trim().is_empty())
+            .context("codesign did not report a designated requirement")?;
+        Ok(Some(format!("={requirement}")))
+    }
     .await
-    .context("verify staged agent code signature")?;
+    .with_context(|| {
+        format!(
+            "Can't read the signing requirement of the installed GitTerm agent at {}. Restore a verified copy of your existing agent and retry.",
+            installed.display()
+        )
+    })
+}
+
+pub(in crate::agentd) async fn verify_binary_signature(binary: &Path) -> Result<()> {
+    verify_signature(binary, None).await
+}
+
+/// A partial installation can need an installer repair without a rollback
+/// pair. Verify the replacement before that installer unloads anything.
+pub async fn verify_reinstall_signature(
+    installed: &Path,
+    replacement: &Path,
+) -> Result<Option<String>> {
+    let Some(requirement) = installed_requirement(installed).await? else {
+        return Ok(None);
+    };
+    let source = replacement.to_owned();
+    let hash = blocking(move || hash_file(&source)).await?;
+    verify_signature(replacement, Some(&requirement)).await?;
+    Ok(Some(hash))
+}
+
+async fn verify_signature(binary: &Path, requirement: Option<&str>) -> Result<()> {
+    let mut args = vec![OsStr::new("--verify"), OsStr::new("--strict")];
+    if let Some(requirement) = requirement {
+        args.extend([OsStr::new("--test-requirement"), OsStr::new(requirement)]);
+    }
+    args.push(binary.as_os_str());
+    capture(Path::new("/usr/bin/codesign"), &args)
+        .await
+        .with_context(|| match requirement {
+            Some(_) => format!(
+                "The update agent at {} does not satisfy the installed GitTerm agent's signing requirement. Use a GitTerm package signed by the same publisher.",
+                binary.display()
+            ),
+            None => format!("verify agent code signature at {}", binary.display()),
+        })?;
     Ok(())
 }
 
 pub async fn verify_package(
     package: PathBuf,
     hash: String,
+    installed: &Path,
     staged: PathBuf,
     root: &Path,
     token: &Path,
     current_version: &str,
 ) -> Result<StagedPackage> {
     verify_bundle(package.clone()).await?;
+    let requirement = installed_requirement(installed).await?;
+    if requirement.is_some() {
+        verify_signature(&package_binary(&package), requirement.as_deref()).await?;
+    }
     let identity = {
         let staged = staged.clone();
         let hash = hash.clone();
@@ -158,7 +233,7 @@ pub async fn verify_package(
         })
         .await?
     };
-    verify_binary_signature(&staged).await?;
+    verify_signature(&staged, requirement.as_deref()).await?;
     let version = agent_version(&staged).await?;
     if version_key(&version)? < version_key(current_version)? {
         bail!("candidate version {version} is older than {current_version}");
@@ -232,6 +307,10 @@ async fn command(program: &Path, args: &[&OsStr]) -> Result<Command> {
 
 /// Bound each command's wall time and cap the amount of output read into memory.
 pub async fn capture(program: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
+    Ok(capture_output(program, args).await?.0)
+}
+
+async fn capture_output(program: &Path, args: &[&OsStr]) -> Result<(Vec<u8>, String)> {
     let mut tool = command(program, args).await?;
     let executable = program.to_owned();
     let mut child = blocking(move || {
@@ -278,7 +357,7 @@ pub async fn capture(program: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
     if !status.success() {
         bail!("{} exited {status}: {stderr}", program.display());
     }
-    Ok(output)
+    Ok((output, stderr))
 }
 
 async fn stderr_tail(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<String> {
@@ -405,6 +484,54 @@ fn verify_handshake(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[tokio::test]
+    async fn verifies_the_installed_requirement_with_codesign() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("installed");
+        let staged = root.path().join("staged");
+        fs::copy("/usr/bin/true", &installed).unwrap();
+        let requirement = installed_requirement(&installed).await.unwrap().unwrap();
+        fs::copy("/usr/bin/true", &staged).unwrap();
+        verify_signature(&staged, Some(&requirement)).await.unwrap();
+        assert_eq!(
+            verify_reinstall_signature(&installed, &staged)
+                .await
+                .unwrap(),
+            Some(hash_file(&staged).unwrap())
+        );
+        fs::remove_file(&staged).unwrap();
+        fs::copy("/usr/bin/false", &staged).unwrap();
+        verify_binary_signature(&staged).await.unwrap();
+        let error = verify_signature(&staged, Some(&requirement))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("same publisher"), "{error:#}");
+        assert!(verify_reinstall_signature(&installed, &staged)
+            .await
+            .is_err());
+
+        capture(
+            Path::new("/usr/bin/codesign"),
+            &[
+                OsStr::new("--force"),
+                OsStr::new("--sign"),
+                OsStr::new("-"),
+                installed.as_os_str(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(installed_requirement(&installed).await.unwrap().is_none());
+
+        fs::remove_file(&installed).unwrap();
+        fs::write(&installed, "# not a signed executable").unwrap();
+        let error = installed_requirement(&installed).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Restore a verified copy"),
+            "{error:#}"
+        );
+    }
 
     #[tokio::test]
     async fn selfcheck_refuses_bad_candidate() {

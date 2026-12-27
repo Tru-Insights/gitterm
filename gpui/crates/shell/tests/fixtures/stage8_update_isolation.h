@@ -47,6 +47,54 @@ static int fixture_passwd(uid_t uid, struct passwd *pwd, char *buffer,
 }
 INTERPOSE(fixture_passwd, getpwuid_r);
 
+static CFPropertyListRef fixture_plist(const char *path, CFOptionFlags options) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8 *)path, strlen(path), false);
+    CFDataRef data = NULL;
+    Boolean read = CFURLCreateDataAndPropertiesFromResource(NULL, url, &data, NULL, NULL, NULL);
+    CFRelease(url);
+    if (!read)
+        return NULL;
+    CFPropertyListRef plist = CFPropertyListCreateWithData(NULL, data, options, NULL, NULL);
+    CFRelease(data);
+    return plist;
+}
+
+// Register the generated plist under the scratch label. Its executable and
+// arguments come from the real installer. Use the same isolation as the agent.
+static bool fixture_guard_plist(const char *original, const char *scoped) {
+    CFMutableDictionaryRef guard = (CFMutableDictionaryRef)fixture_plist(original, kCFPropertyListMutableContainers);
+    CFDictionaryRef candidate = fixture_plist(FIXTURE_HOME "/candidate.plist", kCFPropertyListImmutable);
+    bool wrote = false;
+    if (guard && candidate && CFGetTypeID(guard) == CFDictionaryGetTypeID() &&
+        CFGetTypeID(candidate) == CFDictionaryGetTypeID()) {
+        CFTypeRef label = CFDictionaryGetValue(guard, CFSTR("Label"));
+        CFTypeRef env = CFDictionaryGetValue(candidate, CFSTR("EnvironmentVariables"));
+        CFTypeRef args = CFDictionaryGetValue(guard, CFSTR("ProgramArguments"));
+        const void *expected_args[] = {
+            CFSTR(FIXTURE_HOME "/.local/bin/gitterm-v6-agent-guard"), CFSTR("update-guard"),
+        };
+        CFArrayRef expected = CFArrayCreate(NULL, expected_args, 2, &kCFTypeArrayCallBacks);
+        if (label && CFEqual(label, CFSTR(SERVICE ".update-guard")) &&
+            args && CFEqual(args, expected) && env && CFGetTypeID(env) == CFDictionaryGetTypeID()) {
+            CFDictionarySetValue(guard, CFSTR("Label"), CFSTR(FIXTURE_LABEL ".update-guard"));
+            CFDictionarySetValue(guard, CFSTR("EnvironmentVariables"), env);
+            CFDataRef data = CFPropertyListCreateData(NULL, guard, kCFPropertyListXMLFormat_v1_0, 0, NULL);
+            if (data) {
+                CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+                    NULL, (const UInt8 *)scoped, strlen(scoped), false);
+                wrote = CFURLWriteDataAndPropertiesToResource(url, data, NULL, NULL);
+                CFRelease(url);
+                CFRelease(data);
+            }
+        }
+        CFRelease(expected);
+    }
+    if (guard) CFRelease(guard);
+    if (candidate) CFRelease(candidate);
+    return wrote;
+}
+
 static int fixture_update_spawn(pid_t *pid, const char *path,
                                 const posix_spawn_file_actions_t *actions,
                                 const posix_spawnattr_t *attributes,
@@ -64,10 +112,17 @@ static int fixture_update_spawn(pid_t *pid, const char *path,
     if (!argv[1] || !argv[2])
         return EPERM;
     if (strcmp(argv[1], "bootstrap") == 0 && strcmp(argv[2], domain) == 0 &&
-        argv[3] && !argv[4] &&
-        (strcmp(argv[3], PLISTS SERVICE ".plist") == 0 ||
-         strcmp(argv[3], PLISTS SERVICE ".update-guard.plist") == 0)) {
-        return posix_spawnp(pid, path, actions, attributes, argv, envp);
+        argv[3] && !argv[4]) {
+        if (strcmp(argv[3], PLISTS SERVICE ".plist") == 0)
+            return posix_spawnp(pid, path, actions, attributes, argv, envp);
+        if (strcmp(argv[3], PLISTS SERVICE ".update-guard.plist") == 0) {
+            const char *scoped = PLISTS FIXTURE_LABEL ".update-guard.plist";
+            if (!fixture_guard_plist(argv[3], scoped))
+                return EPERM;
+            char *args[] = {argv[0], argv[1], argv[2], (char *)scoped, NULL};
+            return posix_spawnp(pid, path, actions, attributes, args, envp);
+        }
+        return EPERM;
     }
     if (argv[3] || (strcmp(argv[1], "print") != 0 &&
                     strcmp(argv[1], "bootout") != 0 &&

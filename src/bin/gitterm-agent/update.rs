@@ -281,16 +281,21 @@ async fn try_first_install(
     }
 
     let probe_paths = paths.clone();
-    let (job, both_missing) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (job, (has_binary, has_plist)) = tokio::task::spawn_blocking(move || -> Result<_> {
         Ok((
             update::installed_agent_job(&probe_paths)?,
-            install::installed_files(&probe_paths)? == (false, false),
+            install::installed_files(&probe_paths)?,
         ))
     })
     .await??;
-    if !both_missing && job.is_some_and(|pid| pid.is_some()) {
+    if (has_binary || has_plist) && job.is_some_and(|pid| pid.is_some()) {
         return Err("The running agent has an incomplete installation and no verified backup. Stop it before reinstalling.".into());
     }
+    let expected_hash = if has_binary {
+        package::verify_reinstall_signature(&paths.binary, source).await?
+    } else {
+        None
+    };
     let activity = async {
         let (running, connection) = inspect(paths).await?;
         let running = running.ok_or("running agent version unavailable")?;
@@ -316,7 +321,14 @@ async fn try_first_install(
             None if legacy => source,
             None => return Err("update requires --package <app>".into()),
         };
-        install::install_first(&paths, &source, packaged.as_deref(), job, &lock)
+        install::install_first(
+            &paths,
+            &source,
+            expected_hash.as_deref(),
+            packaged.as_deref(),
+            job,
+            &lock,
+        )
     })
     .await??;
     println!("done {AGENT_VERSION}");

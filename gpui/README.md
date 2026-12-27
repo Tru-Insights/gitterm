@@ -241,9 +241,60 @@ package. Before opening the Stage 8 desktop, check that both agents advertise
   during startup. Use `--retry-failed-package` only for an explicit retry of
   that package.
 
-To restore the agent, run its rollback while the Stage 8 bundle is still
-installed. During the first transition, use this while the receipt is
-activating or starting:
+To restore the agent after the first Stage 8 update has finished (`done`),
+quit GitTerm and run the offline restore below. It puts back the pre-Stage 8
+executable and LaunchAgent plist kept by that update. Use this pair only
+until the next agent update, which replaces both retained files. After that,
+your own pre-update backup is the only copy of the pre-Stage 8 pair.
+
+```sh
+agent_label=com.cree8.gitterm.v6.agent
+agent_plist="$HOME/Library/LaunchAgents/$agent_label.plist"
+```
+
+```sh
+(
+    set -eu
+    domain="gui/$(id -u)"
+    agent="$HOME/.local/bin/gitterm-v6-agent"
+    retained_plist="$HOME/.config/gitterm-v6-agent/.agent-update-retained.plist"
+    test -x "$agent.prev"
+    test -s "$retained_plist"
+    /usr/bin/codesign --verify --strict "$agent.prev"
+    for label in "$agent_label.update-guard" "$agent_label"; do
+        job="$domain/$label"
+        attempts=0
+        while :; do
+            if /bin/launchctl print "$job" >/dev/null 2>&1; then
+                if [ "$attempts" -eq 0 ]; then /bin/launchctl bootout "$job"; fi
+            elif [ "$?" -eq 113 ]; then
+                break
+            else
+                echo "Could not inspect $job." >&2
+                exit 1
+            fi
+            attempts=$((attempts + 1))
+            if [ "$attempts" -eq 10 ]; then
+                echo "$job is still loaded." >&2
+                exit 1
+            fi
+            sleep 1
+        done
+    done
+    cp -p "$agent.prev" "$agent.restore"
+    mv -f "$agent.restore" "$agent"
+    cp -p "$retained_plist" "$agent_plist.restore"
+    mv -f "$agent_plist.restore" "$agent_plist"
+    /bin/launchctl bootstrap "$domain" "$agent_plist"
+)
+```
+
+This restores the executable and plist while keeping current saved data.
+Restoring the saved data from your backup also discards work saved after that
+backup, including workspace edits, new tasks, and changes to saved chats.
+
+During the first transition, use the Stage 8 installer's guarded rollback
+while the receipt is activating or starting:
 
 ```sh
 scripts/install-gpui.sh --rollback-agent --before-done
@@ -255,10 +306,6 @@ pair that supports the active stores:
 ```sh
 scripts/install-gpui.sh --rollback-agent
 ```
-
-After the first transition reaches `done`, recovery to a pre-Stage 8 agent
-requires an offline restore from a matching pre-transition backup of the
-agent, its LaunchAgent plist, and the saved data.
 
 To restore the desktop bundle, run:
 

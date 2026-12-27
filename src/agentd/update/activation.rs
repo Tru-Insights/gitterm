@@ -1,5 +1,7 @@
 use std::{
     ffi::OsStr,
+    fs,
+    io::ErrorKind,
     path::Path,
     time::{Duration, Instant},
 };
@@ -229,9 +231,25 @@ async fn prepare_package(
     hash: String,
     receipt: &mut Receipt,
 ) -> Result<()> {
+    // Repair may have only the verified retained executable to authenticate
+    // its replacement. A present but unreadable installation still fails closed.
+    let mut installed = paths.binary.clone();
+    if receipt.use_retained_backup {
+        let path = installed.clone();
+        let missing = blocking(move || match fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        })
+        .await?;
+        if missing {
+            installed = paths.prev_binary();
+        }
+    }
     let staged = verify_package(
         package,
         hash,
+        &installed,
         paths.next_binary(),
         &paths.root,
         &paths.token(),
@@ -933,6 +951,13 @@ esac
             ),
         )
         .unwrap();
+        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        let installed_source = paths.home.join("installed.c");
+        fs::write(
+            &installed_source,
+            "#include <stdio.h>\nint main(void) { puts(\"5.0.0\"); return 0; }\n",
+        )
+        .unwrap();
         for (program, args) in [
             (
                 "/usr/bin/clang",
@@ -948,13 +973,28 @@ esac
                     bundle.as_os_str(),
                 ],
             ),
+            (
+                "/usr/bin/clang",
+                vec![
+                    installed_source.as_os_str(),
+                    OsStr::new("-o"),
+                    paths.binary.as_os_str(),
+                ],
+            ),
+            (
+                "/usr/bin/codesign",
+                vec![
+                    OsStr::new("--force"),
+                    OsStr::new("--sign"),
+                    OsStr::new("-"),
+                    paths.binary.as_os_str(),
+                ],
+            ),
         ] {
             capture(Path::new(program), &args).await.unwrap();
         }
         fs::create_dir_all(&paths.root).unwrap();
-        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
-        fs::write(&paths.binary, b"serving agent").unwrap();
         fs::write(&paths.plist, b"serving plist").unwrap();
         fs::write(paths.token(), b"fixture-token").unwrap();
         fs::set_permissions(paths.token(), fs::Permissions::from_mode(0o600)).unwrap();
@@ -968,8 +1008,6 @@ esac
 
     #[tokio::test]
     async fn plain_update_resumes_a_staged_retry_of_a_failed_package() {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
-
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::under(
             home.path().canonicalize().unwrap(),
@@ -977,8 +1015,6 @@ esac
         );
         let package = signed_stage_fixture(&paths).await;
         let hash = package_hash(&package).unwrap();
-        fs::write(&paths.binary, b"#!/bin/sh\nprintf '5.0.0\\n'\n").unwrap();
-        fs::set_permissions(&paths.binary, fs::Permissions::from_mode(0o700)).unwrap();
         plist::to_file_xml(&paths.plist, &plist::Dictionary::new()).unwrap();
 
         let mut failure = super::super::receipt::tests::sample();
@@ -1026,6 +1062,8 @@ esac
         );
         let package = signed_stage_fixture(&paths).await;
         let hash = package_hash(&package).unwrap();
+        let installed = hash_file(&paths.binary).unwrap();
+        assert_ne!(hash, installed);
         for (destination, point) in [
             (paths.next_binary(), Point::PartialCopy),
             (paths.next_plist(), Point::BeforeSync),
@@ -1088,7 +1126,7 @@ esac
             let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
             lock.reset_for_first_install().unwrap();
         }
-        assert_eq!(fs::read(&paths.binary).unwrap(), b"serving agent");
+        assert_eq!(hash_file(&paths.binary).unwrap(), installed);
         assert_eq!(fs::read(&paths.plist).unwrap(), b"serving plist");
     }
 

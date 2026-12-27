@@ -60,7 +60,7 @@ fi
 rehearse() {
     local output status=0
     output=$(mktemp) || return 1
-    RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --locked --lib -j "${CARGO_BUILD_JOBS:-3}" \
+    RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --locked -p gitterm-v6 --lib -j "${CARGO_BUILD_JOBS:-3}" \
         "$1" -- --ignored --exact --nocapture > "$output" 2>&1 || status=$?
     cat "$output"
     if [ "$status" -eq 0 ] &&
