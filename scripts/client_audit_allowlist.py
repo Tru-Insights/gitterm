@@ -18,6 +18,12 @@ def allowed_write(path, home, desktop, gpui, user_temp):
         if path.is_relative_to(prefix):
             return reason
 
+    # Seen once, empty, while AppKit started and before any crash could be
+    # written. Only the folder and its parents pass; anything inside fails.
+    crash_folder = home / "Library/Application Support/CrashReporter"
+    if path in {crash_folder, crash_folder.parent, crash_folder.parent.parent}:
+        return "empty system crash folder"
+
     if path.parent == desktop and path.name in {"gpui.stderr.log", "gpui.stderr.log.1"}:
         return "W1 scoped stderr log and rotation"
     if path.parent == gpui:

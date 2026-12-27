@@ -130,6 +130,13 @@ class LogControls(unittest.TestCase):
                                                 HOME, DESKTOP, GPUI, TEMP))
         self.check(records(trace(*(close(path) for path in files))), 0)
 
+    def test_only_the_empty_crash_folder_passes(self):
+        folder = HOME / "Library/Application Support/CrashReporter"
+        for path in (folder, folder.parent, folder.parent.parent):
+            self.assertIn("crash folder", allowed_write(path, HOME, DESKTOP, GPUI, TEMP))
+        for path in (folder / "gitterm-gpui.plist", folder.parent / "other", HOME / "Library/other", HOME):
+            self.assertIsNone(allowed_write(path, HOME, DESKTOP, GPUI, TEMP), path)
+
     def test_sequence_gaps_and_missing_capture_are_errors(self):
         rows = list(records(trace(close(GPUI / "startup-launch"), event("open", {"file": file(TEMP)}))))
         self.check(rows[:1] + rows[2:], 2, "global_seq_num gap")
