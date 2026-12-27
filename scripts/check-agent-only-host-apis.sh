@@ -53,6 +53,10 @@ reject_host_apis gitterm_compile_stage9_host_imports 'error[E0432]' \
     '`gitterm_browser::browser_control::html_preview_runner_in`' '`gitterm_browser::browser_engine`' \
     '`gitterm_browser::browser_mcp::prepare_scoped`' '`gitterm_browser::browser_mcp::prepare_scoped_reserved`' \
     '`gitterm_browser::browser_mcp::BrowserMcpServer`' \
+    '::BrowserControlService`' '::gate_html_preview`' '::html_preview_runner`' \
+    '::is_chrome_process`' '::preview_html`' '::verify_profile_released`' \
+    '::BrowserMcpConnection`' '::BrowserUiAdmission`' '::missing_browser_caller_error`' \
+    '`gitterm_browser::browser_mcp::prepare`' '::prepare_production_scoped`' \
     '`gitterm_core::attention_notifications::post_notification_script`' '`gitterm_core::codex_exec`' \
     '`gitterm_core::codex_runner::run_with`' '`gitterm_core::find::watch`' \
     '`gitterm_core::gh_identity::gh_command`' '`gitterm_core::gh_identity::repository_slug_for`' '`gitterm_core::gh_identity::resolve`' \

@@ -1,5 +1,7 @@
 //! Stage 8 desktop ownership guard. Resolve imports before inspecting paths so
 //! renames and public exports cannot hide an agent-only operation.
+#[path = "support/client_ownership_core_scan.rs"]
+mod client_ownership_core_scan;
 #[path = "support/gpui_source.rs"]
 mod gpui_source;
 
@@ -31,6 +33,8 @@ enum Effect {
     Listen,
     Write,
     Folder,
+    Watch,
+    Timer,
 }
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -128,6 +132,7 @@ fn classify(path: &str) -> Option<Effect> {
                     | "libc"
             )
         || listener_method(name) && matches!(parent, "warp" | "axum")
+        || parent == "libc" && matches!(name, "accept" | "accept4")
         || name == "start_server" && parent == "log_server"
     {
         return Some(Effect::Listen);
@@ -193,6 +198,26 @@ fn classify(path: &str) -> Option<Effect> {
     {
         return Some(Effect::Write);
     }
+    if matches!(
+        name,
+        "recommended_watcher" | "FSEventStreamCreate" | "FSEventStreamCreateRelativeToDevice"
+    ) || parent == "libc" && matches!(name, "kqueue" | "kevent")
+        || name == "new"
+            && matches!(
+                parent,
+                "RecommendedWatcher" | "PollWatcher" | "FsEventWatcher" | "INotifyWatcher"
+            )
+    {
+        return Some(Effect::Watch);
+    }
+    if path.starts_with("std::thread::") && matches!(name, "spawn" | "Builder" | "new" | "sleep")
+        || path == "smol::Timer"
+        || path.starts_with("smol::Timer::")
+        || path.starts_with("tokio::runtime::Builder")
+        || parent == "time" && matches!(name, "sleep" | "interval" | "timeout" | "timeout_at")
+    {
+        return Some(Effect::Timer);
+    }
     if folder_operation(name) && matches!(parent, "fs" | "Path" | "PathBuf" | "File" | "DirEntry")
         || parent == "libc" && matches!(name, "pathconf" | "stat" | "lstat" | "access")
     {
@@ -214,6 +239,7 @@ struct Inspect<'s> {
     scoped_task_environment: bool,
     command_body: Option<String>,
     options: Vec<BTreeSet<String>>,
+    client_spawn: Option<&'static str>,
 }
 
 impl Inspect<'_> {
@@ -318,6 +344,25 @@ impl Inspect<'_> {
             self.command_body = Some(self.code(body.span()));
         }
         self.function = parent;
+    }
+
+    fn spawn_arguments(
+        &mut self,
+        spawn: Option<&'static str>,
+        arguments: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+    ) {
+        let previous = self.client_spawn;
+        for argument in arguments {
+            let mut body = argument;
+            while let Expr::Paren(paren) = body {
+                body = &paren.expr;
+            }
+            if matches!(body, Expr::Closure(_) | Expr::Async(_)) {
+                self.client_spawn = spawn.or(previous);
+            }
+            self.visit_expr(argument);
+            self.client_spawn = previous;
+        }
     }
 
     fn macro_paths(&mut self, tokens: TokenStream) {
@@ -451,10 +496,18 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
         match expr {
             Expr::Call(call) => {
                 if let Expr::Path(path) = call.func.as_ref() {
-                    self.path_site(&segments(&path.path), path.span(), Some(call.span()));
-                    for arg in &call.args {
-                        self.visit_expr(arg);
-                    }
+                    let path_name = segments(&path.path);
+                    self.path_site(&path_name, path.span(), Some(call.span()));
+                    let spawn = (path_name == "tokio::spawn"
+                        || path_name == "tokio::task::spawn"
+                        || self
+                            .aliases
+                            .contains_key(path_name.split("::").next().unwrap())
+                            && self.resolved(&path_name).iter().any(|path| {
+                                matches!(path.as_str(), "tokio::spawn" | "tokio::task::spawn")
+                            }))
+                    .then_some("tokio::spawn");
+                    self.spawn_arguments(spawn, &call.args);
                     return;
                 }
             }
@@ -463,10 +516,22 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
             }
             Expr::MethodCall(call) => {
                 self.visit_expr(&call.receiver);
-                for argument in &call.args {
-                    self.visit_expr(argument);
-                }
                 let name = call.method.to_string();
+                let spawn = match (&*call.receiver, name.as_str()) {
+                    (Expr::Path(path), name) if path.path.is_ident("cx") => match name {
+                        "spawn" => Some("cx.spawn"),
+                        "spawn_in" => Some("cx.spawn_in"),
+                        "background_spawn" => Some("cx.background_spawn"),
+                        _ => None,
+                    },
+                    (Expr::MethodCall(receiver), "spawn")
+                        if receiver.method == "background_executor" =>
+                    {
+                        Some("background_executor().spawn")
+                    }
+                    _ => None,
+                };
+                self.spawn_arguments(spawn, &call.args);
                 let spell = |expr: &Expr| self.code(expr.span()).trim_start_matches('&').to_owned();
                 match name.as_str() {
                     "arg" => self
@@ -486,6 +551,7 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
                     _ => {}
                 }
                 let effect = match name.as_str() {
+                    "timer" => Some(Effect::Timer),
                     name if folder_operation(name) => Some(Effect::Folder),
                     name if listener_method(name) => Some(Effect::Listen),
                     "set_len" | "create_private_dir" | "flush_outbox" => Some(Effect::Write),
@@ -503,6 +569,20 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
                     self.site(effect, self.code(call.span()), call.method.span());
                 }
                 return;
+            }
+            Expr::Loop(loop_) if let Some(spawn) = self.client_spawn => {
+                self.site(
+                    Effect::Timer,
+                    format!("loop in {spawn}"),
+                    loop_.loop_token.span,
+                );
+            }
+            Expr::While(loop_) if let Some(spawn) = self.client_spawn => {
+                self.site(
+                    Effect::Timer,
+                    format!("while in {spawn}"),
+                    loop_.while_token.span,
+                );
             }
             _ => {}
         }
@@ -556,7 +636,10 @@ fn inspect(source: &str) -> Inspect<'_> {
 }
 
 fn inspect_file<'s>(source: &'s str, file: &syn::File) -> Inspect<'s> {
-    let production = Production::new(file);
+    inspect_with(source, file, Production::new(file))
+}
+
+fn inspect_with<'s>(source: &'s str, file: &syn::File, production: Production) -> Inspect<'s> {
     let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
     let mut globs = Vec::new();
     for item in &production.imports {
@@ -595,6 +678,7 @@ fn inspect_file<'s>(source: &'s str, file: &syn::File) -> Inspect<'s> {
         scoped_task_environment: false,
         command_body: None,
         options: Vec::new(),
+        client_spawn: None,
     };
     for item in inspect.production.imports.clone() {
         let operation = format!("use {}", item.path);

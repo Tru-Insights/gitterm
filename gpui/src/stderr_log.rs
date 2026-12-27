@@ -32,6 +32,7 @@ fn redirect_to_log() -> io::Result<()> {
     redirect_file_descriptors(&mut log)
 }
 
+#[allow(clippy::disallowed_methods, reason = "client-owned: W1")]
 fn prepare_log(config_dir: &Path, version: &str, pid: u32) -> io::Result<std::fs::File> {
     std::fs::create_dir_all(config_dir)?;
     let path = config_dir.join(LOG_NAME);
@@ -62,6 +63,7 @@ fn prepare_log(config_dir: &Path, version: &str, pid: u32) -> io::Result<std::fs
     Ok(log)
 }
 
+#[allow(clippy::disallowed_methods, reason = "client-owned: W1")]
 fn rotate_if_oversized(path: &Path) -> io::Result<bool> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,

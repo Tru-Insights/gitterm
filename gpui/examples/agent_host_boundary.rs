@@ -78,9 +78,16 @@ pub fn stage8_host_imports() {
 pub fn stage9_host_imports() {
     use gitterm_browser::{
         agent_browser::AgentBrowserEngine,
-        browser_control::{BrowserController, html_preview_runner_in},
+        browser_control::{
+            BrowserControlService, BrowserController, gate_html_preview, html_preview_runner,
+            html_preview_runner_in, is_chrome_process, preview_html, verify_profile_released,
+        },
         browser_engine::BrowserEngine,
-        browser_mcp::{BrowserMcpServer, prepare_scoped, prepare_scoped_reserved},
+        browser_mcp::{
+            BrowserMcpConnection, BrowserMcpServer, BrowserUiAdmission,
+            missing_browser_caller_error, prepare, prepare_production_scoped, prepare_scoped,
+            prepare_scoped_reserved,
+        },
     };
     use gitterm_core::{
         attention_notifications::post_notification_script,
@@ -128,7 +135,22 @@ pub fn stage9_host_imports() {
         prepare_scoped,
         prepare_scoped_reserved,
     );
-    let _ = html_preview_runner_in;
+    let _ = (
+        html_preview_runner_in,
+        html_preview_runner,
+        gate_html_preview,
+        is_chrome_process,
+        preview_html,
+        verify_profile_released,
+        prepare_production_scoped,
+        missing_browser_caller_error,
+    );
+    let _ = |path: &std::path::Path| prepare(path, "host-probe", "host-probe");
+    let _ = std::marker::PhantomData::<(
+        BrowserControlService,
+        BrowserMcpConnection,
+        BrowserUiAdmission,
+    )>;
 }
 
 #[cfg(gitterm_compile_stage9_layout_writer)]

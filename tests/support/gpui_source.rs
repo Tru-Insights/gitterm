@@ -12,6 +12,14 @@ use std::{
 use syn::{punctuated::Punctuated, spanned::Spanned, visit::Visit, Meta, Token, UseTree};
 
 pub fn shipped(attrs: &[syn::Attribute]) -> bool {
+    included(attrs, false)
+}
+
+pub fn client_core(attrs: &[syn::Attribute]) -> bool {
+    included(attrs, true)
+}
+
+fn included(attrs: &[syn::Attribute], client_core: bool) -> bool {
     attrs.iter().all(|attr| {
         if attr
             .path()
@@ -22,13 +30,17 @@ pub fn shipped(attrs: &[syn::Attribute]) -> bool {
             return false;
         }
         !attr.path().is_ident("cfg")
-            || attr.parse_args::<Meta>().ok().and_then(|m| cfg(&m)) != Some(false)
+            || attr
+                .parse_args::<Meta>()
+                .ok()
+                .and_then(|m| cfg(&m, client_core))
+                != Some(false)
     })
 }
 
 // Unknown target predicates and optional features can be active. Preserve both
 // branches when their value is unknown.
-fn cfg(meta: &Meta) -> Option<bool> {
+fn cfg(meta: &Meta, client_core: bool) -> Option<bool> {
     match meta {
         Meta::Path(path) if path.is_ident("test") || path.is_ident("windows") => Some(false),
         Meta::Path(path) if path.is_ident("unix") => Some(true),
@@ -46,13 +58,22 @@ fn cfg(meta: &Meta) -> Option<bool> {
             if pair.path.is_ident("feature") && value.value() == "test-local-pty" {
                 return Some(false);
             }
+            if client_core
+                && pair.path.is_ident("feature")
+                && matches!(
+                    value.value().as_str(),
+                    "agent-host" | "claude-native-host" | "acp-host" | "agent-connection-secrets"
+                )
+            {
+                return Some(false);
+            }
             None
         }
         Meta::List(list) => {
             let predicates = list
                 .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
                 .unwrap();
-            let mut values = predicates.iter().map(cfg);
+            let mut values = predicates.iter().map(|meta| cfg(meta, client_core));
             if list.path.is_ident("not") {
                 return values.next().flatten().map(|v| !v);
             }
@@ -74,6 +95,8 @@ fn cfg(meta: &Meta) -> Option<bool> {
         _ => None,
     }
 }
+
+type Include = fn(&[syn::Attribute]) -> bool;
 
 pub fn walk(gpui: &Path, mut visit: impl FnMut(&Path, &str, &syn::File)) {
     let gpui = gpui.canonicalize().unwrap();
@@ -114,9 +137,25 @@ pub fn walk(gpui: &Path, mut visit: impl FnMut(&Path, &str, &syn::File)) {
                 .filter(|p| p.is_file())
             {
                 let directory = path.parent().unwrap();
-                walk_file(&gpui, &path, directory, &mut visited, &mut visit);
+                walk_file(&gpui, &path, directory, shipped, &mut visited, &mut visit);
             }
         }
+    }
+}
+
+pub fn walk_client_core(repo: &Path, mut visit: impl FnMut(&Path, &str, &syn::File)) {
+    let repo = repo.canonicalize().unwrap();
+    let mut visited = HashSet::new();
+    for package in ["gitterm-core", "gitterm-browser"] {
+        let directory = repo.join("crates").join(package).join("src");
+        walk_file(
+            &repo,
+            &directory.join("lib.rs"),
+            &directory,
+            client_core,
+            &mut visited,
+            &mut visit,
+        );
     }
 }
 
@@ -124,6 +163,7 @@ fn walk_file(
     gpui: &Path,
     path: &Path,
     directory: &Path,
+    include: Include,
     visited: &mut HashSet<PathBuf>,
     visit: &mut impl FnMut(&Path, &str, &syn::File),
 ) {
@@ -135,7 +175,7 @@ fn walk_file(
     }
     let source = fs::read_to_string(&path).unwrap();
     let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-    if !shipped(&file.attrs) {
+    if !include(&file.attrs) {
         return;
     }
     visit(
@@ -144,7 +184,7 @@ fn walk_file(
         &source,
         &file,
     );
-    walk_items(gpui, &path, directory, &file.items, visited, visit);
+    walk_items(gpui, &path, directory, &file.items, include, visited, visit);
 }
 
 fn walk_items(
@@ -152,16 +192,17 @@ fn walk_items(
     path: &Path,
     directory: &Path,
     items: &[syn::Item],
+    include: Include,
     visited: &mut HashSet<PathBuf>,
     visit: &mut impl FnMut(&Path, &str, &syn::File),
 ) {
     for item in items {
         match item {
-            syn::Item::Mod(module) if shipped(&module.attrs) => {
+            syn::Item::Mod(module) if include(&module.attrs) => {
                 let name = module.ident.to_string();
                 let child_dir = directory.join(&name);
                 if let Some((_, items)) = &module.content {
-                    walk_items(gpui, path, &child_dir, items, visited, visit);
+                    walk_items(gpui, path, &child_dir, items, include, visited, visit);
                     continue;
                 }
                 let explicit = module.attrs.iter().find_map(|attr| {
@@ -189,12 +230,12 @@ fn walk_items(
                 } else {
                     (child_dir.join("mod.rs"), child_dir)
                 };
-                walk_file(gpui, &file, &module_dir, visited, visit);
+                walk_file(gpui, &file, &module_dir, include, visited, visit);
             }
-            syn::Item::Macro(item) if item.mac.path.is_ident("include") && shipped(&item.attrs) => {
+            syn::Item::Macro(item) if item.mac.path.is_ident("include") && include(&item.attrs) => {
                 let literal: syn::LitStr = item.mac.parse_body().expect("shipped include! path");
                 let file = path.parent().unwrap().join(literal.value());
-                walk_file(gpui, &file, directory, visited, visit);
+                walk_file(gpui, &file, directory, include, visited, visit);
             }
             _ => {}
         }
@@ -215,14 +256,19 @@ pub struct Production {
 }
 impl Production {
     pub fn new(file: &syn::File) -> Self {
+        Self::with_filter(file, shipped)
+    }
+
+    pub fn with_filter(file: &syn::File, include: Include) -> Self {
         let mut parsed = Parsed {
+            include,
             rules: &[],
             excluded: Vec::new(),
             imports: Vec::new(),
             command_aliases: Vec::new(),
             uses: Vec::new(),
         };
-        if shipped(&file.attrs) {
+        if include(&file.attrs) {
             parsed.visit_file(file);
         } else {
             parsed.excluded.push(file.span().byte_range());
@@ -250,6 +296,7 @@ impl Production {
 }
 
 struct Parsed {
+    include: Include,
     rules: &'static [&'static str],
     excluded: Vec<Range<usize>>,
     imports: Vec<(usize, &'static str)>,
@@ -259,7 +306,7 @@ struct Parsed {
 
 impl Parsed {
     fn exclude(&mut self, attrs: &[syn::Attribute], node: &impl Spanned) -> bool {
-        let test_only = !shipped(attrs);
+        let test_only = !(self.include)(attrs);
         if test_only {
             self.excluded.push(node.span().byte_range());
         }
@@ -453,6 +500,7 @@ pub fn operations_in(
         return Vec::new();
     }
     let mut parsed = Parsed {
+        include: shipped,
         rules,
         excluded: Vec::new(),
         imports: Vec::new(),
