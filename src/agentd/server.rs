@@ -50,7 +50,6 @@ mod content;
 #[cfg(target_os = "macos")]
 mod content_fd;
 pub(super) mod folder_facts;
-#[cfg(target_os = "macos")]
 mod listeners;
 pub(super) mod maintenance;
 #[cfg(target_os = "macos")]
@@ -2180,7 +2179,15 @@ impl GitTermAgent for GitTermAgentService {
                 .stage4
                 .as_ref()
                 .and_then(|stage4| stage4.host.host_settings())
-                .map(|store| store.snapshot());
+                .map(|store| {
+                    let snapshot = store.snapshot();
+                    let revision = snapshot
+                        .groups
+                        .iter()
+                        .find(|group| group.name == gitterm_core::stage4_settings::GUIDELINES_GROUP)
+                        .map_or(0, |group| group.revision);
+                    Arc::new((snapshot.guidelines.clone(), revision))
+                });
             #[cfg(not(target_os = "macos"))]
             let settings = None;
             Some((self.workspace_config_root()?.to_path_buf(), settings))

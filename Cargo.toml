@@ -58,6 +58,8 @@ ring = "0.17"
 tokio-tungstenite = "0.21"
 url = "2.5"
 rmcp = { version = "2.2", features = ["server", "transport-streamable-http-server"] }
+# Private temporary files and folders for agent state, terminals and artifacts.
+tempfile = "3"
 
 # Finds and quits an installed Iced desktop (src/iced_retirement.rs and the
 # agent's desktop install route).
@@ -74,8 +76,6 @@ objc2 = "0.5"
 # The agent installation's Keychain binding (src/agentd/device_identity.rs).
 # Already in the tree through gitterm-mobile, so it adds no crates.
 security-framework = "3"
-# Owner-only temporary files and directories for Stage 8 artifacts.
-tempfile = "3"
 
 [features]
 find-test-fixture = []
