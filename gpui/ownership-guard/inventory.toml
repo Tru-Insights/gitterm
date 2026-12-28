@@ -143,6 +143,6 @@ site = [
     { file = "crates/terminal/src/agent.rs", function = "runtime", pattern = "tokio::runtime::Builder::new_multi_thread()", owner = "T9", reason = "Drive an agent client request, stream, or reconnect away from the GPUI thread." },
     { file = "crates/terminal/src/services.rs", function = "service", pattern = "std::thread::Builder::new()", owner = "T7", reason = "Drive an agent client request, stream, or reconnect away from the GPUI thread." },
     { file = "crates/terminal/src/session.rs", function = "wait_or_stop", pattern = "tokio::time::timeout_at(until,self.changed())", owner = "T7", reason = "Drive an agent client request, stream, or reconnect away from the GPUI thread." },
-    { file = "crates/terminal/src/view.rs", function = "initialize", pattern = "cx.background_executor().timer(Duration::from_millis(16))", owner = "T6", reason = "Schedule terminal presentation ticks." },
-    { file = "crates/terminal/src/view.rs", function = "initialize", pattern = "loop in cx.spawn", owner = "T6", reason = "Schedule terminal presentation ticks." },
+    { file = "crates/terminal/src/view.rs", function = "initialize", pattern = "loop in cx.spawn", owner = "T6", reason = "Paint terminal output when its reader wakes the view." },
+    { file = "crates/terminal/src/view.rs", function = "poll_services", pattern = "cx.background_executor().timer(self.find_retry-now)", owner = "T6", reason = "Retry a contended terminal search, only while one is waiting." },
 ]

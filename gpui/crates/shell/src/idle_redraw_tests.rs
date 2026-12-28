@@ -88,6 +88,7 @@ fn idle_live_shell_with_hidden_terminal_chat_and_sidebar_stops_notifying(cx: &mu
     for _ in 0..5 {
         h2_tests::draw(cx);
         cx.executor().advance_clock(Duration::from_millis(20));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
     }
     shell.read_with(cx, |shell, cx| {
         assert!(shell.active_chat_pane(cx).is_some());
@@ -109,6 +110,9 @@ fn idle_live_shell_with_hidden_terminal_chat_and_sidebar_stops_notifying(cx: &mu
         notifies.get() > 0,
         "adopted terminal changes still reach Shell"
     );
+    // TestPlatform draws dirty views without dispatching the display callback.
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
     notifies.set(0);
     for _ in 0..300 {
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -946,7 +950,11 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
     if let Some((local, mini)) = &watches {
         local.assert_one_watch();
         mini.assert_one_watch();
-        assert!((71..=213).contains(&typing_redraw_tests::ATTENTION.get()));
+        assert_eq!(
+            typing_redraw_tests::ATTENTION.get(),
+            0,
+            "idle clock checks reuse the published attention rows"
+        );
     }
     assert_eq!(stage4.writes(), 0, "Stage 4 writes while idle");
     assert_eq!(
@@ -1323,4 +1331,130 @@ fn picks_made_during_a_workspace_save_apply_when_it_ends(cx: &mut TestAppContext
     });
     finish(cx);
     assert_eq!(active(cx).0, second);
+}
+
+thread_local! {
+    pub(super) static IDLE_TASK_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[gpui::test]
+fn quiet_workspace_with_focused_composer_has_no_redraw_beyond_the_caret(cx: &mut TestAppContext) {
+    use gitterm_terminal::TerminalView;
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let checkout = tempfile::tempdir_in("/private/tmp").unwrap();
+    let (_root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"] = serde_json::json!([{
+            "name": "Idle fixture", "abbrev": "I", "color": "blue",
+            "dir": checkout.path(), "active_tab": 0,
+            "tabs": vec![serde_json::json!({"dir": checkout.path()}); 6],
+        }]);
+    });
+    cx.simulate_resize(size(px(1400.), px(800.)));
+    cx.update(|window, cx| {
+        crate::theme::apply_settings(&crate::settings::FixtureSettings::default(), None, cx);
+        // Isolate other redraw sources while leaving the input focused.
+        gpui_component::Theme::update(cx, |theme| {
+            theme.cursor_blink = gpui_component::input::CursorBlink::steady();
+        });
+        window.activate_window();
+    });
+    let terminals = shell.update_in(cx, |shell, window, cx| {
+        let state = shell.active(cx);
+        let mut terminals = Vec::new();
+        let mut subscriptions = Vec::new();
+        for session in &state.sessions {
+            let pane = state.panes[&session_pane_id(session.id)].clone();
+            let terminal =
+                cx.new(|cx| TerminalView::new_deferred(Default::default(), Default::default(), cx));
+            subscriptions.push(adopt_view(
+                &pane,
+                terminal.clone(),
+                sessions::fresh_target(),
+                window,
+                cx,
+            ));
+            terminals.push(terminal);
+        }
+        shell._subscriptions.extend(subscriptions);
+        shell.new_claude_chat(None, window, cx);
+        terminals
+    });
+    assert_eq!(terminals.len(), 6);
+    let chat = shell.read_with(cx, |shell, cx| {
+        let pane = shell.active_chat_pane(cx).unwrap();
+        let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
+            panic!("expected embedded chat");
+        };
+        chat.read(cx).test_view()
+    });
+    let _repo_fixture = wait_for_idle_loads(&shell, cx);
+    let tasks: Vec<_> = (0..1000)
+        .map(|index| {
+            let mut task =
+                tasks::fixture_task(&format!("idle-{index}"), "Idle fixture task", "task/idle");
+            task.workspace.location = gitterm_core::tasks::WorkspaceLocationIdentity::Local {
+                directory: checkout.path().into(),
+            };
+            task
+        })
+        .collect();
+    shell.update(cx, |shell, cx| {
+        shell.roster_facts = Some(std::sync::Arc::new(data::RosterFacts {
+            workspace_tasks: [(
+                shell.active(cx).workspace.id,
+                tasks.iter().map(|task| task.task_id.clone()).collect(),
+            )]
+            .into(),
+            tasks,
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    chat.update_in(cx, |chat, window, cx| {
+        chat.set_read_only(None, cx);
+        chat.focus_composer(window, cx);
+    });
+    h2_tests::draw(cx);
+    assert!(cx.update(|window, cx| {
+        window.is_window_active() && chat.read(cx).composer_focus_handle(cx).is_focused(window)
+    }));
+    for _ in 0..200 {
+        cx.executor().advance_clock(Duration::from_millis(10));
+    }
+    let reads = IDLE_TASK_VISITS.get();
+    let renders = SHELL_RENDERS.get();
+    let wakes: Vec<_> = terminals
+        .iter()
+        .map(|terminal| terminal.read_with(cx, |view, _| view.idle_probe()[0]))
+        .collect();
+    for _ in 0..3000 {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        SHELL_RENDERS.get(),
+        renders,
+        "idle clocks did not dirty the window"
+    );
+    assert_eq!(
+        IDLE_TASK_VISITS.get(),
+        reads,
+        "idle did not examine task records"
+    );
+    for (terminal, wake) in terminals.iter().zip(wakes) {
+        assert_eq!(terminal.read_with(cx, |view, _| view.idle_probe()[0]), wake);
+    }
+
+    shell.update(cx, |shell, cx| shell.chrome.invalidate_pulse(cx));
+    cx.run_until_parked();
+    assert!(
+        SHELL_RENDERS.get() > renders,
+        "exercise a real spine invalidation"
+    );
+    assert_eq!(
+        IDLE_TASK_VISITS.get(),
+        reads,
+        "the attention pulse reused task rows"
+    );
 }

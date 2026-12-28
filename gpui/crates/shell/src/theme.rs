@@ -283,6 +283,9 @@ pub fn apply(dark: bool, window: Option<&mut Window>, cx: &mut App) {
         t.list_active_border = rgb(p.blue).into();
         t.info = rgb(p.blue).into();
         t.caret = rgb(p.text).into();
+        t.cursor_blink =
+            gpui_component::input::CursorBlink::blinking(std::time::Duration::from_millis(500))
+                .with_idle_timeout(std::time::Duration::from_secs(10));
         t.success = rgb(p.green).into();
         t.warning = rgb(p.yellow).into();
         t.danger = rgb(p.red).into();
@@ -294,6 +297,70 @@ mod tests {
     use super::*;
     use crate::settings::FixtureSettings;
     use gpui::{AppContext as _, Hsla, TestAppContext};
+
+    #[gpui::test]
+    fn focused_caret_blinks_then_idles_until_the_next_edit(cx: &mut TestAppContext) {
+        use gpui::{Context, Entity, Focusable, IntoElement, Render};
+        use gpui_component::input::{Textarea, TextareaState};
+        use std::time::Duration;
+
+        struct Editor {
+            input: Entity<TextareaState>,
+            renders: usize,
+        }
+        impl Render for Editor {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                Textarea::new(&self.input)
+            }
+        }
+
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            apply_settings(&FixtureSettings::default(), None, cx);
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| Editor {
+            input: cx.new(|cx| TextareaState::new(window, cx)),
+            renders: 0,
+        });
+        let input = editor.read_with(cx, |editor, _| editor.input.clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        crate::h2_tests::draw(cx);
+        assert!(cx.update(|window, cx| {
+            window.is_window_active() && input.read(cx).focus_handle(cx).is_focused(window)
+        }));
+
+        let renders =
+            |cx: &mut gpui::VisualTestContext| editor.read_with(cx, |editor, _| editor.renders);
+        let blink_after_typing = |key, expected, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_input(key);
+            cx.run_until_parked();
+            assert_eq!(
+                input.read_with(cx, |input, _| input.value()).as_ref(),
+                expected
+            );
+            let before = renders(cx);
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+            assert!(renders(cx) > before, "typing must start a blink");
+        };
+        blink_after_typing("a", "a", cx);
+        cx.executor().advance_clock(Duration::from_millis(9500));
+        cx.run_until_parked();
+        let idle = renders(cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            renders(cx),
+            idle,
+            "a focused caret must stop repainting after ten seconds"
+        );
+        blink_after_typing("b", "ab", cx);
+    }
 
     #[gpui::test]
     fn terminal_view_uses_shared_font_settings(cx: &mut TestAppContext) {

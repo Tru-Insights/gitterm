@@ -549,16 +549,27 @@ impl Backend {
         self.scroll(term, delta);
     }
     pub fn resize_cells(&mut self, cols: usize, rows: usize) {
-        if self.startup_output_pending && !self.events.output_ready() {
-            self.deferred_resize = Some((cols, rows));
-            return;
-        }
-        self.size.num_cols = cols.clamp(2, u16::MAX as usize) as u16;
-        self.size.num_lines = rows.clamp(1, u16::MAX as usize) as u16;
-        if !self.size.same_terminal_geometry(&self.applied_size) {
+        if self.resize_viewport(cols, rows) {
             self.events.mark_dirty();
         }
     }
+
+    pub(crate) fn resize_viewport(&mut self, cols: usize, rows: usize) -> bool {
+        if self.startup_output_pending && !self.events.output_ready() {
+            self.deferred_resize = Some((cols, rows));
+            return false;
+        }
+        let cols = cols.clamp(2, u16::MAX as usize) as u16;
+        let rows = rows.clamp(1, u16::MAX as usize) as u16;
+        if (cols, rows) == (self.size.num_cols, self.size.num_lines) {
+            return false;
+        }
+        self.size.num_cols = cols;
+        self.size.num_lines = rows;
+        self.events.mark_snapshot_dirty();
+        true
+    }
+
     pub fn clear_screen(&mut self) {
         self.pending_clear = true;
         self.events.mark_dirty();
@@ -627,7 +638,9 @@ impl Backend {
         }
         self.pending_bottom
             .store(true, std::sync::atomic::Ordering::Release);
-        self.events.mark_dirty();
+        if self.last_content.display_offset != 0 {
+            self.events.mark_dirty();
+        }
         true
     }
 

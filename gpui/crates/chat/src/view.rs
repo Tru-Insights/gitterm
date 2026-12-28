@@ -602,6 +602,7 @@ impl ChatView {
         if !self.roster_open {
             self.roster_clocks.clear();
         }
+        self.sync_activity_tick(cx);
         cx.notify();
     }
 
@@ -671,12 +672,14 @@ impl ChatView {
     }
 
     fn sync_activity_tick(&mut self, cx: &mut Context<Self>) {
-        let live = self.composer_state.streaming
-            || self.roster.iter().any(|row| {
-                row.state.is_live()
-                    && !self.roster_hidden.contains(&row.id)
-                    && (self.external_runs_visible || !row.id.starts_with("cx:"))
-            });
+        let live = self.external_runs_visible
+            && (self.composer_state.streaming
+                || !self.timed_cards.is_empty()
+                || (self.roster_open
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.state.is_live() && !self.roster_hidden.contains(&row.id))));
         if !live {
             self.activity_tick = None;
         } else if self.activity_tick.is_none() {

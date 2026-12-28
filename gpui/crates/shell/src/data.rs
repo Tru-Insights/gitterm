@@ -7,6 +7,8 @@ use gpui::App;
 #[derive(Default, Clone)]
 pub(crate) struct RosterFacts {
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
+    // Separate identity for consumers that do not read the worker or tab rows.
+    pub task_revision: std::sync::Arc<()>,
     pub workspace_tasks: std::collections::HashMap<WorkspaceId, std::collections::HashSet<String>>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
@@ -75,6 +77,7 @@ impl RosterFacts {
         let mut paths = CanonicalPathMemo::new(keys);
         Self {
             tasks: store.tasks().to_vec(),
+            task_revision: Default::default(),
             workspace_tasks: workspace_task_ids(catalog.open(), store.tasks(), &mut paths),
             workers: store.delegations().iter().rev().cloned().collect(),
             tabs: catalog

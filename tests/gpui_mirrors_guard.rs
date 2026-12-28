@@ -85,7 +85,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("chat/src/view/visual.rs", "ensure_surface", "timer(Duration::from_millis(30))"),
     ("shell/src/content/window.rs", "new", "timer(Duration::from_millis(30))"),
     ("shell/src/dictation.rs", "pulse", "timer(Duration::from_millis(500))"),
-    ("terminal/src/view.rs", "initialize", "timer(Duration::from_millis(16))"),
+    ("terminal/src/view.rs", "poll_services", "timer(self.find_retry-now)"),
     // Stream retry delays, TaskHost stream startup/cleanup, and coalesced demand.
     ("shell/src/task_host_mirror.rs", "start_task_mirror", "timer(backoff)"),
     ("shell/src/task_host_mirror.rs", "start_task_mirror", "timer(Duration::from_secs(15))"),

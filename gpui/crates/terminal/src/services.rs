@@ -129,6 +129,7 @@ impl Backend {
                     .and_then(|(term, revision)| work(term, revision));
                 drop(release);
                 let _ = send.send(result);
+                events.wake_view();
             });
         if let Err(error) = result {
             self.service_busy.store(false, Ordering::Release);

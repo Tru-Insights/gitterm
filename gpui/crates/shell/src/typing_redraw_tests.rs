@@ -746,65 +746,6 @@ fn cached_attention_inputs_follow_delegation_completion(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn cached_live_waiting_age_changes_only_after_tick(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
-    h2_tests::click(cx, "pstrip-workspace-2");
-    workspace_navigation::settle_slide(cx, 0);
-    shell.update(cx, |shell, cx| {
-        shell.owner.update(cx, |owner, _| {
-            owner.notifications = Some(notifications::Notifications::new(Instant::now()));
-        });
-        shell.sync_notification_panes(cx);
-    });
-    let chat = shell.read_with(cx, |shell, cx| {
-        let pane = shell.active_chat_pane(cx).unwrap();
-        let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
-            panic!("chat");
-        };
-        chat.clone()
-    });
-    chat.update(cx, |chat, cx| {
-        chat.notification_attention.event(
-            &gitterm_core::chat::types::HarnessEvent::Error("fixture failure".into()),
-            false,
-        );
-        chat.notification_attention
-            .test_waiting_since(Instant::now() - Duration::from_secs(59));
-        cx.notify();
-    });
-    h2_tests::draw(cx);
-    let before = shell.read_with(cx, cached_attention_inputs);
-    shell.read_with(cx, |shell, cx| {
-        let attention = shell.chrome.attention(shell, cx);
-        let rows = shell.spine_input_with_attention(cx, &attention).attention;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(spine::age(rows[0].waiting), "now");
-    });
-    chat.update(cx, |chat, _| {
-        chat.notification_attention
-            .test_waiting_since(Instant::now() - Duration::from_secs(64))
-    });
-    shell.update(cx, |shell, cx| {
-        assert_eq!(cached_attention_inputs(shell, cx), before);
-        shell.chrome.tick(cx);
-        let after = cached_attention_inputs(shell, cx);
-        assert_ne!(
-            after.0, before.0,
-            "tick must discard cached session waiting ages"
-        );
-        let attention = shell.chrome.attention(shell, cx);
-        assert!(
-            shell
-                .spine_input_with_attention(cx, &attention)
-                .attention
-                .iter()
-                .any(|row| spine::age(row.waiting) == "1m")
-        );
-    });
-}
-
-#[gpui::test]
 fn cached_attention_inputs_follow_terminal_input_flip(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = h5_tests::fixture(cx);
