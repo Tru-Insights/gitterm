@@ -13,10 +13,10 @@
 //! [`WorkNotes`] is the pure schedule; the runtime runner does one job's git work and
 //! blocks.
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -394,7 +394,7 @@ pub fn push_failure_reason(stderr: &str) -> String {
 // ---------------------------------------------------------------------------
 // Git (blocking; never on the UI thread).
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn git(root: &Path) -> Command {
     let mut command = crate::git_status::git_command();
     command.current_dir(root).stdin(Stdio::null());
@@ -402,7 +402,7 @@ fn git(root: &Path) -> Command {
 }
 
 /// Runs git in `root`; stdout on success, else the operation and stderr.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = git(root)
         .args(args)
@@ -420,7 +420,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// `:(literal)<path>`: a path git matches as written.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn literal(path: &str) -> String {
     format!(":(literal){path}")
 }
@@ -429,13 +429,13 @@ fn literal(path: &str) -> String {
 /// There is no default writer and constructing a scheduler grants no authority.
 /// The host must supply its existing ownership/isolation policy before calling
 /// `authorize`; preview readers never construct this capability.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 #[derive(Debug)]
 pub struct NotesWriter {
     root: PathBuf,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 impl NotesWriter {
     pub fn authorize(root: PathBuf, enabled: bool) -> Result<Self, String> {
         if !enabled {
@@ -462,7 +462,7 @@ impl NotesWriter {
 
 /// Does a scheduled job. Read jobs need no writer. Mutations derive their root
 /// from explicit authority and refuse a mismatched scheduler root before IO.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn run(root: &Path, job: Job, writer: Option<&NotesWriter>) -> JobResult {
     match job {
         Job::Probe => JobResult::Probe(probe(root)),
@@ -490,7 +490,7 @@ pub fn run(root: &Path, job: Job, writer: Option<&NotesWriter>) -> JobResult {
 
 /// `Ok` when `root` is a git repo's top level (not a folder inside a
 /// bigger repo) with an `origin` remote.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn probe(root: &Path) -> Result<(), String> {
     if !root.is_dir() {
         return Err("no such folder".to_string());
@@ -513,7 +513,7 @@ pub fn probe(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn porcelain(root: &Path) -> Result<String, String> {
     git_output(
         root,
@@ -522,13 +522,13 @@ fn porcelain(root: &Path) -> Result<String, String> {
 }
 
 /// The uncommitted state, `None` when clean.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn status(root: &Path) -> Result<Option<Fingerprint>, String> {
     let listing = porcelain(root)?;
     Ok(fingerprint(root, listing))
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn fingerprint(root: &Path, listing: String) -> Option<Fingerprint> {
     if listing.is_empty() {
         return None;
@@ -544,7 +544,7 @@ fn fingerprint(root: &Path, listing: String) -> Option<Fingerprint> {
     })
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn staged_paths(root: &Path) -> Result<Vec<String>, String> {
     let names = git_output(root, &["diff", "--cached", "--name-only", "-z"])?;
     Ok(names
@@ -557,7 +557,7 @@ fn staged_paths(root: &Path) -> Result<Vec<String>, String> {
 /// Stages everything but files over [`MAX_FILE_BYTES`], commits it with
 /// the configured identity, and pushes when it committed (or
 /// `push_pending`).
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn commit(root: &Path, push_pending: bool) -> Result<CommitReport, String> {
     if let Some(operation) = operation_in_progress(root)? {
         return Err(format!("a {operation} is in progress"));
@@ -615,7 +615,7 @@ fn commit(root: &Path, push_pending: bool) -> Result<CommitReport, String> {
 }
 
 /// The merge, rebase, cherry-pick or revert the repo is in the middle of.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
     let git_dir = PathBuf::from(git_output(root, &["rev-parse", "--absolute-git-dir"])?.trim());
     let markers = [
@@ -634,7 +634,7 @@ fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
 /// Finds a usable tracking ref. Some existing repos have an upstream without
 /// the short branch config Git prints for `@{upstream}`, so try the matching
 /// `origin/<branch>` ref as the specified fallback.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn upstream_ref(root: &Path) -> Result<Option<String>, String> {
     if git_output(root, &["remote", "get-url", "origin"]).is_err() {
         return Ok(None);
@@ -662,7 +662,7 @@ fn upstream_ref(root: &Path) -> Result<Option<String>, String> {
     )
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn is_push_rejection(stderr: &str) -> bool {
     ["[rejected]", "non-fast-forward", "fetch first"]
         .iter()
@@ -670,7 +670,7 @@ fn is_push_rejection(stderr: &str) -> bool {
 }
 
 /// Run a network command with the push timeout and noninteractive credentials.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn network_command(root: &Path, args: &[&str]) -> Result<String, String> {
     let mut child = git(root)
         .args(args)
@@ -716,7 +716,7 @@ fn network_command(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn push_once(root: &Path) -> Result<(), String> {
     match network_command(root, &["push", "origin", "HEAD"]) {
         Ok(_) => Ok(()),
@@ -727,7 +727,7 @@ fn push_once(root: &Path) -> Result<(), String> {
 
 /// `git push origin HEAD`, stopped after [`PUSH_TIMEOUT`]. A rejected push
 /// fetches and rebases onto its upstream before one ordinary retry.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn push(root: &Path) -> Result<(), String> {
     if let Some(operation) = operation_in_progress(root)? {
         return Err(format!("a {operation} is in progress"));
@@ -775,7 +775,7 @@ fn push(root: &Path) -> Result<(), String> {
 
 /// Fetch and fast-forward only when the work tree and git operation state are
 /// clean. A diverged branch remains untouched for the next commit/push cycle.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn sync_idle(root: &Path) -> Result<(), String> {
     if let Some(operation) = operation_in_progress(root)? {
         return Err(format!("a {operation} is in progress"));
@@ -981,7 +981,7 @@ mod tests {
         assert!(!plain.covers(Path::new("/elsewhere/acme-launch")));
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn git_ok(dir: &Path, args: &[&str]) {
         let status = crate::git_status::git_command()
             .args(args)
@@ -991,12 +991,12 @@ mod tests {
         assert!(status.success(), "git {args:?} failed in {}", dir.display());
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn git_out(dir: &Path, args: &[&str]) -> String {
         git_output(dir, args).expect("git output")
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn git_configure(dir: &Path) {
         for (key, value) in [
             ("user.name", "t"),
@@ -1008,7 +1008,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn two_clones(temp: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let seed = temp.join("seed");
         let remote = temp.join("remote.git");
@@ -1033,12 +1033,12 @@ mod tests {
         (remote, a, b)
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn writer(root: &Path) -> NotesWriter {
         NotesWriter::authorize(root.to_path_buf(), true).unwrap()
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[test]
     fn commits_and_pushes_to_a_local_bare_remote() {
         let temp = tempfile::tempdir().unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
         assert_eq!(remote_head.trim(), "elsewhere");
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[test]
     fn rejected_push_rebases_and_pushes_without_a_merge_commit() {
         let temp = tempfile::tempdir().unwrap();
@@ -1196,7 +1196,7 @@ mod tests {
         assert!(git_out(&remote, &["show", "main:from-b.md"]).contains('B'));
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[test]
     fn conflicting_rebase_aborts_and_keeps_local_commit_and_worktree() {
         let temp = tempfile::tempdir().unwrap();
@@ -1228,7 +1228,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[test]
     fn idle_sync_fast_forwards_from_origin() {
         let temp = tempfile::tempdir().unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[test]
     fn idle_sync_fast_forwards_past_untracked_files_left_over_the_limit() {
         let temp = tempfile::tempdir().unwrap();
@@ -1278,7 +1278,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "runtime"))]
+#[cfg(all(test, feature = "agent-host"))]
 mod authority_tests {
     use super::*;
     #[test]

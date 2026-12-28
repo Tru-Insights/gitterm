@@ -110,7 +110,7 @@ impl Roots {
     fn new(root: &Path) -> Self {
         let home = root.join("home");
         Self {
-            agent: home.join(".config/gitterm-v6-agent"),
+            agent: root.join("agent"),
             home,
             desktop: root.join("desktop"),
             gpui: root.join("gpui"),
@@ -476,13 +476,8 @@ exec /usr/bin/git "$@"
     let output = root.join("trace.log");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.env_clear();
-    if let Some(binary) = agent_binary {
-        if no_agent {
-            // An explicit Tasks open must be able to take the bundle fallback.
-            command.env("GITTERM_V6_PREVIEW_TEST_AGENT", binary);
-        } else {
-            command.env("GITTERM_V6_FIXTURE_AGENT", binary);
-        }
+    if let Some(binary) = agent_binary.filter(|_| !no_agent) {
+        command.env("GITTERM_V6_FIXTURE_AGENT", binary);
     }
     if stage7 {
         command.env("GITTERM_STAGE7_AUDIT_CHECKOUT", &roots.checkout);
@@ -727,7 +722,13 @@ const COLD_LIVE_PLANTED: &[&str] = &[
 ];
 
 fn phase(label: &str) {
-    eprintln!("stage4-phase\t{label}");
+    use std::io::Write as _;
+
+    let record = format!("stage4-phase\t{label}\n");
+    assert_eq!(
+        std::io::stderr().lock().write(record.as_bytes()).unwrap(),
+        record.len(),
+    );
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -829,8 +830,7 @@ fn stage4_trace_child() {
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
     if scenario == stage8::SCENARIO {
-        stage8::exercise(&roots, &vault, &temporary);
-        drop(fixture);
+        stage8::exercise(&roots, &vault, &temporary, fixture);
         phase("finished");
         return;
     }
@@ -905,7 +905,7 @@ fn stage4_trace_child() {
     phase("ordinary use");
     window
         .update(&mut cx, |root, window, cx| {
-            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             shell.update(cx, |shell, cx| {
                 shell.toggle_view_theme(window, cx);
                 let workspace = shell.workspaces.first_mut().expect("mounted workspace");
@@ -1107,8 +1107,8 @@ fn audit_hosts_rebind(roots: &Roots, vault: &MemoryVault) {
     );
 
     let shell = window
-        .update(&mut cx, |root, _, _| {
-            root.view().clone().downcast::<Shell>().ok().unwrap()
+        .update(&mut cx, |root, _, cx| {
+            crate::dictation::shell_from_root(root.view(), cx)
         })
         .unwrap();
     cx.update(|cx| {
@@ -1162,7 +1162,7 @@ fn repo_audit(
     phase("ordinary use");
     let (shell, owner, first) = window
         .update(&mut cx, |root, _, cx| {
-            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             let owner = shell.read(cx).owner.clone();
             let first = owner.read(cx).model.active().unwrap();
             (shell, owner, first)
@@ -2055,8 +2055,8 @@ fn stage7_down(
         .unwrap();
     let (mut cx, window) = mount(roots, startup);
     let shell = window
-        .update(&mut cx, |root, _, _| {
-            root.view().clone().downcast::<Shell>().unwrap()
+        .update(&mut cx, |root, _, cx| {
+            crate::dictation::shell_from_root(root.view(), cx)
         })
         .unwrap();
     cx.update(|cx| {
@@ -2164,6 +2164,7 @@ fn stage7_down(
     };
 
     phase("idle Stage 7 views");
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
     window
         .update(&mut cx, |_, window, cx| {
             shell.update(cx, |shell, cx| {
@@ -2223,6 +2224,8 @@ fn stage7_down(
                     shell.active(cx).store.regions.sidebar_mode,
                     SidebarMode::Find
                 );
+                shell.new_claude_chat(None, window, cx);
+                shell.new_terminal(window, cx);
             });
         })
         .unwrap();

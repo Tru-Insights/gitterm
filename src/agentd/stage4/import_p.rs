@@ -421,7 +421,7 @@ fn verify_live(path: &Path, recorded: Option<PathBuf>, source: &Path) -> Result<
 /// Read every P source. `desktop_part` is D's presentation part (the seed's
 /// globals start from it); `catalog` is the active catalog document.
 pub fn read_sources(
-    gpui_root: &Path,
+    gpui_root: Option<&Path>,
     source_root: &Path,
     desktop_part: &Map<String, Value>,
     catalog: &Map<String, Value>,
@@ -435,18 +435,23 @@ pub fn read_sources(
     struct LiveActivation {
         root: PathBuf,
     }
-    let activation: Option<LiveActivation> = reader.json(&gpui_root.join(LIVE_ACTIVATION))?;
-    let live = verify_live(
-        &gpui_root.join(LIVE_ACTIVATION),
-        activation.map(|activation| activation.root),
-        source_root,
-    )?;
-    let selected_source: Option<PathBuf> = reader.json(&gpui_root.join(LIVE_SOURCE))?;
-    verify_live(&gpui_root.join(LIVE_SOURCE), selected_source, source_root)?;
-    let aliases: BTreeMap<String, String> = reader
-        .json(&gpui_root.join(IDENTITIES))?
-        .unwrap_or_default();
-    let views: ViewsFile = reader.json(&gpui_root.join(VIEWS))?.unwrap_or_default();
+    let (live, aliases, views) = if let Some(gpui_root) = gpui_root {
+        let activation: Option<LiveActivation> = reader.json(&gpui_root.join(LIVE_ACTIVATION))?;
+        let live = verify_live(
+            &gpui_root.join(LIVE_ACTIVATION),
+            activation.map(|activation| activation.root),
+            source_root,
+        )?;
+        let selected_source: Option<PathBuf> = reader.json(&gpui_root.join(LIVE_SOURCE))?;
+        verify_live(&gpui_root.join(LIVE_SOURCE), selected_source, source_root)?;
+        let aliases: BTreeMap<String, String> = reader
+            .json(&gpui_root.join(IDENTITIES))?
+            .unwrap_or_default();
+        let views: ViewsFile = reader.json(&gpui_root.join(VIEWS))?.unwrap_or_default();
+        (live, aliases, views)
+    } else {
+        (false, BTreeMap::new(), ViewsFile::default())
+    };
 
     let workspaces = local_workspaces(catalog);
     // The layout key each workspace reads today: its alias, else its own.
@@ -468,32 +473,34 @@ pub fn read_sources(
     }
 
     let mut layouts = vec![];
-    let entries = match std::fs::read_dir(gpui_root) {
-        Ok(entries) => entries
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|error| state_handoff::context(gpui_root, "list", error))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(error) => return Err(state_handoff::context(gpui_root, "list", error)),
-    };
-    for name in entries {
-        let name = name.to_string_lossy().into_owned();
-        let Some(key) = name
-            .strip_prefix("layout-")
-            .and_then(|rest| rest.strip_suffix(".json"))
-        else {
-            continue;
+    if let Some(gpui_root) = gpui_root {
+        let entries = match std::fs::read_dir(gpui_root) {
+            Ok(entries) => entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|error| state_handoff::context(gpui_root, "list", error))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(error) => return Err(state_handoff::context(gpui_root, "list", error)),
         };
-        let path = gpui_root.join(&name);
-        let Some(bytes) = reader.read(&path)? else {
-            continue;
-        };
-        let modified = reader
-            .imported
-            .files
-            .last()
-            .map(|(_, _, file)| file.modified);
-        layouts.push((name.clone(), key.to_owned(), bytes, modified));
+        for name in entries {
+            let name = name.to_string_lossy().into_owned();
+            let Some(key) = name
+                .strip_prefix("layout-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let path = gpui_root.join(&name);
+            let Some(bytes) = reader.read(&path)? else {
+                continue;
+            };
+            let modified = reader
+                .imported
+                .files
+                .last()
+                .map(|(_, _, file)| file.modified);
+            layouts.push((name.clone(), key.to_owned(), bytes, modified));
+        }
     }
     layouts.sort_by(|left, right| left.0.cmp(&right.0));
 

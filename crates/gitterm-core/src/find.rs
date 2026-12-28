@@ -20,7 +20,7 @@ pub const SNIPPET_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Fields claude writes on most transcript lines. Unknown fields ignored.
 // Preview-only builds retain the metadata fields so both modes parse the same line shape.
-#[cfg_attr(not(feature = "runtime"), allow(dead_code))]
+#[cfg_attr(not(feature = "agent-host"), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct LineMeta {
     #[serde(rename = "type")]
@@ -272,24 +272,24 @@ pub fn filter_chat_entries<'a>(
         .collect()
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use index::{build_local_index, codex_subagent_conversations_under, resolve_repo_root};
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 #[path = "find_watch.rs"]
 pub mod watch;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 #[path = "find_publication.rs"]
 pub mod publication;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 #[path = "find_index.rs"]
 mod shared_index;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use shared_index::{shared_local_index, IndexSnapshot, SharedLocalIndex};
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub mod index {
     use super::*;
     use crate::plan_limits::jsonl_files_under;

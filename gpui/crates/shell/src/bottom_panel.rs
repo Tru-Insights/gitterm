@@ -369,6 +369,11 @@ impl BottomPanel {
         true
     }
 
+    #[cfg(feature = "stt")]
+    pub(crate) fn quick_picker_open(&self) -> bool {
+        self.quick_picker_open
+    }
+
     fn quick_command(&mut self, id: usize, cx: &mut Context<Self>) {
         self.quick_picker_open = false;
         if id < self.input.quick_commands.len() {

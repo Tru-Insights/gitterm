@@ -84,7 +84,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("chat/src/view.rs", "start_replay", "timer(Duration::from_millis(35))"),
     ("chat/src/view/visual.rs", "ensure_surface", "timer(Duration::from_millis(30))"),
     ("shell/src/content/window.rs", "new", "timer(Duration::from_millis(30))"),
-    ("shell/src/dictation.rs", "toggle_dictation", "timer(std::time::Duration::from_millis(500))"),
+    ("shell/src/dictation.rs", "pulse", "timer(Duration::from_millis(500))"),
     ("terminal/src/view.rs", "initialize", "timer(Duration::from_millis(16))"),
     // Stream retry delays, TaskHost stream startup/cleanup, and coalesced demand.
     ("shell/src/task_host_mirror.rs", "start_task_mirror", "timer(backoff)"),
@@ -109,8 +109,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("shell/src/task_host.rs", "start_with", "sleep(Duration::from_millis(5))"),
     ("shell/src/chat/resume.rs", "persist_live_tab", "timer(poll.empty_poll(false))"),
     ("terminal/src/agent.rs", "drive", "sleep_until(until.into())"),
-    // Existing local process, browser telemetry, terminal and file sampling.
-    ("shell/src/browser.rs", "start_browser_poll", "timer(Duration::from_secs(1))"),
+    // Existing local process, terminal and file sampling.
     ("shell/src/lib.rs", "run_repo", "timer(std::time::Duration::from_secs(2))"),
     ("shell/src/lifetime.rs", "watch_signals", "timer(Duration::from_millis(200))"),
     ("shell/src/view_preferences.rs", "sync_log_mirroring", "timer(std::time::Duration::from_millis(20))"),

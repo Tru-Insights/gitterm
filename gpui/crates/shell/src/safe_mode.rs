@@ -28,12 +28,14 @@ impl LaunchMarker {
             }
         }
     }
+    #[allow(clippy::disallowed_methods, reason = "client-owned: W2")]
     pub(crate) fn begin(path: PathBuf) -> Result<Self> {
         let token = uuid::Uuid::new_v4().to_string();
         std::fs::write(&path, &token)
             .with_context(|| format!("record launch marker {}", path.display()))?;
         Ok(Self { path, token })
     }
+    #[allow(clippy::disallowed_methods, reason = "client-owned: W2")]
     fn clear(&self) -> Result<()> {
         match std::fs::read_to_string(&self.path) {
             Ok(token) if token == self.token => std::fs::remove_file(&self.path)
@@ -95,6 +97,7 @@ fn gpui_application_class() -> Result<&'static objc2::runtime::AnyClass> {
 }
 
 /// Runs before settings, task-store reconciliation, services or workspace owners.
+#[allow(clippy::disallowed_methods, reason = "client-owned: W2")]
 pub(crate) fn enter(sample: bool) -> Result<(SafeMode, LaunchMarker)> {
     use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
     use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSEvent, NSEventModifierFlags};

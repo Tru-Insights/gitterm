@@ -257,6 +257,72 @@ async fn settings_principals() {
 }
 
 #[tokio::test]
+async fn settings_watch_keeps_every_group_in_a_multi_group_patch() {
+    use futures_util::StreamExt as _;
+    use pb::host_settings_event::Event;
+
+    let fixture = fixture().await;
+    let rpc = HostSettingsRpc(fixture.services.clone());
+    let proof = Some(fixture.proofs[0].as_str());
+    let watch = |groups| {
+        rpc.watch(request(
+            pb::HostSettingsWatchRequest {
+                from_revision: 0,
+                groups,
+            },
+            true,
+            proof,
+        ))
+    };
+    let mut all = watch(Vec::new()).await.unwrap().into_inner();
+    let mut speech = watch(vec!["stt_enabled".into()])
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Event::Snapshot(snapshot)) = all.next().await.unwrap().unwrap().event else {
+        panic!("initial settings snapshot");
+    };
+    assert!(matches!(
+        speech.next().await.unwrap().unwrap().event,
+        Some(Event::Snapshot(_))
+    ));
+    assert!(snapshot.groups.iter().any(|group| group.name == "editor"));
+    let mut patch = editor_patch("multiple-settings", "vim");
+    patch.groups.push(pb::HostSettingsGroupPatch {
+        group: "stt_enabled".into(),
+        json: "false".into(),
+        expected_revision: 0,
+    });
+    let revision = rpc
+        .patch(request(patch, true, proof))
+        .await
+        .unwrap()
+        .into_inner()
+        .revision;
+    for (events, names) in [
+        (&mut all, &["editor", "stt_enabled"][..]),
+        (&mut speech, &["stt_enabled"][..]),
+    ] {
+        for &name in names {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.revision, revision);
+            let Some(Event::Delta(group)) = event.event else {
+                panic!("settings delta")
+            };
+            assert_eq!(group.name, name);
+            if name == "stt_enabled" {
+                assert_eq!(group.json, "false");
+            }
+            assert_eq!(group.revision, revision);
+        }
+    }
+}
+
+#[tokio::test]
 async fn presentation_needs_p_and_a_device() {
     let fixture = fixture().await;
     let rpc = DevicePresentationRpc(fixture.services.clone());
@@ -386,7 +452,7 @@ async fn two_devices_patch_their_own_shards_over_rpc() {
 #[tokio::test]
 async fn activation_checks_the_gpui_root_digests() {
     use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
-    let fixture = fixture().await;
+    let fixture = fixture_with(br#"{"theme":"light"}"#, true).await;
     let gpui = fixture.services.host.root().parent().unwrap().join("gpui");
     std::fs::create_dir_all(&gpui).unwrap();
     std::fs::write(gpui.join("layout-a.json"), br#"{"version":1}"#).unwrap();
@@ -436,6 +502,52 @@ async fn activation_checks_the_gpui_root_digests() {
         current.map(|_| ()).map_err(|status| status.code()),
         Err(Code::Aborted)
     );
+}
+
+#[tokio::test]
+async fn activate_desktop_state_fenced_by_agent() {
+    use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
+    use gitterm_core::state_lock::{StateLock, LOCK_FILE};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fixture = fixture_with(br#"{"theme":"light"}"#, true).await;
+    let gpui = fixture.services.host.root().parent().unwrap().join("gpui");
+    let rpc = super::rpc::Stage4ActivationRpc(fixture.services.clone());
+    let activate = |confirmed| {
+        request(
+            pb::ActivateDesktopStateRequest {
+                gpui_root: gpui.to_string_lossy().into_owned(),
+                files: vec![],
+                confirmed,
+            },
+            true,
+            Some(&fixture.proofs[0]),
+        )
+    };
+    let old = StateLock::acquire(&gpui).unwrap();
+    let file = gpui.join(LOCK_FILE);
+    let inode = std::fs::metadata(&file).unwrap().ino();
+    for confirmed in [false, true] {
+        let refused = rpc
+            .activate_desktop_state(activate(confirmed))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert_eq!(
+            refused.message(),
+            "An older GitTerm is still running; quit it and retry"
+        );
+    }
+    drop(old);
+    rpc.activate_desktop_state(activate(false)).await.unwrap();
+    let held = StateLock::acquire(&gpui).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+
+    // Active P has no reason to open this file. A linked lock file would
+    // fail StateLock's single-link validation if the RPC tried opening it.
+    std::fs::hard_link(&file, gpui.join("lock-inode-probe")).unwrap();
+    rpc.activate_desktop_state(activate(false)).await.unwrap();
+    drop(held);
 }
 
 /// Review fix 2: a Live GPUI's default root with no `layout-*.json` (a fresh

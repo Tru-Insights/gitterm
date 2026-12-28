@@ -92,18 +92,39 @@ impl Render for StartupFailure {
 
 pub(crate) fn show(cx: &mut App, error: &str) {
     eprintln!("[gpui-startup] {error}");
-    show_prompt(cx, error);
+    show_prompt(cx, error, None);
 }
 
-fn show_prompt(cx: &mut App, error: &str) {
+pub(crate) fn already_running(cx: &mut App, pid: i32) {
+    let message = gitterm_core::remote::lifecycle::GPUI_ALREADY_RUNNING_MESSAGE;
+    eprintln!("[gpui-startup] {message}");
+    show_prompt(cx, message, Some(pid));
+}
+
+fn show_prompt(cx: &mut App, error: &str, other_gpui: Option<i32>) {
     let (label, root) = root_for_message();
-    let (title, message) = prompt_text(error, label, &root);
+    let (title, message) = if other_gpui.is_some() {
+        (
+            gitterm_core::remote::lifecycle::GPUI_ALREADY_RUNNING_MESSAGE,
+            String::new(),
+        )
+    } else {
+        prompt_text(error, label, &root)
+    };
+    let finish = move |cx: &mut App| {
+        if let Some(pid) = other_gpui {
+            crate::os_activation::activate_gpui(pid);
+            crate::lifetime::quit(cx);
+        } else {
+            std::process::exit(1);
+        }
+    };
     let opened = cx.open_window(WindowOptions::default(), move |window, cx| {
         let failure = StartupFailure(message, title);
         let answer = failure.prompt(window, cx);
-        cx.spawn(async move |_| {
+        cx.spawn(async move |cx| {
             answer.await;
-            std::process::exit(1);
+            cx.update(finish);
         })
         .detach();
         cx.new(|_| failure)
@@ -115,9 +136,9 @@ fn show_prompt(cx: &mut App, error: &str) {
             std::process::exit(1);
         }
     };
-    cx.on_window_closed(move |_, closed| {
+    cx.on_window_closed(move |cx, closed| {
         if closed == window_id {
-            std::process::exit(1);
+            finish(cx);
         }
     })
     .detach();
@@ -128,7 +149,7 @@ fn show_prompt(cx: &mut App, error: &str) {
 pub fn show_startup_failure(error: &str) -> ! {
     eprintln!("[gpui-startup] {error}");
     let error = error.to_owned();
-    gpui_kit::application().run(move |cx| show_prompt(cx, &error));
+    gpui_kit::application().run(move |cx| show_prompt(cx, &error, None));
     std::process::exit(1);
 }
 

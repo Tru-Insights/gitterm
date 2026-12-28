@@ -48,6 +48,12 @@ mod panel;
 pub(crate) struct AgentReady;
 impl gpui::EventEmitter<AgentReady> for TaskHostOwner {}
 
+pub(crate) struct BrowserLinkChanged;
+impl gpui::EventEmitter<BrowserLinkChanged> for TaskHostOwner {}
+
+pub(crate) struct BrowserRevision(pub(crate) u64);
+impl gpui::EventEmitter<BrowserRevision> for TaskHostOwner {}
+
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
 #[cfg(test)]
@@ -163,6 +169,7 @@ impl HostConfig {
     }
 }
 
+#[cfg(test)]
 pub(crate) use gitterm_core::state_lock::StateLock as HostLock;
 
 /// Iced's file identity for re-seeding: its mtime, `None` while missing.
@@ -202,6 +209,7 @@ pub(crate) fn seed_copy(roots: &Preview, source: &Path) -> Result<(TaskStore, St
             }
         },
         Some(bytes) => {
+            roots.create_private_dir(roots.root())?;
             let staged = roots.scoped(&roots.root().join(SEED_STAGING))?;
             let validated = gitterm_core::atomic_file::write_atomically(&staged, &bytes)
                 .map_err(anyhow::Error::msg)
@@ -272,7 +280,6 @@ pub(crate) struct TaskHostOwner {
     pub(super) agent_task_failure: Option<String>,
     runtime: Option<tokio::runtime::Runtime>,
     /// Dropped after the servers and their runtime on quit.
-    lock: Option<Arc<HostLock>>,
     reaped: Option<std::sync::mpsc::Receiver<Result<()>>>,
     reap_reply: Option<std::sync::mpsc::Sender<Result<()>>>,
     /// Launched terminals no pane has adopted yet, by task session.
@@ -327,7 +334,6 @@ impl TaskHostOwner {
         Self::start_with(
             config,
             None,
-            None,
             mirror::Startup {
                 seeded_fixture: true,
                 ..Default::default()
@@ -336,18 +342,12 @@ impl TaskHostOwner {
         )
     }
 
-    pub(crate) fn start_locked(
-        config: HostConfig,
-        lock: Arc<HostLock>,
-        cx: &mut App,
-    ) -> Result<Entity<Self>> {
+    pub(crate) fn start_preview(config: HostConfig, cx: &mut App) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            decision: mirror::Decision::ReadOnly(
-                crate::preview_launch::Status::default().message().into(),
-            ),
+            decision: mirror::Decision::ReadOnly(crate::preview_launch::NEEDS_AGENT.into()),
             ..Default::default()
         };
-        let owner = Self::start_with(config, Some(lock), None, startup, cx)?;
+        let owner = Self::start_with(config, None, startup, cx)?;
         if crate::safe_mode::active(cx) {
             owner.update(cx, |owner, cx| {
                 owner.raise("Preview tasks are disabled in Safe Mode".into(), cx)
@@ -375,14 +375,11 @@ impl TaskHostOwner {
             return;
         };
         if agent.attempt.is_some() {
-            agent.opened_tasks |= explicit;
             return;
         }
         let start = agent.start(
             crate::preview_launch::Launcher::current(cx),
             self.roots.clone(),
-            self.iced_config.clone(),
-            explicit,
             cx,
         );
         if explicit {
@@ -401,17 +398,13 @@ impl TaskHostOwner {
                         Some(ended)
                     }
                     Ok(None) => {
-                        let agent = owner.preview_agent.as_mut()?;
-                        agent.attempt.take();
-                        if std::mem::take(&mut agent.opened_tasks) {
-                            owner.start_preview_tasks(true, cx);
-                        }
+                        owner.preview_agent.as_mut()?.attempt.take();
+                        owner.raise(crate::preview_launch::NEEDS_AGENT.into(), cx);
                         None
                     }
                     Err(error) => {
                         if let Some(agent) = &mut owner.preview_agent {
                             agent.attempt.take();
-                            agent.opened_tasks = false;
                         }
                         owner.raise(format!("Preview tasks: {error:#}"), cx);
                         None
@@ -430,7 +423,6 @@ impl TaskHostOwner {
                     );
                     if let Some(agent) = &mut owner.preview_agent {
                         agent.attempt.take();
-                        agent.opened_tasks = false;
                     }
                 });
             }
@@ -447,7 +439,6 @@ impl TaskHostOwner {
 
     pub(crate) fn start_live(
         config: HostConfig,
-        lock: Arc<HostLock>,
         services: Arc<ServiceContext>,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
@@ -455,7 +446,7 @@ impl TaskHostOwner {
             decision: mirror::Decision::Mirror(Arc::new(crate::local_agent::SystemLink)),
             ..Default::default()
         };
-        Self::start_with(config, Some(lock), Some(services), startup, cx)
+        Self::start_with(config, Some(services), startup, cx)
     }
 
     #[cfg(test)]
@@ -473,13 +464,12 @@ impl TaskHostOwner {
     #[cfg(test)]
     pub(crate) fn start_live_for_test(
         config: HostConfig,
-        lock: Arc<HostLock>,
+        _lock: Arc<HostLock>,
         services: Arc<ServiceContext>,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         Self::start_with(
             config,
-            Some(lock),
             Some(services),
             mirror::Startup {
                 load_fixture_snapshot: true,
@@ -492,13 +482,13 @@ impl TaskHostOwner {
     #[cfg(test)]
     pub(crate) fn start_agent_tasks_for_test(
         config: HostConfig,
-        lock: Arc<HostLock>,
+        _lock: Arc<HostLock>,
         services: Arc<ServiceContext>,
         link: Arc<dyn crate::local_agent::LocalAgentLink>,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup::fixture(link);
-        Self::start_with(config, Some(lock), Some(services), startup, cx)
+        Self::start_with(config, Some(services), startup, cx)
     }
     pub(super) fn is_live(&self) -> bool {
         !self.host.services().is_preview()
@@ -515,7 +505,6 @@ impl TaskHostOwner {
 
     fn start_with(
         config: HostConfig,
-        lock: Option<Arc<HostLock>>,
         live_services: Option<Arc<ServiceContext>>,
         startup: mirror::Startup,
         cx: &mut App,
@@ -544,34 +533,11 @@ impl TaskHostOwner {
         } else {
             TaskStore::path_for_config_root(&iced_config)
         };
-        let (lock, services) = if let Some(services) = live_services {
-            let lock = lock.context("Live task host requires the admitted desktop lease")?;
-            anyhow::ensure!(
-                lock.root() == services.state_root()
-                    || (lock.root() == roots.root()
-                        && workspace_catalog
-                            .as_ref()
-                            .is_some_and(|catalog| catalog.root() == services.state_root())),
-                "Live task host needs a matching desktop root or an authorized catalog projection"
-            );
-            (lock, services)
-        } else {
-            // STAGE9-FLOOR: Standalone Preview task-host lease.
-            roots.create_private_dir(roots.root())?;
-            roots.scoped(&roots.root().join(gitterm_core::state_lock::LOCK_FILE))?;
-            let lock = match lock {
-                Some(lock) => {
-                    anyhow::ensure!(
-                        lock.root() == roots.root(),
-                        "host lock root differs from preview root"
-                    );
-                    lock
-                }
-                None => Arc::new(HostLock::acquire(roots.root())?),
-            };
-            let services =
-                ServiceContext::preview(roots.clone()).context("preview task services")?;
-            (lock, Arc::new(services))
+        let services = match live_services {
+            Some(services) => services,
+            None => {
+                Arc::new(ServiceContext::preview(roots.clone()).context("preview task services")?)
+            }
         };
         #[cfg(test)]
         let (store, stamp) = if startup.seeded_fixture {
@@ -699,7 +665,6 @@ impl TaskHostOwner {
                 notice,
                 agent_task_failure,
                 runtime: Some(runtime),
-                lock: Some(lock),
                 reaped,
                 reap_reply: Some(reap_reply),
                 terminals: Default::default(),
@@ -740,17 +705,13 @@ impl TaskHostOwner {
     pub(crate) fn browser_host(&self) -> Option<crate::browser::Host> {
         let runtime = self.runtime.as_ref()?;
         if let Some(mirror) = &self.mirror {
-            return self.agent.linked().then(|| crate::browser::Host::Agent {
-                link: mirror.link.clone(),
-                generation: self.agent.generation,
-                link_generation: mirror.link_generation.clone(),
-                runtime: runtime.handle().clone(),
-                callers: self
-                    .terminal_callers
-                    .iter()
-                    .filter(|c| !c.tab.remote)
-                    .map(|c| c.target.session_uid.clone())
-                    .collect(),
+            return (self.agent.linked() && self.agent.browser_push).then(|| {
+                crate::browser::Host::Agent {
+                    link: mirror.link.clone(),
+                    generation: self.agent.generation,
+                    link_generation: mirror.link_generation.clone(),
+                    runtime: runtime.handle().clone(),
+                }
             });
         }
         None
@@ -863,12 +824,8 @@ impl TaskHostOwner {
         self.agent = Default::default();
         self.host.shutdown();
         if let Some(runtime) = self.runtime.take() {
-            let lock = self.lock.take();
             let reply = self.reap_reply.take();
             let reap = move || {
-                // Retain standalone host ownership until every shutdown phase
-                // completes. Production also has the shell's outer lock guard.
-                let retained_lock = lock;
                 let result = (|| -> Result<()> {
                     let closing = terminals
                         .into_iter()
@@ -889,7 +846,6 @@ impl TaskHostOwner {
                     eprintln!("{error:#}");
                 }
                 runtime.shutdown_timeout(Duration::ZERO);
-                drop(retained_lock);
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }

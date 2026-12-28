@@ -30,6 +30,7 @@ struct Handshake {
     calls: Arc<AtomicUsize>,
     version: &'static str,
     lifecycle: bool,
+    preview_agent: bool,
 }
 
 impl NamedService for Handshake {
@@ -70,14 +71,17 @@ impl UnaryService<pb::HandshakeRequest> for Handshake {
             stage4::stores_header_value(stage4::CLIENT_STORES)
         );
         self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut capabilities = Vec::new();
+        if self.lifecycle {
+            capabilities.extend(["lifecycle_v1".into(), "agent_update_v1".into()]);
+        }
+        if self.preview_agent {
+            capabilities.push(gitterm_core::remote::preview_chat::PREVIEW_AGENT_CAPABILITY.into());
+        }
         ready(Ok(Response::new(pb::HandshakeResponse {
             agent_version: self.version.into(),
             protocol_version: PROTOCOL_VERSION,
-            capabilities: if self.lifecycle {
-                vec!["lifecycle_v1".into(), "agent_update_v1".into()]
-            } else {
-                vec![]
-            },
+            capabilities,
             ..Default::default()
         })))
     }
@@ -201,6 +205,7 @@ pub(crate) async fn agent_without_folder_facts(root: &Path) -> Fixture {
             calls: Default::default(),
             version: "6.0.0+1",
             lifecycle: false,
+            preview_agent: true,
         },
         None,
     )
@@ -246,11 +251,13 @@ async fn preview_health_and_content_share_the_fixture_agent() {
         calls: Arc::default(),
         version: "6.0.0+2.fixture",
         lifecycle: false,
+        preview_agent: true,
     };
     let ambient_handshake = Handshake {
         calls: Arc::default(),
         version: "6.0.0+1.ambient",
         lifecycle: false,
+        preview_agent: true,
     };
     let fixture = Fixture::start(root.path(), fixture_handshake.clone(), None).await;
     let ambient = Fixture::start(&ambient_root, ambient_handshake.clone(), None).await;
@@ -291,6 +298,7 @@ async fn idle_lifecycle_does_no_work_and_handshakes_once_with_a_replacement() {
         calls: calls.clone(),
         version: "6.0.0+1.fixture",
         lifecycle: false,
+        preview_agent: true,
     };
     let fixture = Fixture::start(root.path(), handshake.clone(), None).await;
     let (_mode, modes) = watch::channel(Mode::Preview);
@@ -361,6 +369,7 @@ async fn gpui_requests_update_when_newer_and_remembers_a_typed_refusal() {
         calls: calls.clone(),
         version: source,
         lifecycle: true,
+        preview_agent: true,
     };
     let (sent, mut received) = mpsc::unbounded_channel();
     let watches = Arc::new(AtomicUsize::new(0));
@@ -456,6 +465,7 @@ async fn update_click_after_cancel_or_failure_sends_a_new_request() {
         calls: Arc::default(),
         version: "6.0.0+1.fixture",
         lifecycle: true,
+        preview_agent: true,
     };
     let (sent, mut received) = mpsc::unbounded_channel();
     let finished = |state: &str, sha256: &str, error: Option<&str>| Lifecycle {
@@ -556,6 +566,7 @@ async fn confirmed_update_on_an_agent_without_checked_updates_sends_plain_now() 
             calls: Arc::default(),
             version: "6.0.0+1.fixture",
             lifecycle: true,
+            preview_agent: true,
         },
         Some(Lifecycle {
             requests,
@@ -588,68 +599,113 @@ async fn confirmed_update_on_an_agent_without_checked_updates_sends_plain_now() 
     fixture.stop().await;
 }
 
-#[tokio::test]
-async fn preview_compatibility_requires_absence_or_a_successful_older_handshake() {
+fn preview_child(name: &str) -> bool {
+    const CHILD: &str = "GITTERM_STAGE9_PREVIEW_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    true
+}
+
+async fn assert_preview_read_only(launcher: crate::preview_launch::Launcher) {
     use gitterm_core::remote::protocol::v6::{
         PreviewClaude, PreviewTasks, preview_agent_request::Kind,
     };
-
     let root = tempfile::tempdir().unwrap();
-    let preview = root.path().join("preview");
-    fs::create_dir(&preview).unwrap();
-    let old_root = root.path().join("old");
-    fs::create_dir(&old_root).unwrap();
-    let calls = Arc::default();
-    let old = Fixture::start(
-        &old_root,
-        Handshake {
-            calls: Arc::clone(&calls),
-            version: "6.0.0+1.fixture",
-            lifecycle: false,
-        },
-        None,
-    )
-    .await;
-    let old_agent = Arc::new(OwnerTransport::fixture(old_root.clone()));
-    let missing_agent = Arc::new(OwnerTransport::default());
-    let launcher = |owner| {
-        crate::preview_launch::Launcher::new(owner, Some(tokio::runtime::Handle::current()))
-    };
-    for kind in [
-        Kind::Tasks(PreviewTasks {}),
-        Kind::Claude(PreviewClaude {
-            search_path: vec![],
-            cwd: "/fixture/checkout".into(),
-            uid: "preview-1".into(),
-            tools: b"{}".to_vec(),
-        }),
-    ] {
-        assert!(
-            launcher(old_agent.clone())
-                .supervise(&preview, kind.clone())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            launcher(missing_agent.clone())
-                .supervise(&preview, kind)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    old.stop().await;
-    // The token and address still exist while the installed agent is stopped.
-    let stopped = launcher(Arc::new(OwnerTransport::fixture(old_root)));
+    let sampling = tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_millis(1));
+        for _ in 0..50 {
+            interval.tick().await;
+            let mut pids = [0i32; 32];
+            let bytes = unsafe {
+                libc::proc_listchildpids(
+                    std::process::id() as i32,
+                    pids.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&pids) as i32,
+                )
+            };
+            assert_eq!(bytes, 0, "unexpected Preview child: {pids:?}");
+        }
+    });
+    let before = root.path().read_dir().unwrap().count();
     for kind in [
         Kind::Tasks(PreviewTasks {}),
         Kind::Claude(PreviewClaude::default()),
     ] {
-        let Err(error) = stopped.supervise(&preview, kind).await else {
-            panic!("Preview permitted a spawn around an unreachable installation");
-        };
-        assert_eq!(error.to_string(), crate::preview_launch::NEEDS_AGENT);
+        assert!(
+            launcher
+                .supervise(root.path(), kind)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            launcher.subscribe().borrow().message(),
+            "Preview agent stopped"
+        );
     }
+    sampling.await.unwrap();
+    assert_eq!(root.path().read_dir().unwrap().count(), before);
+    let row = Environment {
+        root: root.path().to_owned(),
+        installation: None,
+        app: None,
+        build: None,
+    }
+    .preview_down();
+    assert_eq!(row.message, crate::preview_launch::NEEDS_AGENT);
+    assert_eq!(
+        row.actions.iter().map(Action::label).collect::<Vec<_>>(),
+        ["Show agent log"]
+    );
+}
+
+#[tokio::test]
+async fn preview_without_agent_spawns_nothing() {
+    if preview_child("preview_without_agent_spawns_nothing") {
+        return;
+    }
+    assert_preview_read_only(crate::preview_launch::Launcher::new(
+        Arc::default(),
+        Some(tokio::runtime::Handle::current()),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn preview_with_pre_stage8_agent_spawns_nothing() {
+    if preview_child("preview_with_pre_stage8_agent_spawns_nothing") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let calls = Arc::default();
+    let old = Fixture::start(
+        root.path(),
+        Handshake {
+            calls: Arc::clone(&calls),
+            version: "6.0.0+1.fixture",
+            lifecycle: false,
+            preview_agent: false,
+        },
+        None,
+    )
+    .await;
+    let owner = Arc::new(OwnerTransport::fixture(root.path().to_owned()));
+    assert_preview_read_only(crate::preview_launch::Launcher::new(
+        owner,
+        Some(tokio::runtime::Handle::current()),
+    ))
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    old.stop().await;
 }

@@ -388,27 +388,15 @@ fn render_preview_panels_offscreen() {
     for (theme, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| crate::theme::apply(dark, None, cx));
         for (state, row, supervised) in [
-            ("supervised", ready_row(1), Some(true)),
-            ("stopped", ready_row(0), None),
-            (
-                "compatibility-old",
-                Row::new("Installed GitTerm agent reachable").detail("Agent version 6.0.0"),
-                Some(false),
-            ),
-            (
-                "compatibility-absent",
-                Row::new("The GitTerm agent isn't installed on this Mac."),
-                Some(false),
-            ),
-            ("installed-down", env.preview_down(), None),
+            ("supervised", ready_row(1), true),
+            ("stopped", ready_row(0), false),
+            ("agent-too-old", env.preview_down(), false),
+            ("agent-absent", env.preview_down(), false),
+            ("installed-down", env.preview_down(), false),
         ] {
             let running = cx.update(|cx| {
                 health.change(row, cx);
-                supervised.map(|supervised| {
-                    cx.global::<HealthHub>()
-                        .preview_launcher()
-                        .running(supervised)
-                })
+                supervised.then(|| cx.global::<HealthHub>().preview_launcher().running())
             });
             let window = cx
                 .open_window(size(px(820.), px(160.)), |_, cx| {

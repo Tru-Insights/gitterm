@@ -613,6 +613,18 @@ impl Pane {
     pub(crate) fn terminal_alive(&self) -> bool {
         matches!(self.content, PaneContent::Terminal(_)) && !self.exited
     }
+    pub(crate) fn replace_dictation_destination(
+        &mut self,
+        content: PaneContent,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(feature = "stt")]
+        cx.emit(DictationDestinationChanged);
+        #[cfg(not(feature = "stt"))]
+        let _ = cx;
+        self.content = content;
+    }
+
     pub(crate) fn close_terminal(&mut self, cx: &mut App) {
         self.revoke_caller(cx);
         if let PaneContent::Terminal(view) = &self.content {
@@ -620,17 +632,25 @@ impl Pane {
         }
     }
     /// Whole-session teardown, distinct from core's terminal StopTurn no-op.
-    pub(crate) fn stop_target(&mut self, target: &gitterm_core::session::Target, cx: &mut App) {
+    pub(crate) fn stop_target(
+        &mut self,
+        target: &gitterm_core::session::Target,
+        cx: &mut Context<Self>,
+    ) {
         self.teardown_target(target, false, cx);
     }
-    pub(crate) fn detach_target(&mut self, target: &gitterm_core::session::Target, cx: &mut App) {
+    pub(crate) fn detach_target(
+        &mut self,
+        target: &gitterm_core::session::Target,
+        cx: &mut Context<Self>,
+    ) {
         self.teardown_target(target, true, cx);
     }
     fn teardown_target(
         &mut self,
         target: &gitterm_core::session::Target,
         detach: bool,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         if self.session.as_ref() != Some(target) {
             return;
@@ -651,7 +671,7 @@ impl Pane {
             self.close_terminal(cx);
         }
         self.session = None;
-        self.content = PaneContent::Error("Terminal stopped".into());
+        self.replace_dictation_destination(PaneContent::Error("Terminal stopped".into()), cx);
         self._terminal_events = None;
         self.exited = true;
     }
@@ -769,6 +789,11 @@ impl Focusable for Pane {
         }
     }
 }
+#[cfg(feature = "stt")]
+pub(crate) struct DictationDestinationChanged;
+#[cfg(feature = "stt")]
+impl EventEmitter<DictationDestinationChanged> for Pane {}
+
 impl EventEmitter<PanelEvent> for Pane {}
 impl EventEmitter<crate::sessions::PaneAction> for Pane {}
 impl BasePanel for Pane {

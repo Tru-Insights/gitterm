@@ -48,6 +48,10 @@ mod browser_host;
 mod find_service;
 #[cfg(all(feature = "find-test-fixture", target_os = "macos"))]
 pub use find_service::fixture::FindFixture;
+#[cfg(all(target_os = "macos", feature = "stt"))]
+mod dictation;
+#[cfg(target_os = "macos")]
+mod gpui_claim;
 mod keep_awake;
 mod lifecycle;
 mod mcp_credentials;

@@ -10,6 +10,7 @@ use crate::delegation_request as input;
 use crate::harness::acp::AcpMcpServer;
 use crate::harness::claude::ClaudeMcpServer;
 use crate::task_commands::mcp_protocol::BROWSER_MCP_TOKEN_ENV;
+#[cfg(feature = "agent-host")]
 use axum::{
     body::Body,
     extract::State,
@@ -18,6 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
+#[cfg(feature = "agent-host")]
 use rmcp::{
     handler::server::{tool::Extension, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo},
@@ -33,31 +35,31 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "agent-host")]
+use std::{fmt, io};
 use std::{
-    fmt,
     future::Future,
-    io,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, OnceLock},
 };
 
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 use crate::loopback::ListenerBind;
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 use std::net::{Ipv4Addr, SocketAddrV4};
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 use uuid::Uuid;
 
 pub use crate::task_commands::mcp_protocol::{
     caller_endpoint, caller_from_query, TASK_MCP_CALLER_QUERY, TASK_MCP_TOKEN_ENV, TASK_MCP_URL_ENV,
 };
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 const TASK_MCP_BASE_PORT: u16 = 35_030;
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 const TASK_MCP_PORTS_PER_INSTANCE: u16 = 10;
 pub use crate::task_commands::runtime::{CommandReply as TaskControlReply, COMMAND_TIMEOUT};
 pub type TaskControlSender = crate::task_commands::runtime::CommandSender<TaskControlOperation>;
@@ -85,9 +87,9 @@ pub fn close_commands() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 use crate::task_commands::runtime::command_channel;
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -559,6 +561,7 @@ pub type HtmlPreviewFuture = Pin<Box<dyn Future<Output = Result<Value, String>> 
 /// controller.
 pub type HtmlPreviewRunner = Arc<dyn Fn(HtmlPreviewRequest) -> HtmlPreviewFuture + Send + Sync>;
 
+#[cfg(feature = "agent-host")]
 pub struct TaskMcpServer {
     listener: crate::loopback::ListenerReservation,
     token: String,
@@ -571,7 +574,7 @@ pub struct TaskMcpServer {
 /// Reserve the loopback listener and token. `server_version` is the host
 /// app's version, reported as the MCP server version (this crate's own
 /// version would be wrong).
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 pub fn prepare(
     instance_id: &str,
     commands: TaskControlSender,
@@ -596,7 +599,7 @@ pub fn prepare(
 /// [`prepare`] on a bind and bearer token the host chose (a preview host:
 /// an OS-assigned loopback port and its namespace token). The V6 port band
 /// and `GITTERM_TASK_MCP_TOKEN` are not consulted.
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 pub fn prepare_on(
     bind: ListenerBind,
     token: String,
@@ -615,7 +618,7 @@ pub fn prepare_on(
 }
 
 /// Finish preparing a host-reserved loopback listener.
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 pub fn prepare_listener(
     listener: std::net::TcpListener,
     token: String,
@@ -632,7 +635,7 @@ pub fn prepare_listener(
     )
 }
 
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 pub fn prepare_reserved(
     listener: crate::loopback::ListenerReservation,
     token: String,
@@ -666,14 +669,14 @@ pub fn prepare_reserved(
     ))
 }
 
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 fn task_mcp_port_range(instance_id: &str) -> std::ops::Range<u16> {
     let instance_slot = instance_id.parse::<u32>().unwrap_or(0).rem_euclid(100) as u16;
     let start = TASK_MCP_BASE_PORT + (instance_slot * TASK_MCP_PORTS_PER_INSTANCE);
     start..(start + TASK_MCP_PORTS_PER_INSTANCE)
 }
 
-#[cfg(any(feature = "agent-host", test))]
+#[cfg(feature = "agent-host")]
 fn bind_v6_loopback_listener(instance_id: &str) -> io::Result<std::net::TcpListener> {
     let mut last_error = None;
     for port in task_mcp_port_range(instance_id) {
@@ -690,6 +693,7 @@ fn bind_v6_loopback_listener(instance_id: &str) -> io::Result<std::net::TcpListe
     }))
 }
 
+#[cfg(feature = "agent-host")]
 impl TaskMcpServer {
     pub async fn run(self) -> Result<(), String> {
         self.run_when_ready(|| {}).await
@@ -733,10 +737,12 @@ impl TaskMcpServer {
     }
 }
 
+#[cfg(feature = "agent-host")]
 struct BearerAuth {
     token: String,
 }
 
+#[cfg(feature = "agent-host")]
 async fn authenticate(
     State(auth): State<Arc<BearerAuth>>,
     request: Request<Body>,
@@ -756,11 +762,13 @@ async fn authenticate(
 }
 
 #[derive(Clone)]
+#[cfg(feature = "agent-host")]
 struct NotifyState {
     commands: TaskControlSender,
 }
 
 #[derive(Deserialize)]
+#[cfg(feature = "agent-host")]
 struct NotifyQuery {
     task_id: String,
     session_id: String,
@@ -770,6 +778,7 @@ struct NotifyQuery {
 /// one JSON argument; GitTerm's injected program POSTs it here). Task
 /// identity is trusted from the injected URL, the payload only for its
 /// `type` — everything else stays opaque.
+#[cfg(feature = "agent-host")]
 async fn notify_session_event(
     State(state): State<NotifyState>,
     axum::extract::Query(query): axum::extract::Query<NotifyQuery>,
@@ -801,6 +810,7 @@ async fn notify_session_event(
     }
 }
 
+#[cfg(feature = "agent-host")]
 async fn dispatch_operation(
     commands: &TaskControlSender,
     operation: TaskControlOperation,
@@ -810,12 +820,14 @@ async fn dispatch_operation(
 }
 
 #[derive(Clone)]
+#[cfg(feature = "agent-host")]
 struct TaskMcpTools {
     commands: TaskControlSender,
     html_preview: HtmlPreviewRunner,
     server_version: &'static str,
 }
 
+#[cfg(feature = "agent-host")]
 impl TaskMcpTools {
     fn new(
         commands: TaskControlSender,
@@ -890,6 +902,7 @@ pub fn missing_caller_error(tool: &str) -> String {
 }
 
 #[tool_router]
+#[cfg(feature = "agent-host")]
 impl TaskMcpTools {
     #[tool(
         description = "Read subscription windows, usage pace, warnings and shared routing. Follow routing and relay its reason and warnings to the user. Stale or missing readings are not spare capacity, except an old weekly reading before its reset: it counts at its estimate (estimated, estimated_percent).",
@@ -1259,6 +1272,7 @@ impl TaskMcpTools {
 }
 
 #[tool_handler]
+#[cfg(feature = "agent-host")]
 impl ServerHandler for TaskMcpTools {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
@@ -1400,6 +1414,7 @@ fn codex_config_overrides(endpoint: &str) -> [String; 4] {
     ]
 }
 
+#[cfg(feature = "agent-host")]
 fn task_result(result: Result<Value, String>) -> CallToolResult {
     match result {
         Ok(value) => CallToolResult::structured(value),
@@ -1407,21 +1422,22 @@ fn task_result(result: Result<Value, String>) -> CallToolResult {
     }
 }
 
+#[cfg(feature = "agent-host")]
 fn tool_error(error: impl fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error.to_string())])
 }
 
 /// A host version unlike this crate's, so a test notices if it leaks.
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 const TEST_SERVER_VERSION: &str = "9.8.7-host";
 
 /// Test servers never start Chrome: `html_preview` refuses.
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 fn refused_html_preview() -> HtmlPreviewRunner {
     Arc::new(|_| Box::pin(async { Err("html_preview is not wired in this test".to_string()) }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod tests {
     use super::*;
     use rmcp::{
@@ -2785,10 +2801,10 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod stage45_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod owner_descriptor_tests {
     use super::*;
     #[test]

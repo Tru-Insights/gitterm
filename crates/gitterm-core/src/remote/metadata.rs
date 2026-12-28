@@ -1,6 +1,8 @@
 //! Request metadata read by agent handlers, with its policy at the relay.
 pub const AUTHORIZATION: &str = "authorization";
 pub const DEVICE_METADATA: &str = "x-gitterm-device";
+pub const GPUI_INSTANCE: &str = "gitterm-gpui-instance";
+pub const GPUI_ROOT: &str = "gitterm-gpui-root";
 pub const LOCAL_DESKTOP_PID: &str = "gitterm-local-desktop-pid";
 pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
@@ -10,6 +12,8 @@ pub const STAGE7_CAPABILITY: &str = "gitterm-stage7";
 pub const STAGE8_CAPABILITY: &str = "gitterm-stage8";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
 pub const STORES_HEADER: &str = "gitterm-stage4-stores";
+/// Capability opt-in on the authenticated local desktop link.
+pub const BROWSER_PUSH_HEADER: &str = "gitterm-browser-push";
 pub const CONNECTION: &str = "gitterm-connection";
 /// The terminal-log HTTP listener validates its own authority on loopback.
 pub const HOST: &str = "host";
@@ -33,9 +37,12 @@ pub const STRIP: &[&str] = &[
     AUTHORIZATION,
     DEVICE_METADATA,
     LOCAL_DESKTOP_PID,
+    GPUI_INSTANCE,
+    GPUI_ROOT,
     PHONE_CAPABILITIES,
     STAGE4_CAPABILITY,
     STORES_HEADER,
+    BROWSER_PUSH_HEADER,
     CONNECTION,
     HOST,
 ];

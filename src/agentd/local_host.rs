@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::claude_chats::{ChatActivity, ChatAttachment, ClaudeChatRegistry, DeliveryAdmission};
-use super::mcp_proxy::{validate_hello, AppConnection, AppLink, McpProxy};
+use super::mcp_proxy::{validate_hello, AppConnection, AppLink, BrowserLaunchGrant, McpProxy};
 use super::protocol::v6::{
     task_host_event, ChatRegistered, ChatState, ChatUnregistered, DeliveryResult, TaskHostDeliver,
     TaskHostEvent, TaskHostHello,
@@ -126,6 +126,9 @@ struct LinkState {
     replayed: HashSet<String>,
     announced: HashSet<String>,
     replay_done: bool,
+    browser_push: bool,
+    browser_ready: bool,
+    browser_revision: u64,
     #[cfg(target_os = "macos")]
     pane_inflight: HashSet<String>,
     #[cfg(target_os = "macos")]
@@ -250,6 +253,7 @@ pub struct LocalHost {
     pr_recipients: tokio::sync::watch::Sender<u64>,
     pr_agent_recipients: Mutex<HashMap<String, String>>,
     browser_generation: std::sync::atomic::AtomicU64,
+    browser_terminal_sessions: std::sync::OnceLock<Weak<super::sessions::SessionManager>>,
     task_host_error: Mutex<String>,
     #[cfg(target_os = "macos")]
     workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
@@ -438,6 +442,7 @@ impl LocalHost {
             pr_recipients: tokio::sync::watch::channel(0).0,
             pr_agent_recipients: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
+            browser_terminal_sessions: Default::default(),
             task_host_error: Mutex::new(String::new()),
             #[cfg(target_os = "macos")]
             workspace_catalog: std::sync::OnceLock::new(),
@@ -657,9 +662,87 @@ impl LocalHost {
             })
     }
 
+    pub(super) fn install_browser_terminal_sessions(
+        &self,
+        sessions: &Arc<super::sessions::SessionManager>,
+    ) {
+        let _ = self.browser_terminal_sessions.set(Arc::downgrade(sessions));
+    }
+
+    fn browser_terminal_live(&self, uid: &str) -> bool {
+        self.browser_terminal_sessions
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|sessions| sessions.local_browser_terminal_live_or_starting(uid))
+    }
+
+    #[cfg(test)]
     pub(super) fn browser_terminal_caller(&self, uid: &str) -> bool {
+        self.browser_terminal_generation(uid).is_some()
+    }
+
+    pub(super) fn browser_terminal_generation(&self, uid: &str) -> Option<u64> {
         let app = self.app.state.lock().expect("app link poisoned");
-        app.ready && app.browser_callers.contains_key(uid)
+        if !app.ready {
+            return None;
+        }
+        app.browser_callers.get(uid).copied().or_else(|| {
+            app.browser_launches
+                .get(uid)
+                .filter(|grant| grant.is_current() && self.browser_terminal_live(uid))
+                .map(|grant| grant.generation)
+        })
+    }
+
+    pub(super) fn require_browser_link(&self, link_generation: &str) -> Result<(), String> {
+        let app = self.app.state.lock().expect("app link poisoned");
+        if app.link_generation != link_generation || !app.ready {
+            return Err("browser snapshot requires its Ready app link".into());
+        }
+        Ok(())
+    }
+
+    /// The local-owner StartSession route already admitted this managed UID.
+    /// Register before spawning its command, which can use the endpoint before
+    /// GPUI receives the first PTY event. The next publication reconciles it.
+    pub(super) fn begin_browser_terminal(&self, uid: &str) -> Option<u64> {
+        let link = self.link.lock().expect("task link poisoned");
+        if !link.browser_ready {
+            return None;
+        }
+        let mut app = self.app.state.lock().expect("app link poisoned");
+        if !app.ready || app.browser_callers.contains_key(uid) {
+            return None;
+        }
+        if app
+            .browser_launches
+            .get(uid)
+            .is_some_and(BrowserLaunchGrant::is_current)
+        {
+            return None;
+        }
+        let generation = self
+            .browser_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        app.browser_launches.insert(
+            uid.into(),
+            BrowserLaunchGrant {
+                generation,
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            },
+        );
+        Some(generation)
+    }
+
+    pub(super) fn abort_browser_terminal(&self, uid: &str, generation: u64) {
+        let mut app = self.app.state.lock().expect("app link poisoned");
+        if app
+            .browser_launches
+            .get(uid)
+            .is_some_and(|grant| grant.generation == generation)
+        {
+            app.browser_launches.remove(uid);
+        }
     }
 
     pub(super) fn set_browser_callers(
@@ -677,11 +760,22 @@ impl LocalHost {
         let callers: HashSet<_> = callers.iter().cloned().collect();
         app.browser_callers.retain(|uid, _| callers.contains(uid));
         for uid in callers {
+            let launch_generation = app
+                .browser_launches
+                .remove(&uid)
+                .filter(BrowserLaunchGrant::is_current)
+                .map(|grant| grant.generation);
             app.browser_callers.entry(uid).or_insert_with(|| {
-                self.browser_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                launch_generation.unwrap_or_else(|| {
+                    self.browser_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                })
             });
         }
+        // An in-flight publication can predate the new pane. Keep the
+        // launch grant while its PTY is live and its adoption window is open.
+        app.browser_launches
+            .retain(|uid, grant| grant.is_current() && self.browser_terminal_live(uid));
         Ok(())
     }
 
@@ -697,6 +791,12 @@ impl LocalHost {
             app.browser_callers
                 .get(uid)
                 .copied()
+                .or_else(|| {
+                    app.browser_launches
+                        .get(uid)
+                        .filter(|grant| grant.is_current())
+                        .map(|grant| grant.generation)
+                })
                 .unwrap_or(app.browser_generation)
         }
     }
@@ -719,7 +819,30 @@ impl LocalHost {
     }
 
     pub(super) fn install_browser(&self, browser: Option<(String, String)>) {
-        *self.app.browser.lock().expect("browser MCP poisoned") = browser;
+        {
+            let mut current = self.app.browser.lock().expect("browser MCP poisoned");
+            if *current == browser {
+                return;
+            }
+            *current = browser;
+        }
+        self.browser_ui_changed();
+    }
+
+    pub(super) fn browser_ui_changed(&self) {
+        let mut link = self.link.lock().expect("task link poisoned");
+        link.browser_revision += 1;
+        Self::send_browser_revision(&link);
+    }
+
+    fn send_browser_revision(link: &LinkState) {
+        if let (true, Some(sender)) = (link.browser_ready, &link.sender) {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::BrowserRevision(
+                    link.browser_revision,
+                )),
+            }));
+        }
     }
 
     pub(super) fn set_task_host_error(&self, error: String) {
@@ -1846,10 +1969,21 @@ impl LocalHost {
 
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
+    #[cfg(test)]
     pub fn register(
         self: &Arc<Self>,
         hello: TaskHostHello,
         sender: LinkSender,
+    ) -> Result<LinkGuard, Status> {
+        self.register_link(hello, sender, false)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn register_link(
+        self: &Arc<Self>,
+        hello: TaskHostHello,
+        sender: LinkSender,
+        browser_push: bool,
     ) -> Result<LinkGuard, Status> {
         validate_hello(&hello)?;
         let mut link = self.link.lock().expect("task link poisoned");
@@ -1882,6 +2016,8 @@ impl LocalHost {
         link.replayed.clear();
         link.announced.clear();
         link.replay_done = false;
+        link.browser_push = browser_push;
+        link.browser_ready = false;
         link.sender = Some(sender);
         drop(link);
         Ok(LinkGuard(self.clone()))
@@ -1928,7 +2064,7 @@ impl LocalHost {
     }
     #[allow(clippy::result_large_err)]
     pub fn ready(&self) -> Result<(), Status> {
-        let link = self.link.lock().expect("task link poisoned");
+        let mut link = self.link.lock().expect("task link poisoned");
         if !link.replay_done {
             return Err(Status::failed_precondition(
                 "wait for ReplayDone before Ready",
@@ -1939,6 +2075,10 @@ impl LocalHost {
             let mut app = self.app.state.lock().expect("app link poisoned");
             app.ready = true;
             app.accepted.extend(uids.iter().cloned());
+        }
+        if link.browser_push && !link.browser_ready {
+            link.browser_ready = true;
+            Self::send_browser_revision(&link);
         }
         drop(link);
         for uid in uids {
@@ -3526,6 +3666,7 @@ mod tests {
         .unwrap();
         let (guard, old) = ready_browser_link(&host);
         let snapshot = |link_generation, caller: &str| BrowserUiRequest::Snapshot {
+            mode: gitterm_browser::browser_mcp::BrowserSnapshotMode::Publish,
             labels: Default::default(),
             callers: vec![caller.into()],
             link_generation,
@@ -3534,6 +3675,17 @@ mod tests {
             .browser_ui(snapshot(old.clone(), "old"))
             .await
             .unwrap();
+        for mode in [None, Some(serde_json::json!("full"))] {
+            let mut wire = serde_json::json!({
+                "Snapshot": {"labels": {"planted": "label"}, "callers": ["planted"], "link_generation": old}
+            });
+            if let Some(mode) = mode {
+                wire["Snapshot"]["mode"] = mode;
+            }
+            assert!(serde_json::from_value::<BrowserUiRequest>(wire).is_err());
+            assert!(host.browser_terminal_caller("old"));
+            assert!(!host.browser_terminal_caller("planted"));
+        }
         let queued = snapshot(old.clone(), "old");
         drop(guard);
         let (_guard, new) = ready_browser_link(&host);
@@ -3728,11 +3880,13 @@ mod tests {
         .await;
         assert_ne!(status["result"]["isError"], true);
         std::fs::remove_file(profile.join("DevToolsActivePort")).unwrap();
+        let (_new_link, generation) = ready_browser_link(&host);
         owner
             .browser_ui(gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+                mode: gitterm_browser::browser_mcp::BrowserSnapshotMode::Display,
                 labels: Default::default(),
                 callers: vec![],
-                link_generation: String::new(),
+                link_generation: generation,
             })
             .await
             .unwrap();
@@ -4198,6 +4352,166 @@ mod tests {
                 Some(task_host_event::Message::ChatClosed(_))
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn browser_revisions_wait_for_ready_and_replay_once() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        let link = host.register_link(hello(), send, true).unwrap();
+        host.snapshot();
+        while receive.try_recv().is_ok() {}
+        host.browser_ui_changed();
+        assert!(receive.try_recv().is_err());
+        host.ready().unwrap();
+        assert!(matches!(
+            receive.try_recv().unwrap().unwrap().message,
+            Some(task_host_event::Message::BrowserRevision(1))
+        ));
+        host.ready().unwrap();
+        assert!(receive.try_recv().is_err());
+        let caller = "new-terminal";
+        let grant = host.begin_browser_terminal(caller).unwrap();
+        assert_eq!(host.browser_caller_generation(caller), grant);
+        let generation = host.app.state.lock().unwrap().link_generation.clone();
+        host.set_browser_callers(&[caller.into()], &generation)
+            .unwrap();
+        assert!(host.browser_terminal_caller(caller));
+        assert_eq!(host.browser_caller_generation(caller), grant);
+        host.browser_ui_changed();
+        assert!(matches!(
+            receive.try_recv().unwrap().unwrap().message,
+            Some(task_host_event::Message::BrowserRevision(2))
+        ));
+        drop(link);
+        assert!(!host.browser_terminal_caller(caller));
+        let (send, mut receive) = mpsc::unbounded_channel();
+        let _link = host.register_link(hello(), send, true).unwrap();
+        host.snapshot();
+        while receive.try_recv().is_ok() {}
+        host.ready().unwrap();
+        assert!(matches!(
+            receive.try_recv().unwrap().unwrap().message,
+            Some(task_host_event::Message::BrowserRevision(2))
+        ));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_launch_grant_survives_a_publication_before_the_pane_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let sessions = Arc::new(super::super::sessions::SessionManager::default());
+        host.install_browser_terminal_sessions(&sessions);
+        let (send, _receive) = mpsc::unbounded_channel();
+        let _link = host.register_link(hello(), send, true).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let link_generation = host.app.state.lock().unwrap().link_generation.clone();
+        let caller = "first-browser-call";
+        let mut grant = None;
+        let result = sessions.start_managed_terminal(
+            "fixture".into(),
+            gitterm_core::remote::launch::AgentSessionLaunch {
+                cwd: root.path().to_str().unwrap().into(),
+                kind: "shell".into(),
+                command: vec![],
+                env: vec![],
+                cols: 80,
+                rows: 24,
+                adopt_codex_session_id: None,
+                local_browser: true,
+                ensure_workspace_docs: false,
+                preparation: None,
+            },
+            caller,
+            false,
+            None,
+            None,
+            |_, _| {
+                grant = host.begin_browser_terminal(caller);
+                host.set_browser_callers(&[], &link_generation).unwrap();
+                assert!(host.browser_terminal_caller(caller));
+                assert_eq!(Some(host.browser_caller_generation(caller)), grant);
+                Err("fixture stops before spawning a process".into())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!host.browser_terminal_caller(caller));
+        host.abort_browser_terminal(caller, grant.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn browser_launch_grants_expire_unless_the_app_adopts_them() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let sessions = Arc::new(super::super::sessions::SessionManager::default());
+        host.install_browser_terminal_sessions(&sessions);
+        let (send, _receive) = mpsc::unbounded_channel();
+        let _link = host.register_link(hello(), send, true).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let link = host.app.state.lock().unwrap().link_generation.clone();
+
+        let start = |caller: &str| {
+            let mut generation = None;
+            let terminal = sessions
+                .start_managed_terminal(
+                    "fixture".into(),
+                    gitterm_core::remote::launch::AgentSessionLaunch {
+                        cwd: root.path().to_str().unwrap().into(),
+                        kind: "shell".into(),
+                        command: vec!["/bin/cat".into()],
+                        env: vec![],
+                        cols: 80,
+                        rows: 24,
+                        adopt_codex_session_id: None,
+                        local_browser: true,
+                        ensure_workspace_docs: false,
+                        preparation: None,
+                    },
+                    caller,
+                    false,
+                    None,
+                    None,
+                    |_, _| {
+                        generation = host.begin_browser_terminal(caller);
+                        Ok(None)
+                    },
+                )
+                .unwrap();
+            (terminal.session_id, generation.unwrap())
+        };
+        let (unadopted_terminal, unadopted) = start("unadopted");
+        let (adopted_terminal, adopted) = start("adopted");
+        tokio::time::advance(std::time::Duration::from_secs(29)).await;
+        assert_eq!(
+            host.browser_terminal_generation("unadopted"),
+            Some(unadopted)
+        );
+        assert_eq!(host.browser_terminal_generation("adopted"), Some(adopted));
+        host.set_browser_callers(&["adopted".into()], &link)
+            .unwrap();
+        assert_eq!(host.browser_terminal_generation("adopted"), Some(adopted));
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(host.browser_terminal_live("unadopted"));
+        assert_eq!(host.browser_terminal_generation("unadopted"), None);
+        assert_eq!(host.browser_terminal_generation("adopted"), Some(adopted));
+        host.set_browser_callers(&["unadopted".into(), "adopted".into()], &link)
+            .unwrap();
+        assert_ne!(
+            host.browser_terminal_generation("unadopted").unwrap(),
+            unadopted
+        );
+        for terminal in [unadopted_terminal, adopted_terminal] {
+            sessions.stop_session(&terminal).unwrap();
+        }
     }
 
     #[test]

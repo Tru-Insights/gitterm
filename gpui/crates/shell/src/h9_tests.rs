@@ -74,7 +74,7 @@ fn width_and_navigation_dispatch_and_only_persist_in_preview(cx: &mut TestAppCon
             shell.owner.read(cx).writer().unwrap(),
         )
     });
-    writer.close().unwrap().blocking_recv().unwrap().unwrap();
+    writer.drain().unwrap();
     let value: serde_json::Value = serde_json::from_slice(&writer.read(&path).unwrap()).unwrap();
     assert_eq!(value["regions"]["chat_width"], "full");
     assert_eq!(
@@ -473,6 +473,33 @@ fn open_sheet(shell: &Entity<Shell>, sheet: Sheet, cx: &mut VisualTestContext) {
         Sheet::Plans => shell.update(cx, |s, cx| s.toggle_plans(window, cx)),
     });
     draw(cx);
+}
+
+#[cfg(feature = "stt")]
+#[gpui::test]
+fn every_shell_sheet_covers_the_dictation_target(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h7_tests::fixture(cx);
+
+    for sheet in Sheet::ALL {
+        open_sheet(&shell, sheet, cx);
+        cx.update(|window, cx| {
+            assert_eq!(shell.read(cx).open_sheet(), Some(sheet));
+            let content = shell.read(cx).content.clone();
+            // A sheet must cover dictation even before the content cover is synced.
+            let picker = content.update(cx, |content, _| std::mem::take(&mut content.picker));
+            assert!(
+                Shell::dictation_target_covered(&shell, false, window, cx),
+                "{sheet:?}"
+            );
+            content.update(cx, |content, _| content.picker = picker);
+        });
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        cx.update(|window, cx| {
+            assert!(!Shell::dictation_target_covered(&shell, false, window, cx));
+        });
+    }
 }
 
 fn open(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Modal> {

@@ -1,8 +1,7 @@
 //! UI-free production terminal launch, shared by Iced and GPUI.
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+#[cfg(feature = "agent-host")]
+use std::path::Path;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCommand {
@@ -14,6 +13,7 @@ pub struct TerminalCommand {
 
 /// Iced's terminal settings, including its shell integration. The browser
 /// adapter lives in gitterm-browser; both frontends pass the same function.
+#[cfg(feature = "agent-host")]
 pub fn terminal_command(
     cwd: &Path,
     startup_command: Option<&str>,
@@ -39,6 +39,7 @@ pub fn terminal_command(
 }
 
 /// The desktop's shell and locale are inputs, including when either is unset.
+#[cfg(feature = "agent-host")]
 pub fn terminal_command_for_desktop(
     cwd: &Path,
     startup_command: Option<&str>,
@@ -61,6 +62,7 @@ pub fn terminal_command_for_desktop(
     Ok(command)
 }
 
+#[cfg(feature = "agent-host")]
 fn terminal_command_inner(
     cwd: &Path,
     startup_command: Option<&str>,
@@ -270,6 +272,7 @@ pub(super) fn worker_startup_command_at(
         .join(" "))
 }
 
+#[cfg(feature = "agent-host")]
 pub fn check_delegation_run(
     new: &mut crate::tasks::NewDelegation,
     caller: &crate::delegations::CallerTab,
@@ -310,6 +313,7 @@ pub fn check_delegation_run(
 }
 
 /// Persist the brief once; startup commands embed only this quote-checked path.
+#[cfg(feature = "agent-host")]
 pub fn write_task_brief(
     root: &Path,
     session_id: &str,
@@ -336,6 +340,6 @@ pub fn write_task_brief(
     Ok(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 #[path = "command_tests.rs"]
 mod tests;

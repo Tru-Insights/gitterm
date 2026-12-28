@@ -18,7 +18,7 @@ use super::work_jobs::WorkJobs;
 use super::work_notes_jobs::NotesConfig;
 use gitterm_core::issues::{self, IssueTitlesFile};
 use gitterm_core::stage4::{HANDOFF_REVIEW_MARKS, HANDOFF_WORK};
-use gitterm_core::state_lock::StateLock;
+use gitterm_core::state_lock::{LockError, StateLock, LOCK_FILE};
 
 use super::connections::ConnectionsStore;
 use super::floor::Stage4Floor;
@@ -31,6 +31,29 @@ use super::writer::StoreWriter;
 use super::{import_n, import_p};
 use super::{STORE_LOCK, WRITER_LOCK};
 use crate::agentd::state_handoff::{self, HandoffError, Result};
+
+/// Hold the old writer's lease only while reading P inputs. An absent
+/// root has no inputs and is never read after observing its absence.
+pub(super) fn gpui_fence(root: &Path) -> Result<Option<StateLock>> {
+    match StateLock::acquire_named_in_existing_root(root, LOCK_FILE) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(LockError::Busy { .. }) => Err(HandoffError::Invalid(
+            "An older GitTerm is still running; quit it and retry".into(),
+        )),
+        Err(LockError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+                && !root
+                    .try_exists()
+                    .map_err(|error| state_handoff::context(root, "verify GPUI root", error))? =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(HandoffError::Io(format!(
+            "fence GPUI root {}: {error}",
+            root.display()
+        ))),
+    }
+}
 
 /// The desktop root a handoff reads, as the active catalog receipt
 /// recorded it (Stage 3 verified it).
@@ -919,8 +942,16 @@ impl Stage4Host {
             state_handoff::read_optional::<serde_json::Map<String, serde_json::Value>>(&part)?
                 .unwrap_or_default();
         let (id, dir) = self.new_staging(import_p::HANDOFF, id)?;
-        let imported =
-            import_p::read_sources(&gpui_root, &source.root, &desktop_part, catalog, &id)?;
+        let imported = {
+            let fence = gpui_fence(&gpui_root)?;
+            import_p::read_sources(
+                fence.as_ref().map(StateLock::root),
+                &source.root,
+                &desktop_part,
+                catalog,
+                &id,
+            )?
+        };
         self.copy_sources(&imported.files)?;
         import_p::write_store(&dir, &imported)?;
         let mut notes = imported.notes.clone();

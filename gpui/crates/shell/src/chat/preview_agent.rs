@@ -7,22 +7,11 @@ use gitterm_core::{
     chat::runtime::RuntimeEvent,
     remote::{
         client::{RemoteAgentBackend, RemoteAgentClientConfig, RemoteAgentClientError},
-        preview_chat::{MAX_BOOTSTRAP_LINE, PreviewEndpoint, PreviewStartup, PreviewTools},
+        preview_chat::{PreviewEndpoint, PreviewTools},
     },
 };
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
-    process::Command,
-    sync::{mpsc, oneshot},
-};
-
-const STARTUP: Duration = Duration::from_secs(15);
-const REAP: Duration = Duration::from_secs(10);
+use std::path::{Path, PathBuf};
+use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct ParentLink {
     stop: Option<oneshot::Sender<()>>,
@@ -43,29 +32,13 @@ impl ParentLink {
     }
 }
 
-enum Launch {
-    App(Launcher),
-    #[cfg(test)]
-    Fixture(PathBuf),
-}
-
 pub(super) async fn launch(
     launcher: Launcher,
     root: PathBuf,
     cwd: PathBuf,
     uid: String,
     tools: PreviewTools,
-) -> Result<(OwnedRuntime, mpsc::UnboundedReceiver<RuntimeEvent>)> {
-    launch_with(Launch::App(launcher), root, cwd, uid, tools).await
-}
-
-async fn launch_with(
-    source: Launch,
-    root: PathBuf,
-    cwd: PathBuf,
-    uid: String,
-    tools: PreviewTools,
-) -> Result<(OwnedRuntime, mpsc::UnboundedReceiver<RuntimeEvent>)> {
+) -> Result<Option<(OwnedRuntime, mpsc::UnboundedReceiver<RuntimeEvent>)>> {
     let deadline = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -82,11 +55,14 @@ async fn launch_with(
         .name("preview-agent".into())
         .spawn(move || {
             let _finished = finished;
-            deadline.block_on(open(source, request, open_tx, closed));
+            deadline.block_on(open(launcher, request, open_tx, closed));
         })?;
-    let endpoint = open_rx
+    let Some(endpoint) = open_rx
         .await
-        .context("Preview agent stopped before readiness")??;
+        .context("Preview agent stopped before readiness")??
+    else {
+        return Ok(None);
+    };
     let config = super::live_config(cwd, &Default::default(), Vec::new(), false);
     let backend = RemoteAgentBackend::new(
         RemoteAgentClientConfig {
@@ -128,7 +104,7 @@ async fn launch_with(
                 }
             }
         })?;
-    Ok((
+    Ok(Some((
         OwnedRuntime {
             session,
             #[cfg(test)]
@@ -141,67 +117,7 @@ async fn launch_with(
             })),
         },
         rx,
-    ))
-}
-
-pub(crate) enum Compatibility<'a> {
-    Claude {
-        root: &'a Path,
-        cwd: &'a Path,
-        uid: &'a str,
-    },
-    Tasks {
-        scratch: &'a Path,
-    },
-}
-
-pub(crate) fn spawn_compatibility(
-    kind: Compatibility<'_>,
-    #[cfg(test)] fixture: Option<PathBuf>,
-) -> Result<tokio::process::Child> {
-    #[cfg(not(test))]
-    let mut command = Command::new(crate::preview_launch::bundled_binary()?);
-    #[cfg(test)]
-    let mut command = Command::new(
-        fixture
-            .or_else(|| std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT").map(PathBuf::from))
-            .filter(|exe| exe.is_absolute() && exe.is_file())
-            .context("Preview agent is disabled for this fixture")?,
-    );
-    match kind {
-        Compatibility::Claude { root, cwd, uid } => {
-            command
-                .args(["serve", "--preview-claude"])
-                .arg(root)
-                .arg(cwd)
-                .arg(uid);
-        }
-        Compatibility::Tasks { scratch } => {
-            command.env_clear();
-            for name in [
-                "HOME",
-                "PATH",
-                "GITTERM_V6_CONFIG_DIR",
-                "GITTERM_V6_AGENT_CONFIG_DIR",
-            ] {
-                if let Some(value) = std::env::var_os(name) {
-                    command.env(name, value);
-                }
-            }
-            command
-                .args(["serve", "--preview-tasks"])
-                .arg(scratch)
-                .env("TMPDIR", scratch)
-                .current_dir(scratch);
-        }
-    }
-    // STAGE9-FLOOR: Preview compatibility spawn (P1 and P2).
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start Preview compatibility agent")
+    )))
 }
 
 struct ChildRequest {
@@ -212,21 +128,11 @@ struct ChildRequest {
 }
 
 async fn open(
-    source: Launch,
+    launcher: Launcher,
     request: ChildRequest,
-    opened: oneshot::Sender<Result<PreviewEndpoint>>,
+    opened: oneshot::Sender<Result<Option<PreviewEndpoint>>>,
     mut closed: oneshot::Receiver<()>,
 ) {
-    #[cfg(not(test))]
-    let Launch::App(launcher) = source;
-    #[cfg(test)]
-    let launcher = match source {
-        Launch::App(launcher) => launcher,
-        Launch::Fixture(executable) => {
-            supervise(request, opened, closed, None, Some(executable)).await;
-            return;
-        }
-    };
     let launch = async {
         let kind = Kind::Claude(PreviewClaude {
             cwd: request
@@ -267,8 +173,8 @@ async fn open(
                 validate_endpoint(&request.root, endpoint)
             })();
             let ready = endpoint.is_ok();
-            if opened.send(endpoint).is_ok() && ready {
-                let _running = launcher.running(true);
+            if opened.send(endpoint.map(Some)).is_ok() && ready {
+                let _running = launcher.running();
                 tokio::select! {
                     _ = &mut closed => {}
                     _ = stream.message() => {}
@@ -276,102 +182,12 @@ async fn open(
             }
         }
         Ok(None) => {
-            supervise(
-                request,
-                opened,
-                closed,
-                Some(launcher),
-                #[cfg(test)]
-                None,
-            )
-            .await
+            let _ = opened.send(Ok(None));
         }
         Err(error) => {
             let _ = opened.send(Err(error));
         }
     }
-}
-
-async fn supervise(
-    request: ChildRequest,
-    opened: oneshot::Sender<Result<PreviewEndpoint>>,
-    mut closed: oneshot::Receiver<()>,
-    launcher: Option<Launcher>,
-    #[cfg(test)] fixture: Option<PathBuf>,
-) {
-    let ChildRequest {
-        root,
-        cwd,
-        uid,
-        tools,
-    } = request;
-    let mut child = match spawn_compatibility(
-        Compatibility::Claude {
-            root: &root,
-            cwd: &cwd,
-            uid: &uid,
-        },
-        #[cfg(test)]
-        fixture,
-    ) {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = opened.send(Err(error).context("start Claude Preview agent"));
-            return;
-        }
-    };
-    let mut stdin = child.stdin.take().expect("preview agent stdin is piped");
-    let stdout = child.stdout.take().expect("preview agent stdout is piped");
-    let boot = async {
-        let mut payload = serde_json::to_vec(&tools)?;
-        ensure!(
-            payload.len() < MAX_BOOTSTRAP_LINE,
-            "Preview tool bootstrap is too large"
-        );
-        payload.push(b'\n');
-        stdin.write_all(&payload).await?;
-        let mut line = Vec::new();
-        BufReader::new(stdout)
-            .take(MAX_BOOTSTRAP_LINE as u64)
-            .read_until(b'\n', &mut line)
-            .await?;
-        ensure!(
-            line.last() == Some(&b'\n'),
-            "Preview agent stopped before announcing its endpoint"
-        );
-        check_endpoint(&root, &line)
-    };
-    let endpoint = tokio::time::timeout(STARTUP, boot)
-        .await
-        .context("wait for Claude Preview agent")
-        .and_then(|endpoint| endpoint);
-    let ready = endpoint.is_ok();
-    if opened.send(endpoint).is_ok() && ready {
-        let _running = launcher.map(|launcher| launcher.running(false));
-        tokio::select! {
-            _ = &mut closed => {}
-            status = child.wait() => {
-                if let Err(error) = status {
-                    eprintln!("Wait for Claude Preview agent: {error}");
-                }
-                return;
-            }
-        }
-    }
-    drop(stdin);
-    if tokio::time::timeout(REAP, child.wait()).await.is_err()
-        && let Err(error) = child.kill().await
-    {
-        eprintln!("Reap Claude Preview agent: {error}");
-    }
-}
-
-fn check_endpoint(root: &Path, line: &[u8]) -> Result<PreviewEndpoint> {
-    let endpoint = match serde_json::from_slice(line).context("invalid Preview agent readiness")? {
-        PreviewStartup::Ready(endpoint) => endpoint,
-        PreviewStartup::Failed { error } => return Err(anyhow::Error::msg(error)),
-    };
-    validate_endpoint(root, endpoint)
 }
 
 fn validate_endpoint(root: &Path, endpoint: PreviewEndpoint) -> Result<PreviewEndpoint> {
@@ -402,66 +218,17 @@ fn validate_endpoint(root: &Path, endpoint: PreviewEndpoint) -> Result<PreviewEn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn readiness_preserves_the_agents_startup_error() {
-        let error = "Claude preview requires an independent clone";
-        let failure = PreviewStartup::Failed {
-            error: error.into(),
+    fn preview_endpoint_refuses_a_token_outside_its_root() {
+        let endpoint = PreviewEndpoint {
+            addr: "127.0.0.1:4000".parse().unwrap(),
+            workspace_uid: "10000000-0000-4000-8000-000000000001".into(),
+            token_file: "/unrelated/token".into(),
         };
-        let message = serde_json::to_vec(&failure).unwrap();
-        let Err(result) = check_endpoint(Path::new("/unrelated/preview"), &message) else {
-            panic!("the client accepted a startup refusal as readiness");
-        };
-        assert_eq!(result.to_string(), error);
-    }
-
-    #[tokio::test]
-    async fn launch_calls_serve_and_refuses_a_readiness_file_outside_preview() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("preview");
-        let checkout = temp.path().join("checkout");
-        let program = temp.path().join("fixture-agent");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(&checkout).unwrap();
-        // The parent must use its agent executable and pipe the bootstrap
-        // before it accepts a readiness response.
-        std::fs::write(
-            &program,
-            r#"#!/bin/sh
-printf '%s\n' "$@" > "$3/agency-args"
-IFS= read -r line
-printf '%s\n' '{"addr":"127.0.0.1:4000","workspace_uid":"10000000-0000-4000-8000-000000000001","token_file":"/unrelated/token"}'
-"#,
-        ).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let uid = "gpui-100-1";
-        let result = launch_with(
-            Launch::Fixture(program),
-            root.clone(),
-            checkout.clone(),
-            uid.into(),
-            PreviewTools::default(),
-        )
-        .await;
-        let Err(error) = result else {
-            panic!("the client accepted a token outside Preview");
-        };
-        assert!(
-            error.to_string().contains("escaped the isolated root"),
-            "{error:#}"
-        );
-        let args = std::fs::read_to_string(root.join("agency-args")).unwrap();
-        assert_eq!(
-            args.lines().collect::<Vec<_>>(),
-            [
-                "serve",
-                "--preview-claude",
-                root.to_str().unwrap(),
-                checkout.to_str().unwrap(),
-                uid
-            ]
-        );
+        let error = validate_endpoint(Path::new("/unrelated/preview"), endpoint)
+            .err()
+            .expect("the token must stay inside Preview");
+        assert!(error.to_string().contains("escaped the isolated root"));
     }
 }

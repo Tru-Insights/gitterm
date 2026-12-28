@@ -1,0 +1,1 @@
+# Watched Mach-O import allowances: symbol followed by its owner and reason.

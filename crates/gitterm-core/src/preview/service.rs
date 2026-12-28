@@ -304,11 +304,23 @@ impl fmt::Debug for TaskMcpNamespace {
 #[derive(Clone, Debug)]
 enum Mode {
     Preview(Arc<Preview>),
+    #[cfg(any(feature = "agent-host", test))]
     FixtureLaunch {
         preview: Arc<Preview>,
         fixtures: Vec<PathBuf>,
     },
     Production,
+}
+
+impl Mode {
+    fn preview(&self) -> Option<&Arc<Preview>> {
+        match self {
+            Self::Preview(preview) => Some(preview),
+            #[cfg(any(feature = "agent-host", test))]
+            Self::FixtureLaunch { preview, .. } => Some(preview),
+            Self::Production => None,
+        }
+    }
 }
 
 /// Composition-time authority for the shared task host's services. A clone
@@ -339,6 +351,7 @@ impl ServiceContext {
     /// to a directory under the system temp dir, outside every protected root,
     /// holding a regular [`FIXTURE_MARKER`] file. Normal preview startup never
     /// calls this; a [`ServiceContext::preview`] value is never widened by it.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn fixture_launch(
         preview: Arc<Preview>,
         fixtures: impl IntoIterator<Item = PathBuf>,
@@ -408,10 +421,7 @@ impl ServiceContext {
 
     #[cfg(feature = "agent-host")]
     pub(crate) fn preview_scope(&self) -> Option<Arc<Preview>> {
-        match &self.mode {
-            Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => Some(preview.clone()),
-            Mode::Production => None,
-        }
+        self.mode.preview().cloned()
     }
     pub fn state_root(&self) -> &Path {
         &self.root
@@ -427,9 +437,10 @@ impl ServiceContext {
 
     pub fn browser_profile_dir_at(&self, browser_root: &Path) -> io::Result<PathBuf> {
         let dir = browser_root.join("browser-profile");
-        match &self.mode {
-            Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => preview.scoped(&dir),
-            Mode::Production => Ok(dir),
+        if let Some(preview) = self.mode.preview() {
+            preview.scoped(&dir)
+        } else {
+            Ok(dir)
         }
     }
 
@@ -445,10 +456,7 @@ impl ServiceContext {
         &self,
         inherited: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> io::Result<Vec<(OsString, OsString)>> {
-        let preview = match &self.mode {
-            Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => Some(preview),
-            Mode::Production => None,
-        };
+        let preview = self.mode.preview();
         if let Some(preview) = preview {
             let root = preview.scoped(&self.root)?;
             if !fs::symlink_metadata(&root)?.is_dir() {
@@ -552,12 +560,13 @@ impl ServiceContext {
             .iter()
             .map(|target| {
                 self.authorize(class, Some(target))?;
-                let actual = match &self.mode {
-                    Mode::Production => target.clone(),
-                    Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => preview
+                let actual = if let Some(preview) = self.mode.preview() {
+                    preview
                         .protected()
                         .check(target)
-                        .map_err(|_| denied(class.label))?,
+                        .map_err(|_| denied(class.label))?
+                } else {
+                    target.clone()
                 };
                 Ok((target.clone(), actual))
             })
@@ -574,7 +583,7 @@ impl ServiceContext {
         }
         for (target, actual) in &authorized.resolved {
             self.authorize(class, Some(target))?;
-            if let Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } = &self.mode {
+            if let Some(preview) = self.mode.preview() {
                 if preview.protected().check(target).ok().as_ref() != Some(actual) {
                     return Err(denied(class.label));
                 }
@@ -596,6 +605,7 @@ impl ServiceContext {
     ///
     /// Preview and production pass unchanged: preview never authorizes a
     /// launch, and production checks nothing.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn recheck_git_work_trees(
         &self,
         authorized: &AuthorizedTargets,
@@ -616,6 +626,8 @@ impl ServiceContext {
     }
 
     fn decide(&self, label: &str, access: Access, target: Option<&Path>) -> Result<(), Denied> {
+        #[cfg(not(any(feature = "agent-host", test)))]
+        let _ = target;
         let live_task_write = access == Access::Write
             && matches!(
                 label,
@@ -664,7 +676,10 @@ impl ServiceContext {
         }
         let allowed = match (&self.mode, access) {
             (Mode::Production, _) | (_, Access::Existing | Access::Read) => true,
-            (Mode::Preview(_), _) | (Mode::FixtureLaunch { .. }, Access::Outside) => false,
+            (Mode::Preview(_), _) => false,
+            #[cfg(any(feature = "agent-host", test))]
+            (Mode::FixtureLaunch { .. }, Access::Outside) => false,
+            #[cfg(any(feature = "agent-host", test))]
             (Mode::FixtureLaunch { preview, fixtures }, Access::Write | Access::Process) => {
                 target.is_some_and(|target| fixture_target(preview, fixtures, target).is_ok())
             }
@@ -711,6 +726,7 @@ fn preview_instance_id() -> String {
 /// The resolved path decides, so a link inside the temp dir to a real
 /// checkout is refused. The fixture's own Git admin dirs (a `.git` file's
 /// `gitdir:` and its `commondir`) must resolve inside it too.
+#[cfg(any(feature = "agent-host", test))]
 fn fixture_root(preview: &Preview, temp: &Path, path: &Path) -> io::Result<PathBuf> {
     let actual = preview.protected().check(path)?;
     if actual == temp || !actual.starts_with(temp) || !fs::symlink_metadata(&actual)?.is_dir() {
@@ -732,6 +748,7 @@ fn fixture_root(preview: &Preview, temp: &Path, path: &Path) -> io::Result<PathB
 /// A fixture write or launch target: it resolves inside one fixture, and so
 /// does the Git admin dir (and its `commondir`) of every checkout between
 /// it and that fixture's root, because Git writes there too.
+#[cfg(any(feature = "agent-host", test))]
 fn fixture_target(preview: &Preview, fixtures: &[PathBuf], target: &Path) -> io::Result<PathBuf> {
     let actual = preview.protected().check(target)?;
     let fixture = fixtures
@@ -752,6 +769,7 @@ fn fixture_target(preview: &Preview, fixtures: &[PathBuf], target: &Path) -> io:
 /// dir from `rev-parse` (which only reads, and fetches nothing), with no
 /// fsmonitor hook and no transport allowed. Each must resolve inside
 /// `fixture` and outside every protected root, as [`fixture_root`] checks.
+#[cfg(any(feature = "agent-host", test))]
 fn check_effective_git(
     preview: &Preview,
     fixture: &Path,
@@ -823,6 +841,7 @@ fn check_effective_git(
 /// `N` paths from `rev-parse`, one per line, each joined to `checkout`
 /// (Git prints a common dir relative to it). A path holding a newline shows
 /// as extra lines and is refused.
+#[cfg(any(feature = "agent-host", test))]
 fn rev_parse_paths<const N: usize>(
     checkout: &Path,
     stdout: &[u8],
@@ -851,6 +870,7 @@ fn rev_parse_paths<const N: usize>(
 /// reads a `.git` file and `commondir` differently from a line parser (it
 /// keeps embedded newlines and trailing spaces), and a Git dir needs no
 /// `.git` at all to carry a `commondir` of its own.
+#[cfg(any(feature = "agent-host", test))]
 fn check_git_admin(preview: &Preview, fixture: &Path, checkout: &Path) -> io::Result<()> {
     let dot_git = checkout.join(".git");
     let has_dot_git = exists_no_follow(&dot_git)?;
@@ -898,6 +918,7 @@ fn check_git_admin(preview: &Preview, fixture: &Path, checkout: &Path) -> io::Re
 }
 
 /// Walks `dir` without following links and refuses the first symlink.
+#[cfg(any(feature = "agent-host", test))]
 fn refuse_symlinks_under(dir: &Path) -> io::Result<()> {
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -918,6 +939,7 @@ fn refuse_symlinks_under(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn exists_no_follow(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -929,6 +951,7 @@ fn exists_no_follow(path: &Path) -> io::Result<bool> {
 /// A `.git` file or `commondir` holds one line: any control character other
 /// than its trailing newline (an embedded `\n`, a `\r`, a NUL) is refused
 /// before Git is asked, because Git and a reader of lines disagree on it.
+#[cfg(any(feature = "agent-host", test))]
 fn check_pointer_text(file: &Path) -> io::Result<()> {
     let bytes = fs::read(file)?;
     let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
@@ -944,6 +967,7 @@ fn check_pointer_text(file: &Path) -> io::Result<()> {
 /// The admin dir and common dir Git uses from `checkout`, as Git resolves
 /// them (`rev-parse`, which only reads). A Git failure is a refusal. The
 /// caller's `GIT_*` variables are cleared so the files on disk decide.
+#[cfg(any(feature = "agent-host", test))]
 fn git_admin_dirs(checkout: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let mut command = std::process::Command::new("git");
     for (name, _) in std::env::vars_os() {

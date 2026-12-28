@@ -83,6 +83,19 @@ impl Activity {
             .then(|| PreviewActivity(self.clone()))
     }
 
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    pub(super) fn admit_dictation(&self) -> Option<DictationActivity> {
+        self.sessions
+            .send_if_modified(|activity| {
+                if self.task_work.borrow().draining {
+                    return false;
+                }
+                activity.dictations += 1;
+                true
+            })
+            .then(|| DictationActivity(self.clone()))
+    }
+
     pub(super) fn runs_changed(&self, count: usize) {
         self.set_count(count, |activity| &mut activity.runs);
     }
@@ -209,6 +222,18 @@ impl Drop for PreviewActivity {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "stt"))]
+pub(super) struct DictationActivity(Activity);
+
+#[cfg(all(target_os = "macos", feature = "stt"))]
+impl Drop for DictationActivity {
+    fn drop(&mut self) {
+        self.0
+            .sessions
+            .send_modify(|activity| activity.dictations -= 1);
+    }
+}
+
 pub(super) struct PtyActivity {
     activity: Activity,
     worker: bool,
@@ -241,6 +266,16 @@ impl Lifecycle for HealthService {
         &self,
         request: Request<WatchHealthRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        #[cfg(target_os = "macos")]
+        let claim = if let Some(floor) = self
+            .agent
+            .stage4_floor()
+            .filter(|_| super::local_owner_server::owner_proof(&request).is_some())
+        {
+            floor.gpui_claims.claim(request.metadata())?
+        } else {
+            None
+        };
         let endpoint = self.endpoint(&request);
         let owner = endpoint.is_some();
         let health = AgentHealth {
@@ -253,22 +288,27 @@ impl Lifecycle for HealthService {
             ..Default::default()
         };
         #[cfg(target_os = "macos")]
-        if owner {
-            if let Some(updater) = &self.agent.updater {
-                return Ok(Response::new(watch_updates(
-                    health,
-                    self.agent.health_activity().subscribe(),
-                    updater.subscribe(),
-                    self.agent.health_activity().remote_access.subscribe(),
-                )));
-            }
-        }
-        let stream = if owner {
-            watch_activity(health, self.agent.health_activity())
-        } else {
+        let updater = self.agent.updater.as_ref().filter(|_| owner);
+        #[cfg(not(target_os = "macos"))]
+        let updater = None::<()>;
+        let stream: HealthStream = match updater {
+            #[cfg(target_os = "macos")]
+            Some(updater) => watch_updates(
+                health,
+                self.agent.health_activity().subscribe(),
+                updater.subscribe(),
+                self.agent.health_activity().remote_access.subscribe(),
+            ),
+            _ if owner => watch_activity(health, self.agent.health_activity()),
             // The fields visible to this principal cannot change in slice 1.
-            Box::pin(stream::once(async move { Ok(health) }).chain(stream::pending()))
+            _ => Box::pin(stream::once(async move { Ok(health) }).chain(stream::pending())),
         };
+        #[cfg(target_os = "macos")]
+        #[allow(clippy::result_large_err)] // Leave tonic status in the response stream.
+        let stream: HealthStream = Box::pin(stream.map(move |event| {
+            let _claim = &claim;
+            event
+        }));
         Ok(Response::new(stream))
     }
 

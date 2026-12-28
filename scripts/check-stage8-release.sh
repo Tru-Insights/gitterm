@@ -205,8 +205,8 @@ join_checks "$first" "$second"
 
 check p2-lifecycle legacy_agent outage_matrix &
 first=$!
-check p5-legacy-read-handlers test_output 3 root_cargo test --locked -p gitterm-v6 --lib -- \
-    legacy_shapes_unchanged legacy_read_refused_for_stage8_callers stage4_proto_additive &
+check p5-content-shape-admission test_output 3 root_cargo test --locked -p gitterm-v6 --lib -- \
+    legacy_read_shapes_refused_for_every_caller picker_listdir_still_served stage4_proto_additive &
 second=$!
 join_checks "$first" "$second"
 
@@ -226,8 +226,8 @@ check p4-when-idle-dispatch current_agent legacy_agent scripts/test-agent-update
 second=$!
 join_checks "$first" "$second"
 
-gate p5-desktop-compatibility shell_test 3 -- remote_without_content_v1_reads_legacy_shape \
-    preview_compatibility_requires_absence_or_a_successful_older_handshake preview_starts_supervised_tasks_at_launch
+gate p5-desktop-compatibility shell_test 3 -- legacy_shape_sent_only_to_remote_without_content_v1 \
+    preview_without_agent_spawns_nothing preview_with_pre_stage8_agent_spawns_nothing preview_starts_supervised_tasks_at_launch
 gate p5-terminal-fallback test_output 1 root_cargo test --locked --workspace --lib \
     older_agent_opens_plain_shell_and_refuses_to_drop_startup_command
 gate p4-idle-admission test_output 3 root_cargo test --locked -p gitterm-v6 --lib -- \

@@ -223,7 +223,7 @@ fn restart_is_stopped_and_resume_never_replays_commands(cx: &mut TestAppContext)
     });
     // Drain the guarded queue before simulating restart. No GUI/real config used.
     let writer = cx.read(|cx| shell.read(cx).owner.read(cx).writer().unwrap());
-    writer.close().unwrap().blocking_recv().unwrap().unwrap();
+    writer.drain().unwrap();
     writer.persist_for_restart();
     let mut stored = preview::tests::guarded_store(&fixture.config);
     stored.load().unwrap();

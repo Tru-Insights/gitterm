@@ -1,5 +1,5 @@
 //! Stage 8 content admission. Requests select a host workspace and one of
-//! its grants. Only the legacy protocol accepts absolute requested paths.
+//! its grants. The directory picker accepts absolute paths.
 #![allow(clippy::result_large_err)] // Tonic's RPC contract returns Status by value.
 
 use std::{
@@ -23,7 +23,7 @@ use tonic::Status;
 use super::{
     canonical_dir,
     content_fd::{self as fd, Kind, Opened, Root},
-    GitTermAgentService, WorkspaceConfig, PICKER_WORKSPACE, READ_FILE_CHUNK_BYTES,
+    GitTermAgentService, WorkspaceConfig, READ_FILE_CHUNK_BYTES,
 };
 use crate::agentd::{
     protocol::v6::{
@@ -201,85 +201,29 @@ impl GitTermAgentService {
         Err(grant_denied())
     }
 
-    fn legacy_content_root(&self, workspace: &str, requested: &str) -> Result<(Root, Vec<Root>)> {
-        let grants = Path::new(workspace)
-            .is_absolute()
-            .then(|| self.path_workspace_grants(workspace, &self.local_workspaces()?))
-            .transpose()?;
-        let path = canonical_dir(requested, "root")?;
-        let mut boundaries = Vec::new();
-        if let Some(grants) = grants {
-            for grant in grants.into_iter().filter(|grant| path.starts_with(grant)) {
-                boundaries.push(Root::open(grant)?);
-            }
-            if boundaries.is_empty() {
-                return Err(Status::permission_denied(
-                    "root is outside this workspace's checkout grants",
-                ));
-            }
-        }
-        Ok((Root::open(path)?, boundaries))
-    }
-
-    pub(super) fn list_content(
-        &self,
-        request: ListDirRequest,
-        stage8: bool,
-    ) -> Result<ListDirResponse> {
-        let workspace_read = !request.workspace_uid.is_empty();
-        let (workspace_id, root, path, directories_only, boundaries) =
-            if request.workspace_uid.is_empty() {
-                // STAGE9-FLOOR: legacy ListDir with workspace_id and absolute paths.
-                let picker = request.workspace_id == PICKER_WORKSPACE;
-                require_legacy_fields(
-                    &request.workspace_id,
-                    &request.root,
-                    &request.current_dir,
-                    "current_dir",
-                )?;
-                let (root, boundaries) =
-                    self.legacy_content_root(&request.workspace_id, &request.root)?;
-                let path = canonical_dir(&request.current_dir, "current_dir")?;
-                require_legacy_prefix(&root, &path, "current_dir")?;
-                (
-                    request.workspace_id,
-                    root,
-                    path,
-                    stage8 && picker,
-                    boundaries,
-                )
-            } else {
-                let workspace = self.content_workspace(&request.workspace_uid)?;
-                let name = relative(&request.relative_path, true)?;
-                let root = self.content_directory_grant(&workspace, &request.root_id)?;
-                let path = canonical_dir(&root.path.join(name).to_string_lossy(), "current_dir")?;
-                (request.workspace_uid, root, path, false, Vec::new())
-            };
-        let opened = root.open_path_in_grants(path, Kind::Directory, &boundaries)?;
+    pub(super) fn list_content(&self, request: ListDirRequest) -> Result<ListDirResponse> {
+        let (workspace_id, root, path, directories_only) = if request.workspace_uid.is_empty() {
+            let root = Root::open(canonical_dir(&request.root, "root")?)?;
+            let path = canonical_dir(&request.current_dir, "current_dir")?;
+            (request.workspace_id, root, path, true)
+        } else {
+            let workspace = self.content_workspace(&request.workspace_uid)?;
+            let name = relative(&request.relative_path, true)?;
+            let root = self.content_directory_grant(&workspace, &request.root_id)?;
+            let path = canonical_dir(&root.path.join(name).to_string_lossy(), "current_dir")?;
+            (request.workspace_uid, root, path, false)
+        };
+        let opened = root.open_path(path, Kind::Directory)?;
         list_open_dir(
             workspace_id,
             &root.path,
             opened,
             request.show_hidden,
             directories_only,
-            workspace_read || directories_only,
         )
     }
 
     pub(super) fn admit_content_read(&self, request: &ReadFileRequest) -> Result<Opened> {
-        if request.workspace_uid.is_empty() {
-            // STAGE9-FLOOR: legacy ReadFile with workspace_id and absolute paths.
-            require_legacy_fields(&request.workspace_id, &request.root, &request.path, "path")?;
-            let (root, boundaries) =
-                self.legacy_content_root(&request.workspace_id, &request.root)?;
-            let path = Path::new(&request.path);
-            if !path.is_absolute() {
-                return Err(Status::invalid_argument("path must be absolute"));
-            }
-            let path = canonical_file(path)?;
-            require_legacy_prefix(&root, &path, "path")?;
-            return root.open_path_in_grants(path, Kind::File, &boundaries);
-        }
         let workspace = self.content_workspace(&request.workspace_uid)?;
         let name = relative(&request.relative_path, false)?;
         if matches!(
@@ -374,44 +318,20 @@ fn listed_provider_file(
     Some((item.file_path.clone(), checkout))
 }
 
-fn require_legacy_fields(workspace: &str, root: &str, path: &str, field: &str) -> Result<()> {
-    for (name, value) in [("workspace_id", workspace), ("root", root), (field, path)] {
-        if value.trim().is_empty() {
-            return Err(Status::invalid_argument(format!(
-                "{name} must not be empty"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn require_legacy_prefix(root: &Root, path: &Path, field: &str) -> Result<()> {
-    if !path.starts_with(&root.path) {
-        return Err(Status::permission_denied(format!(
-            "{field} {} is outside root {}",
-            path.display(),
-            root.path.display()
-        )));
-    }
-    Ok(())
-}
-
 fn list_open_dir(
     workspace_id: String,
     root: &Path,
     opened: Opened,
     show_hidden: bool,
     directories_only: bool,
-    describe_symlinks: bool,
 ) -> Result<ListDirResponse> {
     let mut entries = Vec::new();
     fd::entries(&opened.file, |name, mode| {
         let raw = OsStr::from_bytes(name.to_bytes());
         let label = raw.to_string_lossy();
         let is_dir = mode == libc::S_IFDIR;
-        let points_to_dir = describe_symlinks
-            && mode == libc::S_IFLNK
-            && fd::symlink_points_to_directory(&opened.file, name);
+        let points_to_dir =
+            mode == libc::S_IFLNK && fd::symlink_points_to_directory(&opened.file, name);
         if (directories_only && !(is_dir || points_to_dir))
             || matches!(label.as_ref(), "node_modules" | "target")
             || (!show_hidden && label.starts_with('.'))

@@ -11,6 +11,32 @@ use std::{fs, net::TcpListener, os::unix::fs::PermissionsExt, process::Stdio, ti
 use tokio::process::Command;
 use tokio_stream::StreamExt;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn agent_records_its_launch_parent_before_startup() {
+    let root = tempfile::tempdir().unwrap();
+    let record = root.path().join("launch.json");
+    let expected = std::process::id();
+    let invoke = |shell: u32| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"))
+            .env_clear()
+            .env("HOME", root.path())
+            .arg(gitterm_core::worker_process::RECORD_LAUNCH_ARG)
+            .arg(&record)
+            .arg(shell.to_string())
+            .output()
+            .unwrap()
+    };
+    let refused = invoke(expected);
+    assert!(!refused.status.success());
+    assert!(!record.exists());
+    let recorded = invoke(0);
+    assert!(recorded.status.success(), "{recorded:?}");
+    let identity: gitterm_core::worker_process::LaunchIdentity =
+        serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    assert_eq!(identity.pid, expected);
+}
+
 fn check_parent(trace: &str, agent: u32) -> Result<(), String> {
     let mut runs = trace.lines();
     let first = runs.next().ok_or("provider produced no process trace")?;
@@ -357,5 +383,80 @@ exit 7
         .await
         .unwrap_or_else(|_| panic!("{kind} terminal did not complete"));
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    recorded_worker_through_agent_shell(&client, WORKSPACE, root.path()).await;
     serve.kill().await.unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn recorded_worker_through_agent_shell(
+    client: &RemoteAgentBackend,
+    workspace: &str,
+    root: &std::path::Path,
+) {
+    use gitterm_core::{
+        remote::protocol::v6::{TerminalPreparation, TerminalShell},
+        worker_process::{LaunchIdentity, PID_FILE_ENV},
+    };
+    let shell = root.join("fixture-bash");
+    fs::write(&shell, "#!/bin/sh\nexec /bin/bash --noprofile --norc -i\n").unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = root.join("wrapped launch's identity.json");
+    let trace = root.join("wrapped-worker-parent");
+    let launch = AgentSessionLaunch {
+        cwd: root.to_str().unwrap().into(),
+        kind: "shell".into(),
+        command: vec![],
+        env: vec![
+            (PID_FILE_ENV.into(), record.to_str().unwrap().into()),
+            ("TRACE".into(), trace.to_str().unwrap().into()),
+            ("TERM".into(), "dumb".into()),
+        ],
+        cols: 80,
+        rows: 24,
+        adopt_codex_session_id: None,
+        local_browser: false,
+        ensure_workspace_docs: false,
+        preparation: Some(TerminalPreparation {
+            shell: Some(TerminalShell {
+                startup_command: Some(
+                    "/bin/sh -c 'printf \"%s\\n\" \"$PPID\"' > \"$TRACE\"\nprintf 'fixture worker done\\n'".into(),
+                ),
+                shell: Some(shell.to_str().unwrap().into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let terminal = client
+            .start_managed_terminal(workspace.into(), launch, "recorded-worker".into())
+            .await
+            .unwrap();
+        let (_input, mut output) = client
+            .attach_terminal(terminal.session_id.clone(), 80, 24)
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("fixture worker done") {
+            match output.next().await.unwrap().unwrap() {
+                TerminalRecv::Data(bytes) | TerminalRecv::Replay { data: bytes, .. } => {
+                    seen.extend(bytes)
+                }
+                TerminalRecv::Exited(code) => {
+                    panic!("recorded worker exited {code} before its command: {seen:?}")
+                }
+                _ => {}
+            }
+        }
+        let identity: LaunchIdentity = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        assert_eq!(
+            identity.pid.to_string(),
+            fs::read_to_string(trace).unwrap().trim()
+        );
+        assert!(!identity.birth.is_empty());
+        client.stop_session(terminal.session_id).await.unwrap();
+    })
+    .await
+    .expect("recorded worker did not run through the agent's shell wrapper");
 }

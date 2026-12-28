@@ -4,7 +4,7 @@
 //! Each Stage 4 handoff moves one group of desktop stores into the agent.
 //! Once a handoff is active, a local client that has not cut over to it
 //! would keep writing the old files, so the agent refuses its handshake
-//! ("Update app") and records the active set in `stage4-floor.json`, which a
+//! ("Update GitTerm") and records the active set in `stage4-floor.json`, which a
 //! launcher reads while the agent is down.
 
 use std::collections::BTreeSet;
@@ -42,8 +42,10 @@ pub const HANDOFFS: [&str; 5] = [
     HANDOFF_REVIEW_MARKS,
 ];
 
-/// The handoffs this build of the client has cut over to. Each slice that
-/// activates a store adds its name here together with the client cutover.
+/// Runtime release marker for local clients. It never appears in the floor file.
+pub const STAGE9_CLIENT: &str = "stage9";
+
+/// The stores and release this client supports, named in the Stage 4 header.
 pub const CLIENT_STORES: &[&str] = &[
     HANDOFF_DESKTOP_SETTINGS,
     HANDOFF_PRESENTATION,
@@ -55,6 +57,7 @@ pub const CLIENT_STORES: &[&str] = &[
     "l",
     "b",
     "q",
+    STAGE9_CLIENT,
 ];
 
 /// Capabilities, each advertised only while its store is active.
@@ -64,6 +67,7 @@ pub const CONNECTIONS_CAPABILITY: &str = "connections_v1";
 pub const CONNECTION_RELAY_CAPABILITY: &str = "connection_relay_v1";
 pub const WORK_CAPABILITY: &str = "work_v1";
 pub const REVIEW_MARKS_CAPABILITY: &str = "review_marks_v1";
+pub const DESKTOP_FENCE_CAPABILITY: &str = "desktop_fence_v1";
 pub const ACTIVATION_CAPABILITY: &str = "stage4_activation_v1";
 pub const STAGE6_TRANSFER_CAPABILITY: &str = "stage6_transfer_v1";
 pub const WORK_DATA_MOVED_CAPABILITY: &str = "stage6_rfl_active";
@@ -71,7 +75,8 @@ pub const BROWSER_DATA_MOVED_CAPABILITY: &str = "stage6_b_active";
 pub const PANE_RECEIPTS_MOVED_CAPABILITY: &str = "stage6_q_active";
 
 /// The diagnostic an older local client gets once a handoff it does not
-/// name is active. The launcher shows the same text with the agent down.
+/// name is active. Released apps recognise the refusal by this exact prefix,
+/// so it never changes; [`update_app_text`] is what this app shows.
 pub const UPDATE_APP: &str =
     "Update app: this GitTerm is older than the settings its agent now keeps";
 /// Shown when the floor file exists but cannot be read; never "Update app".
@@ -101,6 +106,11 @@ pub fn missing(active: &BTreeSet<String>, named: &BTreeSet<String>) -> Vec<Strin
 /// The refusal for a client that does not name every active handoff.
 pub fn refusal(missing: &[String]) -> String {
     format!("{UPDATE_APP} (missing: {})", missing.join(","))
+}
+
+/// The refusal as the app shows it.
+pub fn update_app_text(missing: &[String]) -> String {
+    refusal(missing).replacen("Update app:", "Update GitTerm:", 1)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +146,7 @@ pub fn read_floor(agent_root: &Path) -> Result<BTreeSet<String>, String> {
 pub enum LauncherFloor {
     /// Every active handoff is named by this build.
     Mount,
-    /// Show "Update app": these active handoffs are not named.
+    /// Show "Update GitTerm": these active handoffs are not named.
     UpdateApp { missing: Vec<String> },
     /// The floor file exists but cannot be read; mount nothing.
     AgentUnavailable { reason: String },

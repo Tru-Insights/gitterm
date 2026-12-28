@@ -232,10 +232,10 @@ pub enum DiffSource {
     VsBase,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use runtime::*;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 mod runtime {
     use super::*;
     use std::path::Path;

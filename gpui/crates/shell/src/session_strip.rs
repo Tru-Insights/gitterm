@@ -10,7 +10,7 @@
 //! mic and worktree follow come from the host. GPUI glyph rasterization and
 //! native tooltip placement have not been visually certified against Iced.
 use crate::data::{SessionId, SessionKind, WorkspaceId};
-use crate::workspace_bar::{AttentionKind, Colors, Handler, News, control};
+use crate::workspace_bar::{AttentionKind, Colors, Handler, control};
 use gitterm_core::settings::WorkspaceColor;
 use gpui::{SharedString, div, prelude::*, px, rgb, rgba};
 
@@ -47,7 +47,7 @@ pub struct Input {
     pub branch: String,
     pub pulse_bright: bool,
     pub attention_status: Option<String>,
-    pub mic: Option<News>,
+    pub(crate) mic: Option<crate::dictation::Anchor>,
     pub worktree_follow: Option<WorktreeFollow>,
 }
 /// Derived checkout facts are supplied by the owning chat; never infer them
@@ -437,13 +437,7 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
         .gap(px(4.))
         .px(px(10.));
     if let Some(mic) = &input.mic {
-        metadata = metadata.child(
-            div()
-                .debug_selector(|| "pstrip-mic".into())
-                .text_size(px(11.))
-                .text_color(rgb(mic.color))
-                .child(mic.label.clone()),
-        );
+        metadata = metadata.child(mic.slot());
     }
     if input.workspace.is_some() {
         metadata = metadata.child(

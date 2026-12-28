@@ -3,7 +3,7 @@ use std::{fs, io, path::Path};
 
 pub(crate) fn committed(path: &Path) {
     crate::file_read_cache::committed(path);
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     crate::find::watch::committed(path);
 }
 

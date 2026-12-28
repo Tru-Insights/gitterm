@@ -1529,6 +1529,15 @@ impl RemoteAgentBackend {
         &self,
         messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
     ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
+        self.task_host_link_with_browser_updates(messages, false)
+            .await
+    }
+
+    pub(crate) async fn task_host_link_with_browser_updates(
+        &self,
+        messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
+        browser_updates: bool,
+    ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
         let channel = self.stream_channel(None).await?;
         let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
             messages,
@@ -1540,6 +1549,15 @@ impl RemoteAgentBackend {
                 .parse()
                 .expect("handoff names are valid ASCII metadata"),
         );
+        super::lifecycle::gpui_headers(request.metadata_mut());
+        if browser_updates {
+            request.metadata_mut().insert(
+                super::metadata::BROWSER_PUSH_HEADER,
+                tonic::metadata::MetadataValue::from_static(
+                    super::task_host_link::BROWSER_PUSH_VERSION,
+                ),
+            );
+        }
         GitTermAgentClient::new(channel)
             .task_host_link(request)
             .await
@@ -1830,6 +1848,12 @@ impl RemoteAgentBackend {
                     .map_err(|_| RemoteAgentClientError::new("Invalid agent bearer"))?;
                 bearer.set_sensitive(true);
                 request.metadata_mut().insert(AUTHORIZATION, bearer);
+                // The owning loopback bearer also reaches the release floor.
+                // Only the proven owner transport advertises its claim and all stores.
+                request.metadata_mut().insert(
+                    crate::stage4::STORES_HEADER,
+                    tonic::metadata::MetadataValue::from_static(crate::stage4::STAGE9_CLIENT),
+                );
             }
             BackendTransport::OwnerRoot(_) | BackendTransport::OwnerChannel(_) => {
                 local_owner_headers(request);

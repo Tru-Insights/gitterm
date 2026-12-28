@@ -384,6 +384,9 @@ pub(crate) fn connect(
             )
         })?
         .map_err(startup_connect_error)?;
+        if !session.has_capability(gitterm_core::remote::lifecycle::GPUI_CLAIM_CAPABILITY) {
+            return Err(ConnectError::Waiting("Update agent".into()));
+        }
         // First use: D, then P. The agent decides whether this root counts
         // as supplied (its default root does, even with no P source file in
         // it; another root needs the owner's confirmation), so the app
@@ -398,6 +401,9 @@ pub(crate) fn connect(
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
             || !session.has_capability(stage4::CONNECTIONS_CAPABILITY);
         let receipts = if desktop_move {
+            if !session.has_capability(stage4::DESKTOP_FENCE_CAPABILITY) {
+                return Err(ConnectError::Waiting("Update agent".into()));
+            }
             session
                 .activate_desktop_state(&gpui)
                 .await
@@ -460,12 +466,10 @@ pub(crate) fn connect(
     Ok(live)
 }
 
-/// One connect attempt from the "Moving settings" window, under this app's
-/// GPUI root lease (released again: a success restarts the app).
-fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
+/// One connect attempt from the "Moving settings" window.
+pub(crate) fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
     let waiting = |error: anyhow::Error| ConnectError::Waiting(format!("{error:#}"));
     let roots = crate::preview::roots_from_environment(false).map_err(waiting)?;
-    let _lease = crate::lifetime::Lifetime::check_live_startup(&roots).map_err(waiting)?;
     let agent_root = crate::live_catalog_startup::live_agent_root()
         .ok_or_else(|| ConnectError::Waiting("Cannot resolve this Mac's home directory".into()))?;
     connect(&agent_root, source, roots.root(), trust_new, &KeychainVault).map(drop)
@@ -1293,13 +1297,16 @@ impl Stage4Live {
                         break;
                     }
                 }
-                let (empty, replays) = {
+                let empty = {
+                    // Held while removing, so the quit barrier's file for a
+                    // later change is never the one that goes.
                     let outbox = self.0.outbox.lock().expect("stage 4 outbox poisoned");
-                    (outbox.is_empty(), outbox.has_replays())
+                    let empty = outbox.is_empty();
+                    if empty && let Err(error) = outbox::remove(&self.0.gpui_root) {
+                        eprintln!("[stage4] {error}");
+                    }
+                    empty
                 };
-                if !replays && let Err(error) = outbox::remove(&self.0.gpui_root) {
-                    eprintln!("[stage4] {error}");
-                }
                 if !retry || empty {
                     backoff = BACKOFF_MIN;
                     break;
@@ -1771,6 +1778,10 @@ mod tests {
         wait_until("a failed send", || first.patches_sent() >= 1);
         first.flush_outbox();
         let file = dirs.1.path().join(outbox::OUTBOX_FILE);
+        // A send that fails after the quit barrier must not take the file.
+        let sent = first.patches_sent();
+        wait_until("another failed send", || first.patches_sent() > sent);
+        std::thread::sleep(COALESCE);
         assert!(file.exists());
         drop(first);
 

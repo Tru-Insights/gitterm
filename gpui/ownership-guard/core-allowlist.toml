@@ -1,0 +1,12 @@
+# Exact client-graph source sites. Remaining entries name their Stage 9 cutover.
+site = [
+    { file = "crates/gitterm-core/src/guidelines.rs", function = "ensure_guidelines_file", pattern = "std::fs::OpenOptions::new().write(true)", owner = "R1", reason = "Claude launches on older remote Macs still seed shared guidelines in chat/remote.rs." },
+    { file = "crates/gitterm-core/src/guidelines.rs", function = "ensure_guidelines_file", pattern = "std::fs::OpenOptions::new().write(true).create_new(true)", owner = "R1", reason = "Claude launches on older remote Macs still seed shared guidelines in chat/remote.rs." },
+    { file = "crates/gitterm-core/src/guidelines.rs", function = "ensure_guidelines_file", pattern = "std::fs::create_dir_all(config_dir)", owner = "R1", reason = "Claude launches on older remote Macs still seed shared guidelines in chat/remote.rs." },
+    { file = "crates/gitterm-core/src/preview.rs", function = "create_private_dir", pattern = "builder.create(ancestor)", owner = "W2", reason = "Safe Mode enter prepares its marker directory." },
+    { file = "crates/gitterm-core/src/stage4_outbox.rs", function = "remove", pattern = "std::fs::remove_file(&path)", owner = "W15", reason = "Stage4Live flushes and removes pending presentation settings across a disconnected quit." },
+    { file = "crates/gitterm-core/src/stage4_outbox.rs", function = "write", pattern = "options.write(true)", owner = "W15", reason = "Stage4Live flushes and removes pending presentation settings across a disconnected quit." },
+    { file = "crates/gitterm-core/src/stage4_outbox.rs", function = "write", pattern = "options.write(true).create_new(true)", owner = "W15", reason = "Stage4Live flushes and removes pending presentation settings across a disconnected quit." },
+    { file = "crates/gitterm-core/src/stage4_outbox.rs", function = "write", pattern = "std::fs::remove_file(&temporary)", owner = "W15", reason = "Stage4Live flushes and removes pending presentation settings across a disconnected quit." },
+    { file = "crates/gitterm-core/src/stage4_outbox.rs", function = "write", pattern = "std::fs::rename(&temporary,&path)", owner = "W15", reason = "Stage4Live flushes and removes pending presentation settings across a disconnected quit." },
+]

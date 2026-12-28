@@ -1905,7 +1905,7 @@ impl PlanLimitsFile {
     }
 
     /// Blocking: run it off the UI thread.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let encoded = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("cannot encode {}: {error}", path.display()))?;

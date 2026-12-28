@@ -1318,16 +1318,20 @@ impl AgentTaskHost {
         &self,
         request: gitterm_browser::browser_mcp::BrowserUiRequest,
     ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
-        if let gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+        use gitterm_browser::browser_mcp::{BrowserSnapshotMode, BrowserUiRequest};
+        if let BrowserUiRequest::Snapshot {
             callers,
             link_generation,
+            mode,
             ..
         } = &request
         {
-            self.local
-                .upgrade()
-                .ok_or("browser owner stopped")?
-                .set_browser_callers(callers, link_generation)?;
+            let local = self.local.upgrade().ok_or("browser owner stopped")?;
+            if *mode == BrowserSnapshotMode::Display {
+                local.require_browser_link(link_generation)?;
+            } else {
+                local.set_browser_callers(callers, link_generation)?;
+            }
         }
         self.browser_connection()
             .ok_or("The browser is unavailable while its data is moving")?

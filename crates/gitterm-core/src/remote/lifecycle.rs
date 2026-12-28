@@ -6,6 +6,59 @@ use tonic::{Code, Status};
 
 use super::protocol::v6::{AgentActivity, AgentUpdateError};
 
+pub const GPUI_CLAIM_CAPABILITY: &str = "gpui_claim_v1";
+pub const GPUI_ALREADY_RUNNING: &str = "GPUI_ALREADY_RUNNING";
+pub const GPUI_ALREADY_RUNNING_MESSAGE: &str = "GitTerm is already running";
+
+struct GpuiHeaders {
+    instance: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    root: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    pid: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+static GPUI: std::sync::RwLock<Option<GpuiHeaders>> = std::sync::RwLock::new(None);
+
+/// Set the process's root before opening any local-owner connection.
+pub fn set_gpui_root(preview: Option<&std::path::Path>) {
+    static INSTANCE: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+    let root = preview.map_or_else(
+        || "live".into(),
+        |root| {
+            format!(
+                "preview:{}",
+                percent_encoding::percent_encode(
+                    root.as_os_str().as_encoded_bytes(),
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            )
+        },
+    );
+    *GPUI.write().unwrap() = Some(GpuiHeaders {
+        instance: INSTANCE
+            .get_or_init(uuid::Uuid::new_v4)
+            .to_string()
+            .parse()
+            .unwrap(),
+        root: root.parse().unwrap(),
+        pid: std::process::id().to_string().parse().unwrap(),
+    });
+}
+
+pub(super) fn gpui_headers(metadata: &mut tonic::metadata::MetadataMap) {
+    if let Some(gpui) = GPUI.read().unwrap().as_ref() {
+        metadata.insert(super::metadata::GPUI_INSTANCE, gpui.instance.clone());
+        metadata.insert(super::metadata::GPUI_ROOT, gpui.root.clone());
+        metadata.insert(super::metadata::LOCAL_DESKTOP_PID, gpui.pid.clone());
+    }
+}
+
+pub fn other_gpui_pid(status: &Status) -> Option<i32> {
+    if status.code() != Code::FailedPrecondition || status.message() != GPUI_ALREADY_RUNNING {
+        return None;
+    }
+    std::str::from_utf8(status.details()).ok()?.parse().ok()
+}
+
 pub const PACKAGE_FAILED_BEFORE: &str = "package_failed_before";
 pub const CHECKED_UPDATE: &str = "checked_agent_update_v1";
 pub const UPDATE_ACTIVITY_CHANGED: &str = "update_activity_changed";

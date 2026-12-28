@@ -179,6 +179,7 @@ pub struct StateLock {
     identity: (u64, u64),
 }
 impl StateLock {
+    #[cfg(any(feature = "agent-host", test))]
     pub fn acquire(root: &Path) -> Result<Self, LockError> {
         Self::acquire_named(root, LOCK_FILE)
     }
@@ -186,17 +187,20 @@ impl StateLock {
     /// Acquire a permanent, kernel-owned lock file under the resolved root.
     /// `name` must be one normal filename. Busy locks return immediately; PID
     /// file contents never grant authority and the file is never removed/stolen.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn acquire_named(root: &Path, name: &str) -> Result<Self, LockError> {
         Self::acquire_named_with(root, name, true, false, || {}, || {})
     }
 
     /// Acquire a named lock without creating its parent directory.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn acquire_named_in_existing_root(root: &Path, name: &str) -> Result<Self, LockError> {
         Self::acquire_named_with(root, name, false, false, || {}, || {})
     }
 
     /// Non-blocking probe for a named lock: `None` means another owner holds it.
     /// All path/IO errors remain errors. Never replaces or unlinks a busy file.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn try_acquire(root: &Path, name: &str) -> Result<Option<Self>, LockError> {
         match Self::acquire_named(root, name) {
             Ok(lock) => Ok(Some(lock)),
@@ -207,6 +211,7 @@ impl StateLock {
 
     /// Reader lease for a probe that fences an exclusive owner without
     /// excluding other probes. The root must already exist.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn try_acquire_shared_in_existing_root(
         root: &Path,
         name: &str,
@@ -227,6 +232,7 @@ impl StateLock {
         Self::acquire_named_with(root, LOCK_FILE, true, false, after_open, after_lock)
     }
 
+    #[cfg(any(feature = "agent-host", test))]
     fn acquire_named_with(
         root: &Path,
         name: &str,

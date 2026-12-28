@@ -25,6 +25,7 @@ use crate::delegation_request::WorkerTargetRequest;
 use crate::delegation_request::{
     ConsultDelegationRequest, HandoffStatus, ReviewDelegationRequest, ReviewTargetKind,
 };
+#[cfg(feature = "agent-host")]
 use crate::git_status::git_command;
 #[cfg(test)]
 use crate::harness::transcript::{TimedEntry, TranscriptEntry};
@@ -649,6 +650,7 @@ pub fn worker_card_info(
     })
 }
 
+#[cfg(feature = "agent-host")]
 fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = git_command()
         .args(args)
@@ -677,11 +679,13 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Refuses a checkout Codex cannot review: not a directory, not a git work
 /// tree, or without a commit. Blocking; call off the UI thread.
+#[cfg(feature = "agent-host")]
 pub fn check_checkout(cwd: &Path) -> Result<(), String> {
     check_checkout_as(cwd, "the calling tab's checkout")
 }
 
 /// [`check_checkout`], naming the checkout as `what` in its errors.
+#[cfg(feature = "agent-host")]
 fn check_checkout_as(cwd: &Path, what: &str) -> Result<(), String> {
     if !cwd.is_dir() {
         return Err(format!("{what} {} is not a directory", cwd.display()));
@@ -786,6 +790,7 @@ pub fn worker_targets(
 }
 
 /// The canonical form of `path`, or an error naming `field` and the path.
+#[cfg(feature = "agent-host")]
 fn canonical(field: &str, path: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(path)
         .map_err(|error| format!("cannot resolve {field} {}: {error}", path.display()))
@@ -794,6 +799,7 @@ fn canonical(field: &str, path: &Path) -> Result<PathBuf, String> {
 /// The git top level of the folder an agent named as `field`: it must be
 /// an absolute path to an existing directory inside a git work tree.
 /// Canonical. Blocking.
+#[cfg(feature = "agent-host")]
 fn git_top_level(field: &str, path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err(format!("{field} is empty; give an absolute path"));
@@ -828,6 +834,7 @@ fn git_top_level(field: &str, path: &Path) -> Result<PathBuf, String> {
     canonical(field, Path::new(&top))
 }
 
+#[cfg(feature = "agent-host")]
 fn or_unknown(text: &str) -> &str {
     if text.trim().is_empty() {
         "git gave no reason"
@@ -838,6 +845,7 @@ fn or_unknown(text: &str) -> &str {
 
 /// The workspace's home and repos, canonical. A listed folder that is gone
 /// is left out: nothing can run there.
+#[cfg(feature = "agent-host")]
 fn known_roots(caller: &CallerTab) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for dir in std::iter::once(&caller.home).chain(&caller.repos) {
@@ -851,11 +859,13 @@ fn known_roots(caller: &CallerTab) -> Vec<PathBuf> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(feature = "agent-host")]
 struct ListedWorktree {
     path: PathBuf,
     is_main: bool,
 }
 
+#[cfg(feature = "agent-host")]
 fn parse_listed_worktrees(stdout: &[u8]) -> Result<Vec<ListedWorktree>, String> {
     let text = std::str::from_utf8(stdout)
         .map_err(|error| format!("worktree list contains invalid UTF-8: {error}"))?;
@@ -894,6 +904,7 @@ fn parse_listed_worktrees(stdout: &[u8]) -> Result<Vec<ListedWorktree>, String> 
 /// Worktree records are hints, not proof of a live checkout's identity.
 /// Keep only existing directories not marked bare/prunable; the matching
 /// checkout's Git metadata is checked by `worktree_matches_repo` below.
+#[cfg(feature = "agent-host")]
 fn listed_repo_worktrees(repo: &Path) -> Result<Vec<ListedWorktree>, String> {
     let output = git_command()
         .args(["-C"])
@@ -933,6 +944,7 @@ fn listed_repo_worktrees(repo: &Path) -> Result<Vec<ListedWorktree>, String> {
     Ok(worktrees)
 }
 
+#[cfg(feature = "agent-host")]
 fn canonical_git_dir(cwd: &Path, flag: &str) -> Result<PathBuf, String> {
     let printed = git_stdout(cwd, &["rev-parse", flag])?;
     if printed.is_empty() {
@@ -946,6 +958,7 @@ fn canonical_git_dir(cwd: &Path, flag: &str) -> Result<PathBuf, String> {
 
 /// Capture repository identity without imposing worker main-checkout trust.
 /// Blocking; call off the UI thread after the existing checkout authorization.
+#[cfg(feature = "agent-host")]
 pub fn repository_identity(cwd: &Path) -> Result<crate::tasks::RepositoryIdentity, String> {
     let common_dir = canonical_git_dir(cwd, "--git-common-dir").map_err(|error| {
         format!(
@@ -974,6 +987,7 @@ pub fn repository_identity(cwd: &Path) -> Result<crate::tasks::RepositoryIdentit
     })
 }
 
+#[cfg(feature = "agent-host")]
 fn worktree_matches_repo(worktree: &ListedWorktree, repo: &Path) -> Result<bool, String> {
     let path = &worktree.path;
     if git_top_level("worktree", path)? != *path {
@@ -1021,6 +1035,7 @@ fn worktree_matches_repo(worktree: &ListedWorktree, repo: &Path) -> Result<bool,
 
 /// Whether the git top level `top` is the workspace's home, one of its
 /// repos, or a worktree reported for one of them by git. Blocking.
+#[cfg(feature = "agent-host")]
 fn workspace_knows(top: &Path, roots: &[PathBuf]) -> Result<bool, Vec<String>> {
     if roots.iter().any(|root| root == top) {
         return Ok(true);
@@ -1053,6 +1068,7 @@ fn workspace_knows(top: &Path, roots: &[PathBuf]) -> Result<bool, Vec<String>> {
     }
 }
 
+#[cfg(feature = "agent-host")]
 fn unknown_target(field: &str, given: &Path, top: &Path, caller: &CallerTab) -> String {
     let repos = if caller.repos.is_empty() {
         "none".to_string()
@@ -1082,6 +1098,7 @@ fn unknown_target(field: &str, given: &Path, top: &Path, caller: &CallerTab) -> 
 /// Checks a checkout an agent named as `field` (TRU-212): absolute,
 /// existing, in a git work tree, and known to the requesting chat's
 /// workspace. Returns the work tree's top level, canonical. Blocking.
+#[cfg(feature = "agent-host")]
 pub fn resolve_checkout(field: &str, path: &Path, caller: &CallerTab) -> Result<PathBuf, String> {
     let top = git_top_level(field, path)?;
     let dir = canonical(field, path)?;
@@ -1103,6 +1120,7 @@ pub fn resolve_checkout(field: &str, path: &Path, caller: &CallerTab) -> Result<
 /// that the workspace home and folders inside it count even when the home
 /// is not a git repository (a piece of work's folder usually is not). The
 /// folder itself is returned, canonical, not its top level. Blocking.
+#[cfg(feature = "agent-host")]
 pub fn resolve_add_dir(path: &Path, caller: &CallerTab) -> Result<PathBuf, String> {
     const FIELD: &str = "add_dirs entry";
     if !path.is_absolute() {
@@ -1136,6 +1154,7 @@ pub fn resolve_add_dir(path: &Path, caller: &CallerTab) -> Result<PathBuf, Strin
 /// replaces them with what was checked: the checkout's top level and each
 /// extra folder canonical. Refuses, never falls back to the tab's
 /// checkout. Blocking; call off the UI thread.
+#[cfg(feature = "agent-host")]
 pub fn resolve_targets(
     options: &mut DelegationRunOptions,
     caller: &CallerTab,
@@ -1163,6 +1182,7 @@ pub fn resolve_targets(
 
 /// Checks a Codex run's paths ([`resolve_targets`]), then that the checkout
 /// it runs in can be reviewed ([`check_checkout`]). Blocking.
+#[cfg(feature = "agent-host")]
 pub fn check_run(new: &mut NewDelegation, caller: &CallerTab) -> Result<(), String> {
     resolve_targets(&mut new.options, caller)?;
     match &new.options.checkout {
@@ -1204,6 +1224,7 @@ pub fn time_limit_message(minutes: u32, place: Option<&Path>, worker: bool) -> S
 }
 
 /// The checkout's HEAD commit, for the "branch has moved" banner. Blocking.
+#[cfg(feature = "agent-host")]
 pub fn current_head(cwd: &Path) -> Result<String, String> {
     git_stdout(cwd, &["rev-parse", "HEAD"])
         .map_err(|error| format!("could not read HEAD in {}: {error}", cwd.display()))
@@ -1982,7 +2003,7 @@ fn show_place(payload: &mut Value, delegation: &Delegation) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod tests {
     use super::*;
     use crate::delegation_test_support::test_task;

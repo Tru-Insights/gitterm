@@ -45,7 +45,12 @@ pub(super) const SUPPORT_PREFIX: &str = "store-support:";
 pub fn store_support() -> BTreeSet<String> {
     [TASKS.to_owned(), CATALOG.to_owned(), handoff("rfl")]
         .into_iter()
-        .chain(contract::CLIENT_STORES.iter().map(|name| handoff(name)))
+        .chain(
+            contract::CLIENT_STORES
+                .iter()
+                .filter(|name| **name != contract::STAGE9_CLIENT)
+                .map(|name| handoff(name)),
+        )
         .collect()
 }
 

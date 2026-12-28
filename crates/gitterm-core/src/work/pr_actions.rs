@@ -571,6 +571,7 @@ impl LocalControl {
     }
 
     #[cfg(feature = "runtime")]
+    #[cfg(any(feature = "agent-host", test))]
     pub(crate) fn save(&self, root: &Path, at: &str) -> Result<(), String> {
         let path = match self {
             Self::ClearHold { root: chat, .. } => {

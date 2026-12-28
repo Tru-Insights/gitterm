@@ -7,9 +7,10 @@ use super::model::*;
 use super::{validate_task, validate_task_transition};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
+#[cfg(any(feature = "agent-host", test))]
+use std::{fs::OpenOptions, io::Write};
 
 #[derive(Debug)]
 pub struct TaskStoreError {
@@ -206,6 +207,7 @@ impl TaskStore {
     /// Slots are stable across commits: tasks and delegations are appended,
     /// and existing records are replaced in place.
     #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     pub(crate) fn observe_commits(
         &mut self,
         observer: impl Fn(&TaskStore, &[usize], &[usize]) + Send + Sync + 'static,
@@ -1697,9 +1699,7 @@ impl TaskStore {
 
     pub fn retry_delivery_acknowledgements(&mut self) -> Result<(), TaskStoreError> {
         if self.delivery_ack_pending {
-            self.write_document_with(&self.document, |temporary, destination| {
-                replace_file_atomically(temporary, destination)
-            })?;
+            self.write_document(&self.document)?;
             self.delivery_ack_pending = false;
             self.publish_commit(&[], &[]);
         }
@@ -1829,9 +1829,7 @@ impl TaskStore {
     ) -> Result<(), TaskStoreError> {
         validate_document(&candidate)
             .map_err(|detail| TaskStoreError::new("validate", &self.path, detail))?;
-        self.write_document_with(&candidate, |temporary, destination| {
-            replace_file_atomically(temporary, destination)
-        })?;
+        self.write_document(&candidate)?;
         self.document = Arc::new(candidate);
         self.revision = next_revision();
         self.delivery_ack_pending = false;
@@ -1839,6 +1837,21 @@ impl TaskStore {
         Ok(())
     }
 
+    #[cfg(not(any(feature = "agent-host", test)))]
+    fn write_document(&self, _: &TaskStoreDocument) -> Result<(), TaskStoreError> {
+        Err(TaskStoreError::new(
+            "write",
+            &self.path,
+            "task snapshot is read-only",
+        ))
+    }
+
+    #[cfg(any(feature = "agent-host", test))]
+    fn write_document(&self, document: &TaskStoreDocument) -> Result<(), TaskStoreError> {
+        self.write_document_with(document, replace_file_atomically)
+    }
+
+    #[cfg(any(feature = "agent-host", test))]
     fn write_document_with<F>(
         &self,
         document: &TaskStoreDocument,
@@ -2040,8 +2053,10 @@ fn update_task_lifecycle(
     Ok(())
 }
 
+#[cfg(any(feature = "agent-host", test))]
 pub use crate::atomic_file::replace_file_atomically;
 
+#[cfg(any(feature = "agent-host", test))]
 fn cleanup_temporary_file(path: &Path, primary_error: String) -> String {
     match fs::remove_file(path) {
         Ok(()) => primary_error,

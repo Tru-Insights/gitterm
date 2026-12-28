@@ -1,9 +1,11 @@
 //! Iced's chat edit-card route: owning checkout, target facts and diff source.
+#[cfg(feature = "agent-host")]
 use super::model::{edit_review_source, EditReview, ReviewTarget};
+use crate::git_facts::BaseChoice;
+#[cfg(feature = "agent-host")]
 use crate::{
     git_facts::{
-        base_candidates, choose_nearest, git_text, measure_bases, run_git_lines, BaseChoice,
-        GIT_TIMEOUT,
+        base_candidates, choose_nearest, git_text, measure_bases, run_git_lines, GIT_TIMEOUT,
     },
     work::summary::StatusCounts,
 };
@@ -24,6 +26,7 @@ pub struct CheckoutFacts {
 /// Reads [`CheckoutFacts`] for `checkout` (its top level): the common git
 /// dir, `status --branch` headers, then the base candidates measured as
 /// Iced's `read_checkout` measures them.
+#[cfg(feature = "agent-host")]
 pub async fn checkout_facts(checkout: &Path) -> Result<CheckoutFacts, String> {
     let common = git_text(
         checkout,
@@ -98,6 +101,7 @@ pub fn checkout_relative(checkout: &Path, file: &Path) -> Result<String, String>
 /// overview's row for the checkout when there is one (its owner and base);
 /// otherwise the checkout is read as a row would be. Never call on the UI
 /// thread.
+#[cfg(feature = "agent-host")]
 pub async fn resolve_edit_review(
     checkout: PathBuf,
     file: PathBuf,
@@ -139,7 +143,7 @@ pub async fn resolve_edit_review(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod tests {
     use super::*;
     use crate::{git_facts::DiffSource, review::collect::load_review_source_with_snapshots};

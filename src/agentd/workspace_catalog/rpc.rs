@@ -294,6 +294,13 @@ impl CatalogService {
         })
     }
 
+    pub(crate) fn is_legacy_owner<T>(&self, request: &Request<T>) -> bool {
+        request
+            .remote_addr()
+            .is_some_and(|address| address.ip().is_loopback())
+            && is_authorized_metadata(request.metadata(), &self.local_token)
+    }
+
     fn desktop<T>(&self, request: &Request<T>) -> Option<DesktopPrincipal> {
         if request
             .metadata()
@@ -302,10 +309,7 @@ impl CatalogService {
             return None;
         }
         if crate::agentd::local_owner_server::owner_proof(request).is_some()
-            || request
-                .remote_addr()
-                .is_some_and(|address| address.ip().is_loopback())
-                && is_authorized_metadata(request.metadata(), &self.local_token)
+            || self.is_legacy_owner(request)
         {
             Some(DesktopPrincipal::LocalOwner)
         } else if is_authorized_metadata(request.metadata(), &self.remote_token) {

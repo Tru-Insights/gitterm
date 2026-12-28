@@ -20,4 +20,5 @@ gpui-pre = { version = "=0.3.14", features = ["test-support", "bench-support"] }
 gpui-component = { version = "=0.11.0", features = ["test-support"] }
 
 [dev-dependencies]
+gitterm-core = { path = "../../../crates/gitterm-core", features = ["agent-host"] }
 tempfile = "3"

@@ -288,7 +288,7 @@ fn cmd_t_escape_activate_overview_and_context_back_are_separate(cx: &mut TestApp
         assert_eq!(s.context_mru[0], None);
     });
     assert_eq!(snapshot(&fixture.source), fixture.before);
-    assert!(fixture.root.path().join("preview").is_dir());
+    assert!(!fixture.root.path().join("preview").exists());
 }
 
 #[gpui::test]

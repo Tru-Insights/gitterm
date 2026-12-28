@@ -1753,7 +1753,7 @@ mod stage6_incremental {
 #[cfg(unix)]
 #[test]
 fn stage6_pr_backlog_matches_v6_process_budget() {
-    use super::super::pr_live::{poll_reads, Gh};
+    use crate::work::pr_live::{poll_reads, Gh};
     use std::{os::unix::fs::PermissionsExt as _, process::Command};
 
     const LOG: &str = "GITTERM_STAGE6_GH_LOG";

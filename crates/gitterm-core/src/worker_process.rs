@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const PID_FILE_ENV: &str = "GITTERM_V6_WORKER_PID_FILE";
+#[cfg(any(feature = "agent-host", test))]
 pub const RECORD_LAUNCH_ARG: &str = "--record-worker-launch";
 
 pub use crate::tasks::model::LaunchIdentity;
@@ -546,6 +547,7 @@ impl WorkerProcess {
     /// rename its record, so record_shell's `&&` never starts the harness.
     /// Capture descendants while ancestry is intact; shutdown then uses the
     /// same birth-checked TERM/grace/KILL path as a published worker.
+    #[cfg(feature = "agent-host")]
     pub fn discard_unpublished(
         mut self,
     ) -> Result<Option<std::thread::JoinHandle<Result<(), String>>>, String> {
@@ -580,6 +582,7 @@ impl WorkerProcess {
 /// the harness. Records that subshell (the recorder's parent), never the
 /// terminal's interactive shell: a parent equal to `terminal_shell` means no
 /// subshell was forked, and the launch is refused before the agent starts.
+#[cfg(any(feature = "agent-host", test))]
 pub fn record_launch(path: &std::path::Path, terminal_shell: u32) -> Result<(), String> {
     let launch = SystemProcesses
         .current(std::process::id())?
@@ -594,6 +597,7 @@ pub fn record_launch(path: &std::path::Path, terminal_shell: u32) -> Result<(), 
 }
 
 /// Persists `pid`'s native birth identity; the agent waits for this record.
+#[cfg(any(feature = "agent-host", test))]
 pub fn record_process(path: &std::path::Path, pid: u32) -> Result<(), String> {
     let control = SystemProcesses;
     let process = control
@@ -611,6 +615,7 @@ pub fn record_process(path: &std::path::Path, pid: u32) -> Result<(), String> {
         .map_err(|e| format!("persist worker launch identity {}: {e}", path.display()))
 }
 
+#[cfg(any(feature = "agent-host", test))]
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
@@ -624,6 +629,7 @@ impl Drop for WorkerProcess {
 
 /// Called after provider-specific MCP configuration, so the wrapper never
 /// changes harness detection or the persisted resume command.
+#[cfg(any(feature = "agent-host", test))]
 pub fn record_shell(command: &str, path: &str) -> Result<String, String> {
     // shortcut: Windows records nothing and its finished workers are never
     // stopped automatically (see `stop_on_platform`); revisit with job objects.
@@ -642,6 +648,7 @@ pub fn record_shell(command: &str, path: &str) -> Result<String, String> {
 /// zsh and bash (the only shells that run a startup command) fork `( ... )`,
 /// so the recorder's parent is the subshell that runs the agent and exits
 /// with it. `$$` stays the interactive shell's PID inside the subshell.
+#[cfg(any(feature = "agent-host", test))]
 fn record_shell_with_executable(command: &str, path: &str, executable: &str) -> String {
     let path = format!("'{}'", path.replace('\'', "'\\''"));
     let executable = format!("'{}'", executable.replace('\'', "'\\''"));
@@ -942,6 +949,7 @@ pub fn persist_identity_record(
 }
 
 /// Early executable hook: the recorder must run before any app/state setup.
+#[cfg(any(feature = "agent-host", test))]
 pub fn handle_recorder(args: &[std::ffi::OsString]) {
     if args.first().map(|arg| arg.as_os_str()) != Some(std::ffi::OsStr::new(RECORD_LAUNCH_ARG)) {
         return;

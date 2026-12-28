@@ -1,6 +1,7 @@
 //! Complete entity preparation and bounded drains before platform termination.
 use anyhow::{Context as _, Result, ensure};
-use gitterm_core::{preview::Preview, state_lock::StateLock};
+use gitterm_core::preview::Preview;
+use std::path::{Path, PathBuf};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -59,65 +60,34 @@ impl Barrier {
 }
 
 pub(crate) struct Lifetime {
-    pub(crate) lock: Arc<StateLock>,
+    root: PathBuf,
     pub(crate) barrier: Barrier,
     active: bool,
-    _cutover_leases: Vec<StateLock>,
 }
 impl Lifetime {
     pub(crate) fn acquire(roots: &Arc<Preview>) -> Result<Self> {
         Ok(Self::check_startup(roots)?.publish())
     }
     pub(crate) fn check_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
-        Self::check_client_startup(roots, true)
+        let marker = roots.scoped(&roots.root().join(RECOVERY))?;
+        Self::check(roots.root(), marker, Some(roots))
     }
 
-    // STAGE9-FLOOR: Client writer and cutover leases.
-    fn check_client_startup(roots: &Arc<Preview>, recover: bool) -> Result<CheckedLifetime> {
-        roots.create_private_dir(roots.root())?;
-        // Preview also has no V writer. Publish this before the lifetime
-        // lock so V can distinguish safe clients without reading their config.
-        let name = gitterm_core::stage4::REVIEW_MARKS_CLIENT_LEASE;
-        roots.scoped(&roots.root().join(name))?;
-        let lease = StateLock::acquire_named_in_existing_root(roots.root(), name)?;
-        roots.scoped(&roots.root().join(gitterm_core::state_lock::LOCK_FILE))?;
-        let lock = Arc::new(StateLock::acquire(roots.root())?);
-        let mut lifetime = CheckedLifetime {
-            lock,
-            cutover_leases: vec![lease],
-        };
-        if recover {
-            let marker = roots.scoped(&roots.root().join(RECOVERY))?;
-            lifetime.lock = Self::check(lifetime.lock, marker, Some(roots.clone()))?.lock;
+    pub(crate) fn check_live_startup(roots: &Preview) -> CheckedLifetime {
+        CheckedLifetime {
+            root: roots.root().to_owned(),
         }
-        Ok(lifetime)
-    }
-
-    // STAGE9-FLOOR: Live connections cutover lease.
-    pub(crate) fn check_live_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
-        roots.create_private_dir(roots.root())?;
-        let name = gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE;
-        roots.scoped(&roots.root().join(name))?;
-        let lease = StateLock::acquire_named_in_existing_root(roots.root(), name)?;
-        let mut lifetime = Self::check_client_startup(roots, false)?;
-        lifetime.cutover_leases.push(lease);
-        Ok(lifetime)
     }
 
     #[cfg(test)]
-    pub(crate) fn check_live(root: &std::path::Path) -> Result<CheckedLifetime> {
-        let lock = Arc::new(StateLock::acquire(root)?);
-        let marker = lock.root().join(RECOVERY);
-        Self::check(lock, marker, None)
+    pub(crate) fn check_live(root: &Path) -> Result<CheckedLifetime> {
+        Self::check(root, root.join(RECOVERY), None)
     }
-    fn check(
-        lock: Arc<StateLock>,
-        marker: std::path::PathBuf,
-        roots: Option<Arc<Preview>>,
-    ) -> Result<CheckedLifetime> {
+
+    fn check(root: &Path, marker: PathBuf, roots: Option<&Preview>) -> Result<CheckedLifetime> {
         let recovering = marker.try_exists()?;
         if recovering {
-            let tasks = lock.root().join("tasks.json");
+            let tasks = root.join("tasks.json");
             let tasks = if let Some(roots) = &roots {
                 roots.scoped(&tasks)?
             } else {
@@ -147,8 +117,7 @@ impl Lifetime {
             }
         }
         Ok(CheckedLifetime {
-            lock,
-            cutover_leases: Vec::new(),
+            root: root.to_owned(),
         })
     }
     pub(crate) fn finish(self) -> Result<()> {
@@ -158,25 +127,21 @@ impl Lifetime {
         self.finish_inner(timeout)
     }
     fn finish_inner(&mut self, timeout: Duration) -> Result<()> {
-        // The lock drops after the in-memory completion phases. Leave any
-        // legacy recovery marker for the agent's import.
         self.active = false;
         self.barrier.finish_with_timeout(timeout)
     }
 }
 
-/// Holds only a lock and read-only checks; dropping it never removes a marker.
+/// Startup checks leave the historical recovery marker for the agent.
 pub(crate) struct CheckedLifetime {
-    pub(crate) lock: Arc<StateLock>,
-    cutover_leases: Vec<StateLock>,
+    root: PathBuf,
 }
 impl CheckedLifetime {
     pub(crate) fn publish(self) -> Lifetime {
         Lifetime {
-            lock: self.lock,
+            root: self.root,
             barrier: Barrier::default(),
             active: true,
-            _cutover_leases: self.cutover_leases,
         }
     }
 }
@@ -189,10 +154,7 @@ impl Drop for Lifetime {
             && !std::thread::panicking()
             && let Err(error) = self.finish_inner(DRAIN_TIMEOUT)
         {
-            eprintln!(
-                "release GPUI lifetime {}: {error:#}",
-                self.lock.root().display()
-            );
+            eprintln!("release GPUI lifetime {}: {error:#}", self.root.display());
         }
     }
 }
@@ -275,6 +237,9 @@ pub(crate) fn quit(cx: &mut gpui::App) {
 }
 
 #[cfg(test)]
+use gitterm_core::state_lock::StateLock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gitterm_core::preview::ProtectedRoots;
@@ -289,6 +254,7 @@ mod tests {
         let barrier = lifetime.barrier.clone();
         let prepared = std::rc::Rc::new(std::cell::Cell::new(0));
         let observed = prepared.clone();
+        std::fs::create_dir_all(roots.root()).unwrap();
         let save = roots.root().join("saved");
         let expected_save = save.clone();
         let app = cx.new_app();
@@ -554,65 +520,51 @@ mod tests {
         );
     }
     #[test]
-    fn contention_refuses_before_writer_or_seed_and_other_root_succeeds() {
+    fn gpui_creates_no_lock_file() {
+        use gitterm_core::{stage4, state_lock};
+
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
-        let lifetime = Lifetime::acquire(&roots).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::metadata(roots.root())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o077,
-                0
-            );
-        }
-        let tasks = roots.root().join("tasks.json");
-        std::fs::write(&tasks, b"unchanged").unwrap();
-        let before = std::fs::read(&tasks).unwrap();
-        replacement(dir.path());
-        assert_eq!(std::fs::read(&tasks).unwrap(), before);
-        assert!(!roots.root().join(".writer").exists());
-        let other = tempfile::tempdir().unwrap();
-        Lifetime::acquire(&self::roots(other.path()))
-            .unwrap()
+        Lifetime::acquire(&roots).unwrap().finish().unwrap();
+        Lifetime::check_live_startup(&roots)
+            .publish()
             .finish()
             .unwrap();
-        lifetime.finish().unwrap();
-    }
-    #[test]
-    fn lock_outlives_delayed_chat_and_reaper_completion() {
-        let dir = tempfile::tempdir().unwrap();
-        let roots = roots(dir.path());
-        let lifetime = Lifetime::acquire(&roots).unwrap();
-        let (begin, begun) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        lifetime.barrier.register("chat-runtimes", move || {
-            begin.send(()).unwrap();
-            released.recv().unwrap();
-            Ok(())
-        });
-        let (reap, reaping) = std::sync::mpsc::channel();
-        let (done, completed) = std::sync::mpsc::channel();
-        lifetime.barrier.register("task-host-reaper", move || {
-            reap.send(()).unwrap();
-            completed.recv().unwrap();
-            Ok(())
-        });
-        let finish = std::thread::spawn(move || lifetime.finish());
-        begun.recv_timeout(Duration::from_secs(5)).unwrap();
-        replacement(dir.path());
-        release.send(()).unwrap();
-        reaping.recv_timeout(Duration::from_secs(5)).unwrap();
-        replacement(dir.path());
-        done.send(()).unwrap();
-        finish.join().unwrap().unwrap();
+        let presentation = crate::preview::PreviewContext::from_roots(roots.clone());
+        presentation.writer().drain().unwrap();
+        assert!(!roots.root().exists());
+
+        std::fs::create_dir(roots.root()).unwrap();
+        for live in [false, true] {
+            let lifetime = if live {
+                Lifetime::check_live_startup(&roots).publish()
+            } else {
+                Lifetime::acquire(&roots).unwrap()
+            };
+            lifetime.finish().unwrap();
+            for name in [
+                state_lock::LOCK_FILE,
+                ".writer",
+                stage4::CONNECTIONS_CLIENT_LEASE,
+                stage4::REVIEW_MARKS_CLIENT_LEASE,
+            ] {
+                assert!(!roots.root().join(name).exists(), "{name}");
+            }
+        }
+
+        // Restoring Stage 8 can reacquire the same inode.
+        let old = StateLock::acquire(roots.root()).unwrap();
+        std::fs::write(roots.root().join("live-source.json"), b"historical").unwrap();
+        Lifetime::acquire(&roots).unwrap().finish().unwrap();
+        assert_eq!(
+            std::fs::read(roots.root().join("live-source.json")).unwrap(),
+            b"historical"
+        );
+        assert!(StateLock::acquire(roots.root()).is_err());
+        drop(old);
         StateLock::acquire(roots.root()).unwrap();
-        assert!(!roots.root().join(RECOVERY).exists());
     }
+
     #[cfg(unix)]
     #[test]
     fn recovery_leaves_a_legacy_marker_for_agent_import() {
@@ -630,7 +582,7 @@ mod tests {
         );
     }
     #[test]
-    fn timeout_is_labelled_and_releases_lock_without_leaving_a_marker() {
+    fn timeout_is_labelled_without_leaving_a_marker() {
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
         let lifetime = Lifetime::acquire(&roots).unwrap();
@@ -663,7 +615,6 @@ mod tests {
         std::fs::write(&marker, b"legacy marker").unwrap();
         std::fs::write(roots.root().join("tasks.json"), b"unreadable task data").unwrap();
         Lifetime::check_live_startup(&roots)
-            .unwrap()
             .publish()
             .finish()
             .unwrap();
@@ -676,6 +627,7 @@ mod tests {
         let roots = roots(dir.path());
         // Simulate a legacy marker with a recorded child surviving the app.
         let lifetime = Lifetime::acquire(&roots).unwrap();
+        std::fs::create_dir_all(roots.root()).unwrap();
         let tasks = roots.root().join("tasks.json");
         let identities = br#"{"schema_version":1,"tasks":[],"delegations":[]}"#;
         std::fs::write(&tasks, identities).unwrap();

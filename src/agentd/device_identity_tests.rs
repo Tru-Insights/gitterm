@@ -685,6 +685,27 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
 }
 
 async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
+    agent_fixture_with_dictation(os, health, false).await
+}
+
+async fn agent_fixture_with_dictation(
+    os: &Arc<MemoryBinding>,
+    health: bool,
+    dictation: bool,
+) -> Agent {
+    agent_fixture_with_services(os, health, dictation, false).await
+}
+
+async fn agent_fixture_with_services(
+    os: &Arc<MemoryBinding>,
+    health: bool,
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "stt")),
+        allow(unused_variables)
+    )]
+    dictation: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] stage9: bool,
+) -> Agent {
     let records = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -698,9 +719,10 @@ async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
     let service = if health {
         let service = service.with_health(records.path());
         #[cfg(target_os = "macos")]
-        let service = service.with_stage4_floor(crate::agentd::stage4::floor::Stage4Floor::load(
-            records.path(),
-        ));
+        let service = {
+            let floor = crate::agentd::stage4::floor::Stage4Floor::load(records.path());
+            service.with_stage4_floor(if stage9 { floor.with_stage9() } else { floor })
+        };
         service
     } else {
         service
@@ -709,6 +731,34 @@ async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
         .with_local_host(records.path(), TOKEN.into())
         .unwrap()
         .with_desktop_identity(identity.clone());
+    #[cfg(target_os = "macos")]
+    let service = if stage9 {
+        service.with_catalog_fixture(
+            crate::agentd::workspace_catalog::rpc::CatalogService::for_agent(
+                records.path(),
+                config.path(),
+                Arc::new("shared-bearer".into()),
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+    } else {
+        service
+    };
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let service = if dictation {
+        let mut service = service;
+        service.dictation = Some(crate::agentd::dictation::Service::new(
+            records.path().into(),
+            service.health_activity().clone(),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        service
+    } else {
+        service
+    };
     let listener = crate::agentd::local_owner_server::bind(records.path())
         .await
         .unwrap();
@@ -793,6 +843,226 @@ async fn observed_health_connection_names_the_stores_before_and_after_the_floor_
     let mut request = Request::new(handshake_request());
     local_desktop_headers(&mut request, std::process::id());
     handshake.handshake(request).await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn stage9_floor_refuses_older_clients() {
+    use crate::agentd::protocol::v6::{
+        lifecycle_client::LifecycleClient, workspace_catalog_client::WorkspaceCatalogClient,
+        CatalogMutationRequest, HostActionRequest, WatchHealthRequest,
+    };
+    use gitterm_core::{
+        remote::{client::local_owner_headers, stage4_client::LocalAgent},
+        stage4,
+    };
+
+    let agent =
+        agent_fixture_with_services(&Arc::new(MemoryBinding::default()), true, false, true).await;
+    let local = LocalAgent::new(agent.local_owner, TOKEN.into());
+    let (owner, _) = local_owner::channel_with_connection(&local, None)
+        .await
+        .unwrap();
+    fn old<T>(input: T) -> Request<T> {
+        let mut request = Request::new(input);
+        request.metadata_mut().insert(
+            stage4::STORES_HEADER,
+            "d,p,n,k,v,r,f,l,b,q".parse().unwrap(),
+        );
+        request
+    }
+    let mut owner_agent = GitTermAgentClient::new(owner.clone());
+    let legacy_channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", agent.legacy))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut bearer = GitTermAgentClient::new(legacy_channel.clone());
+    let mut catalog = WorkspaceCatalogClient::new(legacy_channel);
+    let token = std::fs::read_to_string(
+        agent
+            .records()
+            .join(gitterm_core::remote::catalog::OWNER_TOKEN_FILE),
+    )
+    .unwrap();
+    let mut legacy = old(HostActionRequest::default());
+    legacy
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    for refused in [
+        owner_agent
+            .handshake(old(handshake_request()))
+            .await
+            .unwrap_err(),
+        owner_agent
+            .host_action(old(HostActionRequest::default()))
+            .await
+            .unwrap_err(),
+        LifecycleClient::new(owner)
+            .watch(old(WatchHealthRequest {}))
+            .await
+            .err()
+            .unwrap(),
+        bearer.host_action(legacy).await.unwrap_err(),
+        catalog
+            .mutate(with_bearer(CatalogMutationRequest::default(), token.trim()))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().starts_with(stage4::UPDATE_APP),
+            "{refused}"
+        );
+    }
+    let mut current = Request::new(handshake_request());
+    local_owner_headers(&mut current);
+    owner_agent.handshake(current).await.unwrap();
+    bearer
+        .handshake(with_bearer(handshake_request(), "shared-bearer"))
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .mutate(with_bearer(
+                CatalogMutationRequest::default(),
+                "shared-bearer"
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument,
+    );
+
+    assert!(!agent.records().join(stage4::FLOOR_FILE).exists());
+    assert_eq!(
+        stage4::launcher_check(
+            agent.records(),
+            &["d", "p", "n", "k", "v", "r", "f", "l", "b", "q"]
+        ),
+        stage4::LauncherFloor::Mount,
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn second_gpui_instance_refused_by_agent() {
+    use crate::agentd::protocol::v6::{lifecycle_client::LifecycleClient, WatchHealthRequest};
+    use gitterm_core::remote::{
+        client::local_desktop_headers,
+        lifecycle::other_gpui_pid,
+        metadata::{GPUI_INSTANCE, GPUI_ROOT},
+        stage4_client::LocalAgent,
+    };
+
+    fn instance<T>(input: T, id: uuid::Uuid, pid: u32, root: &'static str) -> Request<T> {
+        let mut request = Request::new(input);
+        local_desktop_headers(&mut request, pid);
+        request
+            .metadata_mut()
+            .insert(GPUI_INSTANCE, id.to_string().parse().unwrap());
+        request
+            .metadata_mut()
+            .insert(GPUI_ROOT, root.parse().unwrap());
+        request
+    }
+
+    let agent =
+        agent_fixture_with_services(&Arc::new(MemoryBinding::default()), true, false, true).await;
+    let local = LocalAgent::new(agent.local_owner, TOKEN.into());
+    let channel = || local_owner::channel_with_connection(&local, None);
+    let (first, _) = channel().await.unwrap();
+    let (next, _) = channel().await.unwrap();
+    let mut first_health = LifecycleClient::new(first);
+    let mut next_health = LifecycleClient::new(next.clone());
+    let mut next_rpc = GitTermAgentClient::new(next);
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    let pid = std::process::id();
+    let mut first_stream = first_health
+        .watch(instance(WatchHealthRequest {}, a, pid, "live"))
+        .await
+        .unwrap()
+        .into_inner();
+    first_stream.message().await.unwrap().unwrap();
+
+    // This contender's first call is Handshake. Its other owner methods
+    // are also fenced even though it never opens Watch.
+    let refusal = next_rpc
+        .handshake(instance(handshake_request(), b, pid, "live"))
+        .await
+        .unwrap_err();
+    assert_eq!(other_gpui_pid(&refusal), Some(pid as i32));
+    let refusal = next_rpc
+        .host_action(instance(
+            crate::agentd::protocol::v6::HostActionRequest::default(),
+            b,
+            pid,
+            "live",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(other_gpui_pid(&refusal), Some(pid as i32));
+
+    let preview = next_health
+        .watch(instance(
+            WatchHealthRequest {},
+            b,
+            pid,
+            "preview:%2Ffixture",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let replacement = next_health
+        .watch(instance(WatchHealthRequest {}, a, pid, "live"))
+        .await
+        .unwrap()
+        .into_inner();
+    drop(first_stream);
+    let refusal = next_rpc
+        .handshake(instance(handshake_request(), b, pid, "live"))
+        .await
+        .unwrap_err();
+    assert_eq!(other_gpui_pid(&refusal), Some(pid as i32));
+
+    drop(replacement);
+    // Dropping the stream must release the claim even without another health event.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match next_rpc
+                .handshake(instance(handshake_request(), b, pid, "live"))
+                .await
+            {
+                Ok(_) => break,
+                Err(refusal) => assert_eq!(other_gpui_pid(&refusal), Some(pid as i32)),
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(preview);
+
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let child_pid = child.id();
+    child.wait().unwrap();
+    // A terminated holder may still have an open HTTP/2 stream during relaunch.
+    let dead = first_health
+        .watch(instance(WatchHealthRequest {}, a, child_pid, "live"))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut new = next_health
+        .watch(instance(WatchHealthRequest {}, b, pid, "live"))
+        .await
+        .unwrap()
+        .into_inner();
+    drop(dead);
+    new.message().await.unwrap().unwrap();
+    let no_event = tokio::time::timeout(std::time::Duration::from_millis(50), new.message()).await;
+    assert!(no_event.is_err());
 }
 
 fn with_device<T>(message: T, proof: &str) -> Request<T> {
@@ -1194,6 +1464,153 @@ async fn local_owner_listener_refuses_a_wrong_token_and_plain_grpc() {
         .handshake(handshake_request())
         .await
         .is_ok());
+}
+
+#[cfg(all(target_os = "macos", feature = "stt"))]
+#[tokio::test]
+async fn dictation_admits_only_local_owner_and_install_requires_local_owner() {
+    use crate::agentd::protocol::v6::{
+        dictation_client::DictationClient, CancelInstallRequest, DictationState,
+        DictationStatusRequest, InstallModelRequest,
+    };
+    use gitterm_core::remote::phone::phones::{PhoneRegistry, PhoneScope};
+
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent_fixture_with_dictation(&os, true, true).await;
+    let owner = owner_channel(&agent).await;
+    let shared = tonic::transport::Endpoint::from_shared(format!("http://{}", agent.legacy))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let phones = PhoneRegistry::load(agent.records()).unwrap();
+    let pairing = phones
+        .create_pairing("synthetic phone", PhoneScope::Act)
+        .unwrap();
+    let paired = phones.redeem(&pairing.code).unwrap();
+    assert!(phones.authenticate(&paired.token).is_some());
+
+    let mut client = DictationClient::new(owner.clone());
+    let request = || {
+        let mut request = Request::new(DictationStatusRequest {});
+        request
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        request
+    };
+    let status = client.status(request()).await.unwrap().into_inner();
+    assert_eq!(status.state(), DictationState::Preparing);
+    let mut watch = client.watch_status(request()).await.unwrap().into_inner();
+    assert_eq!(watch.message().await.unwrap(), Some(status));
+    assert_eq!(
+        client
+            .status(DictationStatusRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition,
+    );
+
+    // The owner reaches validation before any fetch. The negative cases
+    // below are denied before validation and never reach the download code.
+    let mut install = Request::new(InstallModelRequest {
+        request_id: "invalid".into(),
+    });
+    install
+        .metadata_mut()
+        .insert("gitterm-dictation", "v1".parse().unwrap());
+    assert_eq!(
+        client.install_model(install).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+
+    let handshake = GitTermAgentClient::new(owner.clone())
+        .handshake(handshake_request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|cap| cap == "dictation_v1"));
+    let handshake = GitTermAgentClient::new(shared.clone())
+        .handshake(with_bearer(handshake_request(), "shared-bearer"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!handshake
+        .capabilities
+        .iter()
+        .any(|cap| cap == "dictation_v1"));
+
+    for (channel, token, relay) in [
+        (shared.clone(), "shared-bearer", false),
+        (shared.clone(), "shared-bearer", true),
+        (shared.clone(), paired.token.as_str(), false),
+        (shared, "wrong-token", false),
+        (owner, "shared-bearer", true),
+    ] {
+        let mut request = with_bearer(DictationStatusRequest {}, token);
+        request
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        if relay {
+            request.metadata_mut().insert(
+                gitterm_core::remote::metadata::CONNECTION,
+                "remote-fixture".parse().unwrap(),
+            );
+        }
+        assert_eq!(
+            DictationClient::new(channel.clone())
+                .status(request)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        let mut install = with_bearer(
+            InstallModelRequest {
+                request_id: "invalid".into(),
+            },
+            token,
+        );
+        let mut cancel = with_bearer(
+            CancelInstallRequest {
+                request_id: "invalid".into(),
+            },
+            token,
+        );
+        install
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        cancel
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        if relay {
+            let relay = gitterm_core::remote::metadata::CONNECTION;
+            install
+                .metadata_mut()
+                .insert(relay, "remote-fixture".parse().unwrap());
+            cancel
+                .metadata_mut()
+                .insert(relay, "remote-fixture".parse().unwrap());
+        }
+        let mut client = DictationClient::new(channel);
+        assert_eq!(
+            client.install_model(install).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client.cancel_install(cancel).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    assert!(
+        local_owner::channel(agent.local_owner, "wrong-owner-token".into(), None)
+            .await
+            .is_err()
+    );
 }
 
 /// The desktop holds no bearer for this Mac's agent, so a call that dials the

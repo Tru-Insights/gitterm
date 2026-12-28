@@ -1013,7 +1013,7 @@ async fn ranking_key_stored_redacted() {
     let listed = test
         .service
         .list_dir(Request::new(pb::ListDirRequest {
-            workspace_id: "fixture".into(),
+            workspace_id: gitterm_core::remote::content::PICKER_WORKSPACE.into(),
             root: test.root.to_string_lossy().into_owned(),
             current_dir: credentials.parent().unwrap().to_string_lossy().into_owned(),
             show_hidden: true,
@@ -1044,7 +1044,8 @@ async fn ranking_key_stored_redacted() {
         .await
         .err()
         .unwrap();
-    assert_eq!(error.code(), Code::PermissionDenied);
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(error.message(), "use_workspace_shape");
     let cleared = find
         .set_ranking_key(test.request(
             pb::FindSetRankingKeyRequest {

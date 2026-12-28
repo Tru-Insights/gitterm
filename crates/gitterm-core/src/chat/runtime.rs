@@ -52,11 +52,13 @@ impl From<(HarnessCommand, Option<CommandCorrelation>)> for RuntimeCommand {
     }
 }
 
+#[cfg(any(feature = "claude-native-host", test))]
 pub(crate) enum EventSink {
     Harness(mpsc::UnboundedSender<HarnessEvent>),
     Runtime(mpsc::UnboundedSender<RuntimeEvent>),
 }
 
+#[cfg(any(feature = "claude-native-host", test))]
 impl EventSink {
     pub(crate) fn emit(&self, event: HarnessEvent) {
         match self {

@@ -339,11 +339,10 @@ pub(super) fn acp_binding(cx: &gpui::App) -> Result<super::remote::Binding> {
     }
     #[cfg(not(test))]
     {
-        let home = dirs::home_dir().context("Local agent home is unavailable")?;
         Ok(super::remote::Binding {
             agent_local: true,
             tools_workspace: None,
-            agent: crate::local_agent::agent_under(&home).map_err(anyhow::Error::msg)?,
+            agent: crate::local_agent::system_agent().map_err(anyhow::Error::msg)?,
             client: Arc::new(crate::remote_client::AgentClient::default()),
             running_chats: Default::default(),
         })

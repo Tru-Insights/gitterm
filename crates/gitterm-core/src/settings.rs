@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Iced's settings writer: preserve its serialization and atomic replacement exactly.
 #[cfg(feature = "runtime")]
+#[cfg(any(feature = "agent-host", test))]
 pub fn save_to(dir: &std::path::Path, config: &impl Serialize) -> Result<(), String> {
     let path = dir.join("settings.json");
     let json = serde_json::to_vec_pretty(config)
@@ -22,6 +23,7 @@ pub fn save_to(dir: &std::path::Path, config: &impl Serialize) -> Result<(), Str
 #[cfg(feature = "runtime")]
 /// Iced's writer; `keep` adds back fields this build does not know inside a
 /// rewritten top-level key (untouched keys keep their bytes anyway).
+#[cfg(any(feature = "agent-host", test))]
 pub(crate) fn save_desktop_to_keeping(
     path: &std::path::Path,
     config: &DesktopSettings,

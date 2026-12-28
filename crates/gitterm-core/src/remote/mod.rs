@@ -46,7 +46,7 @@ pub mod state;
 #[cfg(any(all(test, feature = "runtime"), feature = "agent-connection-secrets"))]
 pub mod token;
 
-#[cfg(any(feature = "agent-host", all(test, feature = "runtime")))]
+#[cfg(feature = "agent-host")]
 pub mod phone;
 
 #[cfg(feature = "runtime")]

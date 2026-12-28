@@ -177,6 +177,61 @@ impl FolderQuery {
         })
     }
 
+    pub(crate) async fn create_workspace_folder(
+        &self,
+        parent: PathBuf,
+        name: &str,
+    ) -> Result<pb::WorkspaceFolderResponse, String> {
+        #[cfg(test)]
+        if let Self::Fixture(fixture) = self {
+            if !parent.starts_with(&fixture.0) {
+                return Err("Fixture workspace folder is outside its root".into());
+            }
+            let path = gitterm_core::workspace_config::create_work_folder(&parent, name).map_err(
+                |error| format!("cannot create a folder in {}: {error}", parent.display()),
+            )?;
+            let directory = path.to_string_lossy().into_owned();
+            return Ok(pb::WorkspaceFolderResponse {
+                creation_id: directory.clone(),
+                directory,
+            });
+        }
+        let parent = parent
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Workspace parent must be UTF-8")?;
+        self.workspace_folder(pb::workspace_folder_request::Operation::Create(
+            pb::WorkspaceFolderCreate {
+                parent,
+                name: name.into(),
+            },
+        ))
+        .await
+    }
+
+    pub(crate) async fn finish_workspace_folder(&self, creation_id: String, rollback: bool) {
+        #[cfg(test)]
+        if let Self::Fixture(fixture) = self {
+            let path = Path::new(&creation_id);
+            assert!(path.starts_with(&fixture.0));
+            if rollback {
+                std::fs::remove_dir(path).unwrap();
+            }
+            return;
+        }
+        if let Err(error) = self
+            .workspace_folder(pb::workspace_folder_request::Operation::Finish(
+                pb::WorkspaceFolderFinish {
+                    creation_id,
+                    rollback,
+                },
+            ))
+            .await
+        {
+            eprintln!("Finish workspace folder: {error}");
+        }
+    }
+
     pub(crate) async fn workspace_folder(
         &self,
         operation: pb::workspace_folder_request::Operation,

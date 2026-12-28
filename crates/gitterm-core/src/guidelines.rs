@@ -129,6 +129,7 @@ pub fn load_settings(config_dir: &Path) -> GuidelinesSettings {
     })
 }
 
+#[cfg(any(feature = "agent-host", test))]
 pub fn save_settings(config_dir: &Path, settings: &GuidelinesSettings) -> Result<(), String> {
     let path = config_dir.join(SETTINGS_FILE);
     let json = serde_json::to_string_pretty(settings)
@@ -444,6 +445,7 @@ Check `plan_limits` before starting workers or reviewers.\n";
 /// so equal launches share one) for the harnesses that read a file. A file
 /// that cannot be written is logged and the launch carries the guidelines
 /// alone; a launch is never blocked.
+#[cfg(any(feature = "agent-host", test))]
 pub fn launch_instructions(
     guidelines: Option<Guidelines>,
     places: Option<&DocumentPlaces>,
@@ -481,6 +483,7 @@ pub fn launch_instructions(
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
 pub fn write_launch_file(launch_dir: &Path, text: &str) -> Result<PathBuf, String> {
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     let name: String = digest.as_ref()[..8]

@@ -48,6 +48,7 @@ impl ViewedMarks {
     }
 
     /// Iced's atomic replacement and encoding, with the same path and errors.
+    #[cfg(feature = "agent-host")]
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
@@ -58,6 +59,7 @@ impl ViewedMarks {
     /// particular, clearing a mark must not clear another client's new marks.
     /// shortcut: Iced has no interprocess lock, so overlapping read/write windows
     /// can still race; use a shared lock if strict serialization is required.
+    #[cfg(feature = "agent-host")]
     pub fn save_changes(&self, previous: &Self, dir: &Path) -> Result<(), String> {
         let mut merged = Self::load(dir)?;
         let checkouts: BTreeSet<_> = previous
@@ -161,7 +163,7 @@ impl ViewedMarks {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod tests {
     use super::*;
 

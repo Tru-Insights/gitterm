@@ -1,14 +1,19 @@
 //! GPUI persistence guard and new-service boundary, NOT a process sandbox.
 //! Path checks and rename remain subject to filesystem replacement (TOCTOU).
 //! Existing terminal and Git functionality retains its stage 1–3 authority.
+#[cfg(any(feature = "agent-host", test))]
+use std::fs::OpenOptions;
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 
 /// Per-operation authority for the shared task host's services.
 pub mod service;
+
+#[cfg(any(feature = "agent-host", test))]
+use std::io::Write;
 
 fn refuse(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
@@ -232,6 +237,7 @@ impl Preview {
         }
         self.scoped(path).map(|_| ())
     }
+    #[cfg(any(feature = "agent-host", test))]
     fn replace_layout_checked(
         &self,
         path: &Path,
@@ -331,6 +337,7 @@ impl Preview {
     }
     /// Each context opens its own handle. The persistent file is never unlinked:
     /// the kernel lock, not marker contents or a copied PID, owns each save.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn claim_writer(self: &std::sync::Arc<Self>) -> io::Result<WriterLease> {
         self.create_private_dir(&self.layout())?;
         let path = self.layout().join(".writer");
@@ -359,6 +366,7 @@ impl Preview {
         Ok(lease)
     }
 }
+#[cfg(any(feature = "agent-host", test))]
 fn check_lock_path(path: &Path) -> io::Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -373,11 +381,13 @@ fn check_lock_path(path: &Path) -> io::Result<fs::Metadata> {
     }
     Ok(meta)
 }
+#[cfg(any(feature = "agent-host", test))]
 pub struct WriterLease {
     preview: std::sync::Arc<Preview>,
     path: PathBuf,
     file: std::sync::Mutex<Option<fs::File>>,
 }
+#[cfg(any(feature = "agent-host", test))]
 impl WriterLease {
     pub fn preview(&self) -> &std::sync::Arc<Preview> {
         &self.preview
@@ -402,6 +412,7 @@ impl WriterLease {
     }
     /// Blocking disk operation. UI hosts must call this from their ordered save
     /// queue, not from update/render callbacks. A crash releases the OS lock.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn replace_layout(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut guard = self
             .file
@@ -436,6 +447,7 @@ impl WriterLease {
         Ok(())
     }
 }
+#[cfg(any(feature = "agent-host", test))]
 impl Drop for WriterLease {
     fn drop(&mut self) {
         let _ = self.close();

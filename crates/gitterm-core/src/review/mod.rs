@@ -1,7 +1,7 @@
 //! Bounded aggregate review, distinct from the full-patch status preview.
 
 pub mod budget;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub mod collect;
 #[cfg(feature = "runtime")]
 pub mod edit;

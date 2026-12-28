@@ -239,8 +239,10 @@ pub async fn serve(
             });
         }
     };
+    #[cfg(target_os = "macos")]
+    let floor = service.stage4_floor();
     #[allow(clippy::result_large_err)] // Tonic's interceptor signature.
-    let owner_only = |request: Request<()>| {
+    let owner_only = move |request: Request<()>| {
         if request
             .metadata()
             .contains_key(gitterm_core::remote::metadata::CONNECTION)
@@ -252,7 +254,12 @@ pub async fn serve(
             return Err(Status::unauthenticated("local owner proof required"));
         };
         #[cfg(target_os = "macos")]
-        connection.stores.note(request.metadata());
+        {
+            if let Some(floor) = &floor {
+                floor.check_stage9(request.metadata())?;
+            }
+            connection.stores.note(request.metadata());
+        }
         Ok(request)
     };
     #[cfg(target_os = "macos")]
@@ -271,26 +278,41 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let catalog = service.workspace_catalog_rpc();
     let health = service.health_service(Some(endpoint), false).map(|health| {
-        super::protocol::v6::lifecycle_server::LifecycleServer::with_interceptor(health, owner_only)
+        super::protocol::v6::lifecycle_server::LifecycleServer::with_interceptor(
+            health,
+            owner_only.clone(),
+        )
     });
     #[cfg(target_os = "macos")]
     let artifacts = service.artifact_service(false).map(|artifacts| {
         let server = super::protocol::v6::artifacts_server::ArtifactsServer::new(artifacts)
             .max_decoding_message_size(super::server::artifacts::MESSAGE_LIMIT);
-        let server = tonic::service::interceptor::InterceptedService::new(server, owner_only);
+        let server =
+            tonic::service::interceptor::InterceptedService::new(server, owner_only.clone());
         super::stage4::relay::Relayed::new(server, stage4.clone())
     });
     #[cfg(target_os = "macos")]
     let logs = service.terminal_log_service(false).map(|logs| {
         super::protocol::v6::terminal_logs_server::TerminalLogsServer::with_interceptor(
-            logs, owner_only,
+            logs,
+            owner_only.clone(),
         )
     });
     #[cfg(target_os = "macos")]
     let preview = service.preview_supervisor.clone().map(|preview| {
-        super::protocol::v6::preview_server::PreviewServer::with_interceptor(preview, owner_only)
+        super::protocol::v6::preview_server::PreviewServer::with_interceptor(
+            preview,
+            owner_only.clone(),
+        )
     });
-    let agent = GitTermAgentServer::with_interceptor(service, owner_only);
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let dictation = service.dictation.clone().map(|dictation| {
+        use super::protocol::v6::dictation_server::DictationServer;
+        let server = DictationServer::new(super::dictation::Rpc(Some(dictation)))
+            .max_decoding_message_size(super::dictation::MESSAGE_LIMIT);
+        tonic::service::interceptor::InterceptedService::new(server, owner_only.clone())
+    });
+    let agent = GitTermAgentServer::with_interceptor(service, owner_only.clone());
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
     let router = builder
@@ -300,13 +322,15 @@ pub async fn serve(
         .add_optional_service(health)
         .add_service(DesktopIdentityServer::with_interceptor(
             DesktopIdentityService { identity },
-            owner_only,
+            owner_only.clone(),
         ));
     #[cfg(target_os = "macos")]
     let router = router
         .add_optional_service(artifacts)
         .add_optional_service(logs)
         .add_optional_service(preview);
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let router = router.add_optional_service(dictation);
     // Stage 4 services: owner-only, like everything on this listener.
     #[cfg(target_os = "macos")]
     let router = {
@@ -323,22 +347,25 @@ pub async fn serve(
         router
             .add_optional_service(repo.map(|repo| {
                 Relayed::new(
-                    RepoServer::with_interceptor(repo, owner_only),
+                    RepoServer::with_interceptor(repo, owner_only.clone()),
                     stage4.clone(),
                 )
             }))
             .add_optional_service(stage4.clone().map(|services| {
-                HostsServer::with_interceptor(super::stage4::relay::HostsRpc(services), owner_only)
+                HostsServer::with_interceptor(
+                    super::stage4::relay::HostsRpc(services),
+                    owner_only.clone(),
+                )
             }))
             .add_optional_service(find.map(|find| {
                 Relayed::new(
-                    FindServer::with_interceptor(find, owner_only),
+                    FindServer::with_interceptor(find, owner_only.clone()),
                     stage4.clone(),
                 )
             }))
             .add_optional_service(attention.map(|attention| {
                 Relayed::new(
-                    AttentionServer::with_interceptor(attention, owner_only),
+                    AttentionServer::with_interceptor(attention, owner_only.clone()),
                     stage4.clone(),
                 )
             }))
@@ -349,34 +376,40 @@ pub async fn serve(
                             services,
                             shared: false,
                         },
-                        owner_only,
+                        owner_only.clone(),
                     ),
                     stage4.clone(),
                 )
             }))
             .add_optional_service(catalog.map(|catalog| {
                 Relayed::new(
-                    WorkspaceCatalogServer::with_interceptor(catalog, owner_only),
+                    WorkspaceCatalogServer::with_interceptor(catalog, owner_only.clone()),
                     stage4.clone(),
                 )
             }))
             .add_optional_service(stage4.clone().map(|services| {
-                ConnectionsServer::with_interceptor(ConnectionsRpc(services), owner_only)
+                ConnectionsServer::with_interceptor(ConnectionsRpc(services), owner_only.clone())
             }))
             .add_optional_service(stage4.clone().map(|services| {
-                HostSettingsServer::with_interceptor(HostSettingsRpc(services), owner_only)
+                HostSettingsServer::with_interceptor(HostSettingsRpc(services), owner_only.clone())
             }))
             .add_optional_service(stage4.clone().map(|services| {
                 DevicePresentationServer::with_interceptor(
                     DevicePresentationRpc(services),
-                    owner_only,
+                    owner_only.clone(),
                 )
             }))
             .add_optional_service(stage4.clone().map(|services| {
-                WorkServer::with_interceptor(WorkRpc(services, worktree_changes), owner_only)
+                WorkServer::with_interceptor(
+                    WorkRpc(services, worktree_changes),
+                    owner_only.clone(),
+                )
             }))
             .add_optional_service(stage4.map(|services| {
-                Stage4ActivationServer::with_interceptor(Stage4ActivationRpc(services), owner_only)
+                Stage4ActivationServer::with_interceptor(
+                    Stage4ActivationRpc(services),
+                    owner_only.clone(),
+                )
             }))
     };
     let server = router.serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(rx));

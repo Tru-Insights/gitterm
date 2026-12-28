@@ -818,6 +818,18 @@ impl Shell {
             }
             subscriptions.push(cx.subscribe(
                 &host,
+                |shell, _, _: &task_host::BrowserLinkChanged, cx| {
+                    shell.browser_link_changed(cx);
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, revision: &task_host::BrowserRevision, cx| {
+                    shell.browser_revision(revision.0, cx);
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
                 |shell, _, event: &task_host::TaskNotice, cx| {
                     shell.owner.update(cx, |owner, cx| {
                         owner.error = Some(event.0.clone());
@@ -1000,7 +1012,7 @@ impl Shell {
             task_switcher: None,
             task_panel: None,
             #[cfg(feature = "stt")]
-            dictation: dictation::Dictation::new(settings.stt_enabled),
+            dictation: dictation::Dictation::new(settings.stt_enabled, cx),
             agent_presets: settings.agent_presets.clone(),
             chat_defaults: settings.chat.clone(),
             #[cfg(test)]
@@ -1091,7 +1103,7 @@ impl Shell {
             }
         })
         .detach();
-        shell.start_browser_poll(cx);
+        shell.observe_browser_visibility(window, cx);
         if let Some(live) = cx
             .try_global::<stage4_live::Stage4Live>()
             .filter(|live| live.has_connection_service())
@@ -1700,10 +1712,15 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         else {
+            #[cfg(test)]
+            if cx.try_global::<browser::FixtureHost>().is_some() {
+                self.sync_browser_callers(cx);
+            }
             return;
         };
         let callers = self.terminal_callers(cx);
         host.update(cx, |host, _| host.terminal_callers = callers);
+        self.sync_browser_callers(cx);
         let panes = self.task_panes(cx);
         if host.read(cx).panes() != panes.as_slice() {
             host.update(cx, |host, cx| host.set_panes(panes, cx));
@@ -3318,7 +3335,7 @@ fn build_workspace(
         if let Some(saved) = &saved
             && restore_error.is_some()
         {
-            pane.update(cx, |pane, _| {
+            pane.update(cx, |pane, cx| {
                 pane.session = Some(gitterm_core::session::Target {
                     session_uid: saved
                         .session_uid
@@ -3333,7 +3350,10 @@ fn build_workspace(
                 pane.chat_session_id = saved.chat_session_id.clone();
                 pane.exited = true;
                 if let Some(error) = &restore_error {
-                    pane.content = pane::PaneContent::Error(format!("Restore terminal: {error}"));
+                    pane.replace_dictation_destination(
+                        pane::PaneContent::Error(format!("Restore terminal: {error}")),
+                        cx,
+                    );
                 }
             });
         }
@@ -3471,7 +3491,7 @@ fn adopt_view(
     pane.update(cx, |pane, cx| {
         Pane::watch_terminal_input(&view, cx);
         pane.watch_launch_location(&view, cx);
-        pane.content = pane::PaneContent::Terminal(view);
+        pane.replace_dictation_destination(pane::PaneContent::Terminal(view), cx);
         cx.notify();
     });
     subscription
@@ -3752,6 +3772,7 @@ impl Shell {
                     color: colors.muted,
                     driving: false,
                     hint: "Browser idle".into(),
+                    error: None,
                     action: Some(workspace_bar::BrowserAction::Open),
                     has_evidence: false,
                 }
@@ -4576,10 +4597,17 @@ impl Shell {
         let weak = cx.weak_entity();
         let menu_owner = weak.clone();
         let input = self.chrome.bar_input(self, cx);
-        self.browser.drew(&input.browser);
+        let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
+        let browser = if chat::policy::is_live(cx) {
+            self.browser.bar(colors)
+        } else {
+            input.browser.clone()
+        };
+        self.browser.drew(&browser);
         workspace_bar::render(
             &input,
-            workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
+            &browser,
+            colors,
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| {
                     use workspace_bar::Outcome as O;
@@ -5531,7 +5559,10 @@ impl Shell {
             Ok(source) => terminal_setup::local_pty(source, cx),
             Err(error) => {
                 pane.update(cx, |pane, cx| {
-                    pane.content = pane::PaneContent::Error(format!("Start run terminal: {error}"));
+                    pane.replace_dictation_destination(
+                        pane::PaneContent::Error(format!("Start run terminal: {error}")),
+                        cx,
+                    );
                     pane.mark_exited(cx);
                     cx.notify();
                 });
@@ -5599,7 +5630,7 @@ impl Shell {
         pane.update(cx, |pane, cx| {
             Pane::watch_terminal_input(&view, cx);
             pane.watch_launch_location(&view, cx);
-            pane.content = pane::PaneContent::Terminal(view);
+            pane.replace_dictation_destination(pane::PaneContent::Terminal(view), cx);
             cx.notify();
         });
     }
@@ -5851,7 +5882,7 @@ impl Shell {
     fn menu_context(&self, window: &mut Window, cx: &mut App) -> String {
         use gpui_component::WindowExt;
         let mut context = String::from("GitTermShell");
-        if self.dictation_enabled() {
+        if self.dictation_enabled(cx) {
             context.push_str(" IcedStt");
         }
         if self.browser.evidence_open {
@@ -5933,12 +5964,15 @@ impl Shell {
     /// The open true modal, topmost first. While one is open, Iced consumes
     /// every background command except `app_menus::Modal::allows`.
     fn shell_modal(&self, window: &mut Window, cx: &mut App) -> Option<app_menus::Modal> {
+        self.open_modal(Self::has_dialog(window, cx), cx)
+    }
+    fn open_modal(&self, dialog_open: bool, cx: &App) -> Option<app_menus::Modal> {
         use app_menus::Modal;
         [
             (self.browser.evidence_open, Modal::BrowserEvidence),
             (self.task_switcher.is_some(), Modal::TaskSwitcher),
             (self.usage_open, Modal::Usage),
-            (Self::has_dialog(window, cx), Modal::Dialog),
+            (dialog_open, Modal::Dialog),
             (self.task_panel_modal_open(cx), Modal::Task),
             (self.session_picker.is_some(), Modal::SessionPicker),
         ]
@@ -5958,6 +5992,34 @@ impl Shell {
         ]
         .into_iter()
         .find_map(|(open, sheet)| open.then_some(sheet))
+    }
+    #[cfg(feature = "stt")]
+    fn dictation_target_covered(
+        shell: &Entity<Self>,
+        has_dispatch_tree: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use gpui_component::WindowExt;
+
+        if window.has_active_prompt()
+            || (window.root::<Root>().flatten().is_some()
+                && (window.has_active_dialog(cx) || window.has_active_sheet(cx)))
+        {
+            return true;
+        }
+        let shell = shell.read(cx);
+        shell.open_sheet().is_some()
+            || shell.open_modal(false, cx).is_some()
+            || shell.content.read(cx).picker
+            || shell.bar_menu.is_some()
+            || shell.bottom.read(cx).quick_picker_open()
+            || gpui::base::GlobalState::is_in_deferred_context(cx)
+            // The first frame has no dispatch tree to inspect.
+            || (has_dispatch_tree
+                && window.context_stack().iter().any(|context| {
+                    context.contains("PopupMenu") || context.contains("AppMenuBar")
+                }))
     }
     /// Iced drops every PTY write while one of these is open (main.rs
     /// `Event::TerminalEvent` and `Event::BottomTerminalEvent`): the task
@@ -7088,7 +7150,7 @@ impl Render for Shell {
                 )
                 .children(self.new_work_sheet.clone())
                 .children(self.remote_overlays())
-                .children(self.browser_evidence_view(window, cx))
+                .children(self.browser_evidence_element())
                 .into_any_element();
         }
         let state = self.active(cx);
@@ -7215,7 +7277,7 @@ impl Render for Shell {
                     .and_then(|panel| task_panel::modal_view(panel, self.task_inputs(cx), cx)),
             )
             .children(self.remote_overlays())
-            .children(self.browser_evidence_view(window, cx))
+            .children(self.browser_evidence_element())
             .child(content::visual::reconciler(self.content.clone()))
             .into_any_element()
     }
@@ -7313,12 +7375,7 @@ impl LiveStartup {
         use gitterm_core::desktop_store::DesktopStore;
 
         let roots = preview::roots_from_environment(false)?;
-        let lifetime = lifetime::Lifetime::check_live_startup(&roots)?;
-        // Stage 4 (review finding 4): connect, and move the settings on first
-        // use, holding only this app's GPUI root lease with nothing mounted.
-        // From then on the agent holds the desktop `.task-host.lock` as its
-        // fence and this app never takes it: its settings and presentation
-        // writes all go through the agent.
+        let lifetime = lifetime::Lifetime::check_live_startup(&roots);
         let agent_root = live_catalog_startup::live_agent_root()
             .ok_or_else(|| anyhow::anyhow!("resolve the agent root"))?;
         let live = match stage4_live::connect(&agent_root, source, roots.root(), false, vault) {
@@ -7330,7 +7387,7 @@ impl LiveStartup {
             .map(|session| session.owner_backend(prepared.backend.config().clone()))
             .unwrap_or(prepared.backend);
         let desktop = DesktopStore::with_workspace_catalog(
-            lifetime.lock.clone(),
+            roots.root(),
             source,
             prepared_backend,
             prepared.document,
@@ -7467,6 +7524,10 @@ pub fn run(
         .enable_all()
         .build()?;
     let health_handle = health_runtime.handle().clone();
+    let preview_roots = preview::roots_from_environment(sample)?;
+    gitterm_core::remote::lifecycle::set_gpui_root((!connect).then(|| preview_roots.root()));
+    let health_owner = std::sync::Arc::new(local_agent::lifecycle::OwnerTransport::default());
+    let duplicate = health_runtime.block_on(health_owner.admit_startup()).err();
     let platform = gpui_kit::platform::current_platform(false);
     let (restart_chain, args) = startup_retry::configure();
     let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(args);
@@ -7474,32 +7535,72 @@ pub fn run(
     let active = lifetime.clone();
     app.run(move |cx| {
         gpui_kit::init(cx);
+        if let Some(pid) = duplicate {
+            startup_failure::already_running(cx, pid);
+            return;
+        }
         cx.set_global(restart_chain);
-        cx.set_global(local_agent::lifecycle::HealthHub::new(health_handle));
+        cx.set_global(local_agent::lifecycle::HealthHub::with_owner(
+            health_handle,
+            health_owner,
+        ));
         cx.set_global(gitterm_gpui_chat::ImagePreparation(
             content::client::prepare_image_connection,
         ));
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        let pending_preview = Rc::new(std::cell::Cell::new(false));
+        let opening = pending_preview.clone();
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() && !opening.get() {
                 lifetime::quit(cx);
             }
         })
         .detach();
-        let open = move |live, cx: &mut App| match safe_mode::enter(sample).and_then(|recovery| {
-            open_shell(
-                live,
-                folders,
-                sample,
-                started,
-                recovery,
-                |cx| {
-                    platform.on_quit(lifetime::native_quit_callback(cx));
-                },
-                cx,
-            )
-        }) {
-            Ok(shutdown) => *active.borrow_mut() = Some(shutdown),
-            Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+        let open_shell =
+            move |live, cx: &mut App| match safe_mode::enter(sample).and_then(|recovery| {
+                open_shell(
+                    live,
+                    folders,
+                    sample,
+                    started,
+                    recovery,
+                    |cx| {
+                        platform.on_quit(lifetime::native_quit_callback(cx));
+                    },
+                    cx,
+                )
+            }) {
+                Ok(shutdown) => *active.borrow_mut() = Some(shutdown),
+                Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+            };
+        let open = move |live: Option<LiveStartup>, cx: &mut App| {
+            if !connect || live.is_some() {
+                open_shell(live, cx);
+                return;
+            }
+            use local_agent::lifecycle::{HealthHub, OwnerTransport};
+            let (runtime, _) = cx.global::<HealthHub>().owner_transport();
+            gitterm_core::remote::lifecycle::set_gpui_root(Some(preview_roots.root()));
+            let owner = std::sync::Arc::new(OwnerTransport::default());
+            pending_preview.set(true);
+            let admit = runtime.spawn({
+                let owner = owner.clone();
+                async move { owner.admit_startup().await }
+            });
+            cx.spawn(async move |cx| {
+                let result = admit.await;
+                pending_preview.set(false);
+                cx.update(|cx| match result {
+                    Ok(Err(pid)) => startup_failure::already_running(cx, pid),
+                    Ok(Ok(())) => {
+                        cx.set_global(HealthHub::with_owner(runtime, owner));
+                        open_shell(None, cx);
+                    }
+                    Err(error) => {
+                        startup_failure::show(cx, &format!("Check the GitTerm instance: {error}"))
+                    }
+                });
+            })
+            .detach();
         };
         let Some(source) = source else {
             open(None, cx);
@@ -7621,14 +7722,12 @@ fn open_shell(
             let lifetime = lifetime::Lifetime::acquire(&roots)?;
             (settings, roots, lifetime, None, None, None, None)
         };
-    // STAGE9-FLOOR: Client writer lease.
-    let preview = preview::PreviewContext::from_roots(roots)?;
+    let preview = preview::PreviewContext::from_roots(roots);
     let writer = preview.writer();
     lifetime
         .barrier
         .register("preview-writer", move || writer.drain());
     let barrier = lifetime.barrier.clone();
-    let host_lock = lifetime.lock.clone();
     let shutdown = lifetime::Shutdown::new(lifetime);
     let app_shutdown = shutdown.clone();
     let config = preview.roots.layout();
@@ -7740,9 +7839,9 @@ fn open_shell(
         let chat_services = live_services.as_deref().cloned();
         let pr_services = live_services.clone();
         let started = if let Some(services) = live_services {
-            task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
+            task_host::TaskHostOwner::start_live(config, services, cx)
         } else {
-            task_host::TaskHostOwner::start_locked(config, host_lock, cx)
+            task_host::TaskHostOwner::start_preview(config, cx)
         };
         match started {
             Ok(owner) => {
@@ -7839,6 +7938,7 @@ fn open_shell(
                     shell.focus_handle(cx).focus(window, cx);
                 }
             });
+            let shell = dictation::mount(shell, cx);
             cx.new(|cx| Root::new(shell, window, cx))
         },
     );

@@ -12,6 +12,13 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+pub(crate) fn activate_gpui(pid: i32) {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    }
+}
+
 const LABEL: &str = "com.cree8.gitterm.v6.agent";
 const LIMIT: usize = 64 * 1024;
 
@@ -211,6 +218,8 @@ async fn run(
     args: Vec<&OsStr>,
     timeout: Duration,
 ) -> Result<(ExitStatus, String), String> {
+    #[allow(clippy::disallowed_methods, reason = "client-owned: launchctl")]
+    #[allow(clippy::disallowed_types, reason = "client-owned: launchctl")]
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .env_clear()
@@ -304,25 +313,6 @@ pub(crate) fn installed_for_auto_detection() -> bool {
         })
 }
 
-/// A damaged or inaccessible installation must not permit a compatibility spawn.
-pub(crate) fn preview_installation_absent(home: &Path, root: &Path) -> bool {
-    let installation = Installation::new(home.to_owned());
-    gitterm_core::state_lock::resolve_root(&installation.root())
-        .as_deref()
-        .ok()
-        == Some(root)
-        && [
-            installation.plist,
-            root.join("token"),
-            home.join(".local/bin/gitterm-v6-agent"),
-        ]
-        .into_iter()
-        .all(|path| {
-            path.symlink_metadata()
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        })
-}
-
 #[cfg(test)]
 pub(crate) async fn audit_fake_activation(home: &Path, fake: &Path) {
     let installation = Installation::new(home.to_owned());
@@ -340,27 +330,6 @@ pub(crate) async fn audit_fake_activation(home: &Path, fake: &Path) {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-
-    #[test]
-    fn preview_requires_all_installation_artifacts_to_be_absent() {
-        let fixture = tempfile::tempdir().unwrap();
-        let home = fixture.path().canonicalize().unwrap();
-        let root = Installation::new(home.clone()).root();
-        assert!(preview_installation_absent(&home, &root));
-        assert!(!preview_installation_absent(&home, &home.join("custom")));
-        for marker in [
-            root.join("token"),
-            plist_path(&home),
-            home.join(".local/bin/gitterm-v6-agent"),
-        ] {
-            fs::create_dir_all(marker.parent().unwrap()).unwrap();
-            // A broken symlink is still an installation artifact.
-            symlink(home.join("missing"), &marker).unwrap();
-            assert!(!preview_installation_absent(&home, &root));
-            fs::remove_file(marker).unwrap();
-        }
-        assert!(preview_installation_absent(&home, &root));
-    }
 
     #[test]
     fn startup_retry_installation_requires_both_default_files() {

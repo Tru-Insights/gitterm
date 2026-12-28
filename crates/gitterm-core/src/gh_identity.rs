@@ -21,17 +21,22 @@
 //! lifetime; callers drop the entry on a gh failure so a revoked token or a
 //! changed login is re-resolved on the next attempt.
 
+#[cfg(feature = "agent-host")]
 use crate::git_status::git_command;
-use std::collections::HashMap;
 use std::fmt;
-use std::io;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "agent-host")]
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    process::{Command, Output, Stdio},
+    sync::{Mutex, OnceLock},
+};
 
 /// Workspace environment key that pins the gh account for task delivery.
 pub const GH_ACCOUNT_ENV_KEY: &str = "GITTERM_GH_ACCOUNT";
 
+#[cfg(feature = "agent-host")]
 const GH_CANDIDATES: [&str; 3] = ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
 
 /// A resolved gh login plus the token that authenticates as it. The token is
@@ -49,6 +54,7 @@ impl GhIdentity {
 
     /// Makes `command` run as this identity (`GH_TOKEN`, which both `gh`
     /// itself and `gh auth git-credential` honor).
+    #[cfg(feature = "agent-host")]
     pub fn apply(&self, command: &mut Command) -> &Self {
         command.env("GH_TOKEN", &self.token);
         self
@@ -156,10 +162,12 @@ pub fn parse_auth_status_accounts(status_text: &str, host: &str) -> Vec<String> 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "agent-host")]
 pub struct GhIdentityError {
     detail: String,
 }
 
+#[cfg(feature = "agent-host")]
 impl GhIdentityError {
     fn new(detail: impl Into<String>) -> Self {
         Self {
@@ -168,16 +176,20 @@ impl GhIdentityError {
     }
 }
 
+#[cfg(feature = "agent-host")]
 impl fmt::Display for GhIdentityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.detail)
     }
 }
 
+#[cfg(feature = "agent-host")]
 impl std::error::Error for GhIdentityError {}
 
+#[cfg(feature = "agent-host")]
 type CacheKey = (RepositorySlug, Option<String>);
 
+#[cfg(feature = "agent-host")]
 fn cache() -> &'static Mutex<HashMap<CacheKey, GhIdentity>> {
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, GhIdentity>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -186,6 +198,7 @@ fn cache() -> &'static Mutex<HashMap<CacheKey, GhIdentity>> {
 /// A `gh` command, tolerating the minimal PATH of a Finder-launched app by
 /// falling back to the standard Homebrew/Intel install locations. stdin is
 /// null so gh can never stall on interactive input.
+#[cfg(feature = "agent-host")]
 pub fn gh_command() -> Result<Command, GhIdentityError> {
     static RESOLVED: OnceLock<Option<&'static str>> = OnceLock::new();
     let binary = RESOLVED.get_or_init(|| {
@@ -212,6 +225,7 @@ pub fn gh_command() -> Result<Command, GhIdentityError> {
 }
 
 /// The origin remote of the repository containing `path`, as a slug.
+#[cfg(feature = "agent-host")]
 pub fn repository_slug_for(path: &Path) -> Result<RepositorySlug, GhIdentityError> {
     let output = git_command()
         .args(["config", "--get", "remote.origin.url"])
@@ -241,6 +255,7 @@ pub fn repository_slug_for(path: &Path) -> Result<RepositorySlug, GhIdentityErro
 /// Resolves the gh identity to use for the repository containing `path`.
 /// `explicit` pins a login (from the workspace's `GITTERM_GH_ACCOUNT`);
 /// otherwise logged-in accounts are probed for access.
+#[cfg(feature = "agent-host")]
 pub fn resolve(path: &Path, explicit: Option<&str>) -> Result<GhIdentity, GhIdentityError> {
     let slug = repository_slug_for(path)?;
     let explicit = explicit
@@ -259,6 +274,7 @@ pub fn resolve(path: &Path, explicit: Option<&str>) -> Result<GhIdentity, GhIden
 /// Drops any cached identity for the repository containing `path`, so the
 /// next `resolve` probes again (after a gh failure that may mean a revoked
 /// token or a changed login).
+#[cfg(feature = "agent-host")]
 pub fn forget(path: &Path) {
     if let Ok(slug) = repository_slug_for(path) {
         cache()
@@ -268,6 +284,7 @@ pub fn forget(path: &Path) {
     }
 }
 
+#[cfg(feature = "agent-host")]
 fn resolve_uncached(
     slug: &RepositorySlug,
     explicit: Option<&str>,
@@ -319,6 +336,7 @@ fn resolve_uncached(
     })
 }
 
+#[cfg(feature = "agent-host")]
 fn join_or_none(accounts: &[String]) -> String {
     if accounts.is_empty() {
         "none".to_string()
@@ -327,6 +345,7 @@ fn join_or_none(accounts: &[String]) -> String {
     }
 }
 
+#[cfg(feature = "agent-host")]
 fn logged_in_accounts(host: &str) -> Result<Vec<String>, GhIdentityError> {
     let mut command = gh_command()?;
     // GH_TOKEN in the app's own environment would make gh report only that
@@ -346,6 +365,7 @@ fn logged_in_accounts(host: &str) -> Result<Vec<String>, GhIdentityError> {
     Ok(parse_auth_status_accounts(&text, host))
 }
 
+#[cfg(feature = "agent-host")]
 fn account_token(host: &str, account: &str) -> Result<String, GhIdentityError> {
     let mut command = gh_command()?;
     command.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
@@ -368,12 +388,14 @@ fn account_token(host: &str, account: &str) -> Result<String, GhIdentityError> {
     Ok(token)
 }
 
+#[cfg(feature = "agent-host")]
 enum RepositoryAccess {
     Push,
     Read,
     None,
 }
 
+#[cfg(feature = "agent-host")]
 fn probe_access(slug: &RepositorySlug, identity: &GhIdentity) -> RepositoryAccess {
     let Ok(mut command) = gh_command() else {
         return RepositoryAccess::None;
@@ -402,6 +424,7 @@ fn probe_access(slug: &RepositorySlug, identity: &GhIdentity) -> RepositoryAcces
     }
 }
 
+#[cfg(feature = "agent-host")]
 #[cfg(test)]
 mod tests {
     use super::*;

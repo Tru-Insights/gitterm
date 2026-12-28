@@ -4,7 +4,9 @@ use crate::{
     merge_plan::PrKey,
     prs::{self, Fetched, PrSnapshot, WatchFile, WatchedPr},
 };
-use std::{collections::BTreeMap, path::Path, time::Duration};
+#[cfg(feature = "agent-host")]
+use std::path::Path;
+use std::{collections::BTreeMap, time::Duration};
 
 /// The boundary tests replace. A credential is resolved once and used for both
 /// the fresh read and the write, rather than consulting a mutable active login.
@@ -82,7 +84,9 @@ pub trait Github {
     ) -> Result<String, String>;
 }
 
+#[cfg(feature = "agent-host")]
 pub struct Gh(pub tokio::runtime::Runtime);
+#[cfg(feature = "agent-host")]
 impl Gh {
     pub fn new() -> Result<Self, String> {
         tokio::runtime::Builder::new_current_thread()
@@ -92,6 +96,7 @@ impl Gh {
             .map_err(|e| format!("PR runtime: {e}"))
     }
 }
+#[cfg(feature = "agent-host")]
 impl Github for Gh {
     type Credential = String;
     fn poll(&mut self, request: prs::PollRequest) -> prs::PollOutcome {
@@ -250,6 +255,7 @@ impl Guard {
 
 /// Iced's due/interval/absorb/failure rules, with its exact WatchFile encoding.
 /// The host serializes calls and supplies open/parked workspace intervals.
+#[cfg(feature = "agent-host")]
 pub fn poll_and_save(
     watch: &mut WatchFile,
     wanted: impl IntoIterator<Item = (PrKey, Duration)>,

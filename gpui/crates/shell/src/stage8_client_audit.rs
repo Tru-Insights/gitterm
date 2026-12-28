@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: &str = "stage8-client";
 const NO_AGENT: &str = "stage8-no-agent";
 const OPEN_TASKS: &str = "stage8-no-agent-open-tasks";
+const SAFE_MODE: &str = "stage8-safe-mode";
 const FIXTURE_TEXT: &str = "Stage 8 audit";
 
 #[test]
@@ -15,11 +16,20 @@ fn client_process_and_file_audit() {
 #[test]
 fn client_starts_and_quits_without_an_agent() {
     run_audit(NO_AGENT);
+}
+
+#[test]
+fn preview_tasks_without_agent_is_read_only() {
     run_audit(OPEN_TASKS);
 }
 
+#[test]
+fn safe_mode_mount_without_agent_is_read_only() {
+    run_audit(SAFE_MODE);
+}
+
 pub(super) fn without_agent(scenario: &str) -> bool {
-    matches!(scenario, NO_AGENT | OPEN_TASKS)
+    matches!(scenario, NO_AGENT | OPEN_TASKS | SAFE_MODE)
 }
 
 pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
@@ -28,6 +38,7 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
     cx.background_executor.allow_parking();
     trace_toggle(true);
     let marker = roots.gpui.join("startup-launch");
+    let safe = scenario == SAFE_MODE;
     let shutdown = cx.update(|cx| {
         gpui_kit::init(cx);
         open_shell(
@@ -36,7 +47,7 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
             false,
             Instant::now(),
             (
-                safe_mode::SafeMode::default(),
+                safe_mode::SafeMode(safe),
                 safe_mode::LaunchMarker::begin(marker.clone()).unwrap(),
             ),
             |_| {},
@@ -46,12 +57,13 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
     });
     cx.run_until_parked();
     assert!(marker.exists());
+    assert_eq!(cx.read(safe_mode::active), safe);
     let shell = cx.update(|cx| {
         let [window] = cx.windows().try_into().expect("one Preview window");
         let window = window.downcast::<Root>().expect("Preview shell mounted");
         window
-            .update(cx, |root, _, _| {
-                root.view().clone().downcast::<Shell>().unwrap()
+            .update(cx, |root, _, cx| {
+                crate::dictation::shell_from_root(root.view(), cx)
             })
             .unwrap()
     });
@@ -67,7 +79,7 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
     if scenario == OPEN_TASKS {
         phase("explicit Preview Tasks");
         cx.update(|cx| shell.update(cx, |shell, cx| shell.show_task_rail(cx)));
-        wait_for("tracer refusal of compatibility child", || {
+        wait_for("the read-only Preview Tasks notice", || {
             cx.run_until_parked();
             cx.read(|cx| {
                 cx.global::<crate::task_host::GpuiTaskHost>()
@@ -75,7 +87,7 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
                     .read(cx)
                     .notice
                     .as_deref()
-                    .is_some_and(|notice| notice.starts_with("Preview tasks:"))
+                    == Some(crate::preview_launch::NEEDS_AGENT)
             })
         });
     }
@@ -88,31 +100,17 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
 }
 
 pub(super) fn assert_cold_start(roots: &Roots, stderr: &str, scenario: &str) {
-    let (startup, explicit) = stderr
-        .split_once("stage4-phase\texplicit Preview Tasks\n")
-        .map_or((stderr, None), |(startup, explicit)| {
-            (startup, Some(explicit))
-        });
-    assert_eq!(explicit.is_some(), scenario == OPEN_TASKS);
-    if let Some(effect) = startup
+    assert_eq!(
+        stderr.contains("stage4-phase\texplicit Preview Tasks\n"),
+        scenario == OPEN_TASKS
+    );
+    let mut unexpected: Vec<_> = stderr
         .lines()
-        .find(|line| line.starts_with("stage4-effect\t"))
-    {
-        panic!("unexpected Preview startup process or listener: {effect}\n{stderr}");
-    }
-    if let Some(explicit) = explicit {
-        assert_eq!(
-            explicit
-                .lines()
-                .filter(|line| line.starts_with("stage4-effect\tspawn\t"))
-                .count(),
-            1,
-            "{stderr}"
-        );
-    }
+        .filter(|line| line.starts_with("stage4-effect\t"))
+        .collect();
     let mut marker_opened = false;
     let mut marker_cleared = false;
-    for line in if explicit.is_some() { startup } else { stderr }.lines() {
+    for line in stderr.lines() {
         let Some(event) = line.strip_prefix("stage8-file\t") else {
             continue;
         };
@@ -123,26 +121,16 @@ pub(super) fn assert_cold_start(roots: &Roots, stderr: &str, scenario: &str) {
             marker_cleared |= operation == "unlink";
             continue;
         }
-        let permitted_lease = path
-            .strip_prefix(&roots.gpui)
-            .ok()
-            .and_then(Path::to_str)
-            .is_some_and(|name| {
-                matches!(
-                    (operation, name),
-                    (
-                        "open",
-                        ".task-host.lock" | ".stage4-v-client.lock" | ".writer" | "gpui.stderr.log"
-                    ) | ("mkdir", "")
-                )
-            });
-        assert!(
-            permitted_lease,
-            "unexpected Preview startup file: {line}\n{stderr}"
-        );
+        if operation != "open" || path != roots.gpui.join("gpui.stderr.log") {
+            unexpected.push(line);
+        }
     }
-    assert!(marker_opened);
-    assert!(explicit.is_some() || marker_cleared);
+    assert!(marker_opened && marker_cleared);
+    assert!(
+        unexpected.is_empty(),
+        "unexpected Preview client effects:\n{}",
+        unexpected.join("\n")
+    );
 }
 
 #[cfg(test)]
@@ -188,7 +176,12 @@ fn trace_toggle(enabled: bool) {
     toggle();
 }
 
-pub(super) fn exercise(roots: &Roots, vault: &MemoryVault, root: &Path) {
+pub(super) fn exercise(
+    roots: &Roots,
+    vault: &MemoryVault,
+    root: &Path,
+    fixture: crate::chat::agent_fixture::AgentFixture,
+) {
     use crate::content::{actions, client};
     use crate::local_agent::lifecycle::{self, HealthHub};
 
@@ -216,7 +209,7 @@ pub(super) fn exercise(roots: &Roots, vault: &MemoryVault, root: &Path) {
     let relative = Path::new("guide.txt");
     let shell = window
         .update(&mut cx, |root, window, cx| {
-            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             shell.update(cx, |shell, cx| {
                 let workspace = shell.active_workspace(cx).expect("fixture workspace");
                 shell.open_file_viewer(
@@ -251,6 +244,11 @@ pub(super) fn exercise(roots: &Roots, vault: &MemoryVault, root: &Path) {
                     cx,
                 );
                 shell.toggle_log_mirroring(cx);
+                shell.open_find_sidebar(window, cx);
+                assert_eq!(
+                    shell.active(cx).store.regions.sidebar_mode,
+                    SidebarMode::Find
+                );
             });
         })
         .unwrap();
@@ -296,6 +294,48 @@ pub(super) fn exercise(roots: &Roots, vault: &MemoryVault, root: &Path) {
         ),
         "{refusal}"
     );
+    phase("enabled: new chat and terminal");
+    window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.new_claude_chat(None, window, cx));
+        })
+        .unwrap();
+    wait_for("new chat pane", || {
+        cx.run_until_parked();
+        cx.read(|cx| shell.read(cx).active_chat_pane(cx).is_some())
+    });
+    let previous = cx.read(|cx| shell.read(cx).active(cx).sessions.len());
+    window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.new_terminal(window, cx));
+        })
+        .unwrap();
+    wait_for("new terminal tab", || {
+        cx.run_until_parked();
+        cx.read(|cx| shell.read(cx).active(cx).sessions.len() > previous)
+    });
+
+    phase("agent stopped: content action gates");
+    drop(fixture);
+    let health = cx.update(|cx| {
+        let health = lifecycle::HealthFixture::install(&runtime, cx);
+        health.stopped(cx);
+        health
+    });
+    let urls = actions::OPENED.lock().unwrap().len();
+    window
+        .update(&mut cx, |_, window, cx| {
+            assert!(lifecycle::action_reason(cx).is_some());
+            assert!(client::prepare_image_connection(cx).is_err());
+            shell.update(cx, |shell, cx| {
+                shell.open_viewer_in_browser(roots.checkout.clone(), relative.into(), cx);
+                shell.open_editor(actions::OpenEditor::configured(path, None), window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(actions::OPENED.lock().unwrap().len(), urls);
+    drop(health);
     drop(shell);
     quit(cx);
     assert!(!roots.gpui.join("startup-launch").exists());
@@ -347,34 +387,11 @@ fn allowed_client_file(roots: &Roots, operation: &str, path: &Path) -> bool {
     let Some(name) = relative.to_str() else {
         return false;
     };
-    if let Some((scratch, suffix)) = name
-        .strip_prefix("task-agent-")
-        .map(|name| name.split_once('/').unwrap_or((name, "")))
-        && scratch.len() == 6
-        && scratch.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    {
-        return matches!(
-            (operation, suffix),
-            ("mkdir" | "rmdir", "" | "desktop") | ("open" | "unlink", "desktop/tasks.json")
-        );
-    }
     match operation {
         "mkdir" => name.is_empty(),
-        "open" => {
-            matches!(
-                name,
-                "gpui.stderr.log"
-                    | ".stage4-n-client.lock"
-                    | ".stage4-v-client.lock"
-                    | ".task-host.lock"
-                    | ".writer"
-            ) || is_publication_temp(name)
-        }
+        "open" => name == "gpui.stderr.log" || is_publication_temp(name),
         "rename-from" => is_publication_temp(name) || name == "gpui.stderr.log",
-        "rename-to" => matches!(
-            name,
-            "live-source.json" | "presentation-outbox.json" | "gpui.stderr.log.1"
-        ),
+        "rename-to" => matches!(name, "presentation-outbox.json" | "gpui.stderr.log.1"),
         "unlink" => {
             matches!(name, "presentation-outbox.json" | "gpui.stderr.log.1")
                 || is_publication_temp(name)
@@ -387,12 +404,6 @@ fn is_publication_temp(name: &str) -> bool {
     let Some(name) = name.strip_suffix(".tmp") else {
         return false;
     };
-    if let Some(id) = name.strip_prefix(".presentation-outbox.json.") {
-        return id.len() == 36 && uuid::Uuid::parse_str(id).is_ok();
-    }
-    name.strip_prefix(".live-source.json.")
-        .and_then(|suffix| suffix.split_once('.'))
-        .is_some_and(|(pid, id)| {
-            pid.parse::<u32>().is_ok() && id.len() == 32 && uuid::Uuid::parse_str(id).is_ok()
-        })
+    name.strip_prefix(".presentation-outbox.json.")
+        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
 }

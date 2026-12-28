@@ -667,19 +667,6 @@ async fn hard_link_inside_root_served() {
         fixture.read_bytes("workspace", "link").await,
         b"fixture linked bytes"
     );
-    assert_eq!(
-        bytes(
-            fixture
-                .chunks(Request::new(legacy_read(&fixture.workspace, &inside)))
-                .await
-                .unwrap()
-        ),
-        b"fixture linked bytes"
-    );
-    assert!(fixture
-        .chunks(Request::new(legacy_read(&fixture.workspace, &outside)))
-        .await
-        .is_err());
     assert!(fixture
         .chunks(stage8(Fixture::read("workspace", "original")))
         .await
@@ -705,7 +692,7 @@ fn list_dir_from_descriptor() {
     let opened = root.open_path(inside.clone(), Kind::Directory).unwrap();
     fs::rename(&inside, root_path.join("saved")).unwrap();
     symlink(&outside, &inside).unwrap();
-    let listing = list_open_dir(WORKSPACE.into(), &root.path, opened, true, false, true).unwrap();
+    let listing = list_open_dir(WORKSPACE.into(), &root.path, opened, true, false).unwrap();
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].name, "inside-repo");
     assert!(listing.entries[0].is_git_repo);
@@ -741,33 +728,9 @@ async fn root_case_and_tmp_aliases() {
                 .len(),
             2
         );
-        assert_eq!(
-            bytes(
-                fixture
-                    .chunks(Request::new(legacy_read(&alias, &data)))
-                    .await
-                    .unwrap()
-            ),
-            b"fixture"
-        );
-        assert_eq!(
-            fixture
-                .service
-                .list_dir(Request::new(legacy_list(&alias, &fixture.workspace)))
-                .await
-                .unwrap()
-                .into_inner()
-                .entries
-                .len(),
-            2
-        );
         for escape in ["../outside/outside.md", "escaped"] {
             assert!(fixture
                 .chunks(stage8(Fixture::read("workspace", escape)))
-                .await
-                .is_err());
-            assert!(fixture
-                .chunks(Request::new(legacy_read(&alias, &alias.join(escape))))
                 .await
                 .is_err());
         }
@@ -817,8 +780,9 @@ async fn workspace_lists_symlinked_directories_and_streams_large_images() {
         .iter()
         .all(|chunk| !chunk.truncated && chunk.data.len() <= READ_FILE_CHUNK_BYTES));
     assert_eq!(bytes(chunks).len() as u64, size);
+    fs::rename(&photo, fixture.workspace.join("data.bin")).unwrap();
     let chunks = fixture
-        .chunks(Request::new(legacy_read(&fixture.workspace, &photo)))
+        .chunks(stage8(Fixture::read("workspace", "data.bin")))
         .await
         .unwrap();
     assert!(chunks.iter().all(|chunk| chunk.truncated));
@@ -870,46 +834,56 @@ fn special_files_refused_without_blocking() {
 }
 
 #[tokio::test]
-async fn legacy_read_refused_for_stage8_callers() {
+async fn legacy_read_shapes_refused_for_every_caller() {
     let fixture = Fixture::new().await;
     let file = fixture.workspace.join("note.md");
     fs::write(&file, "fixture").unwrap();
-    fs::create_dir(fixture.workspace.join("folder")).unwrap();
     let read = legacy_read(&fixture.workspace, &file);
     let list = legacy_list(&fixture.workspace, &fixture.workspace);
-    let mut picker = list.clone();
-    picker.workspace_id = PICKER_WORKSPACE.into();
-    let refusal = fixture.chunks(stage8(read.clone())).await.unwrap_err();
-    assert_eq!(refusal.code(), Code::FailedPrecondition);
-    assert_eq!(refusal.message(), "use_workspace_shape");
-    let refusal = fixture
-        .service
-        .list_dir(stage8(list.clone()))
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let server = tokio::spawn(serve_bound(
+        fixture.service.clone(),
+        Arc::new(SHARED.into()),
+        Arc::new(OWNER.into()),
+        tcp,
+    ));
+    let mut client = GitTermAgentClient::connect(format!("http://{addr}"))
         .await
-        .unwrap_err();
-    assert_eq!(refusal.message(), "use_workspace_shape");
-    let listing = fixture
-        .service
-        .list_dir(stage8(picker.clone()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(listing.entries.len(), 1);
-    assert_eq!(listing.entries[0].name, "folder");
-    assert_eq!(
-        bytes(fixture.chunks(Request::new(read)).await.unwrap()),
-        b"fixture"
-    );
-    for request in [list, picker] {
-        let before = fixture
-            .service
-            .list_dir(Request::new(request))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(before.entries.len(), 2);
-        assert_eq!(before.entries[1].name, "note.md");
+        .unwrap();
+    for (token, marked) in [
+        (OWNER, false),
+        (OWNER, true),
+        (SHARED, false),
+        (SHARED, true),
+    ] {
+        fn request<T>(input: T, token: &str, marked: bool) -> Request<T> {
+            let mut request = if marked {
+                stage8(input)
+            } else {
+                Request::new(input)
+            };
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            request
+        }
+        for status in [
+            client
+                .read_file(request(read.clone(), token, marked))
+                .await
+                .err()
+                .unwrap(),
+            client
+                .list_dir(request(list.clone(), token, marked))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            assert_eq!(status.message(), "use_workspace_shape");
+        }
     }
+    server.abort();
 }
 
 #[tokio::test]
@@ -997,42 +971,9 @@ async fn read_stream_bounded_and_cancellable() {
 }
 
 #[tokio::test]
-async fn legacy_shapes_unchanged() {
+async fn workspace_reads_search_only_directories_and_refuses_private_paths() {
     let fixture = Fixture::new().await;
     let root = fixture.workspace.canonicalize().unwrap();
-    let file = root.join("note.md");
-    fs::write(&file, b"fixture").unwrap();
-    let chunks = fixture
-        .chunks(Request::new(legacy_read(&root, &file)))
-        .await
-        .unwrap();
-    assert_eq!(
-        chunks,
-        [ReadFileChunk {
-            data: b"fixture".to_vec(),
-            total_size: 7,
-            ..Default::default()
-        }]
-    );
-    let listing = fixture
-        .service
-        .list_dir(Request::new(legacy_list(&root, &root)))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        listing,
-        ListDirResponse {
-            workspace_id: "fixture-legacy".into(),
-            root: root.to_str().unwrap().into(),
-            current_dir: root.to_str().unwrap().into(),
-            entries: vec![DirEntry {
-                name: "note.md".into(),
-                path: file.to_str().unwrap().into(),
-                ..Default::default()
-            }],
-        }
-    );
     use std::os::unix::fs::PermissionsExt;
     let search_only = root.join("search");
     fs::create_dir(&search_only).unwrap();
@@ -1040,7 +981,7 @@ async fn legacy_shapes_unchanged() {
     fs::write(&searched, b"search fixture").unwrap();
     fs::set_permissions(&search_only, fs::Permissions::from_mode(0o100)).unwrap();
     let chunks = fixture
-        .chunks(Request::new(legacy_read(&root, &searched)))
+        .chunks(stage8(Fixture::read("workspace", "search/note")))
         .await;
     fs::set_permissions(&search_only, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(bytes(chunks.unwrap()), b"search fixture");
@@ -1053,14 +994,6 @@ async fn legacy_shapes_unchanged() {
     symlink(secret, &alias).unwrap();
     assert_eq!(
         fixture
-            .chunks(Request::new(legacy_read(&root, &alias)))
-            .await
-            .unwrap_err()
-            .code(),
-        Code::PermissionDenied,
-    );
-    assert_eq!(
-        fixture
             .chunks(stage8(Fixture::read("workspace", "secret-alias")))
             .await
             .unwrap_err()
@@ -1070,33 +1003,7 @@ async fn legacy_shapes_unchanged() {
 }
 
 #[tokio::test]
-async fn legacy_missing_workspace_reports_workspace_required_for_both_rpcs() {
-    let fixture = Fixture::new().await;
-    let missing = fixture.workspace.join("removed-folder");
-    let mut list = legacy_list(&missing, &missing);
-    let mut read = legacy_read(&missing, &missing.join("note.md"));
-    let workspace = missing.to_str().unwrap();
-    list.workspace_id = workspace.into();
-    read.workspace_id = workspace.into();
-    for status in [
-        fixture
-            .service
-            .list_dir(catalog_capable(list))
-            .await
-            .unwrap_err(),
-        fixture.chunks(catalog_capable(read)).await.unwrap_err(),
-    ] {
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert_eq!(status.message(), "This folder needs a workspace on fixture");
-        assert_eq!(
-            status.details(),
-            gitterm_core::remote::protocol::WORKSPACE_REQUIRED
-        );
-    }
-}
-
-#[tokio::test]
-async fn legacy_read_socket_and_list_unreadable_directory_keep_their_statuses() {
+async fn workspace_read_socket_and_list_unreadable_directory_keep_their_statuses() {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
     let fixture = Fixture::new().await;
@@ -1104,7 +1011,7 @@ async fn legacy_read_socket_and_list_unreadable_directory_keep_their_statuses() 
     let _listener = UnixListener::bind(&socket).unwrap();
     assert_eq!(
         fixture
-            .chunks(Request::new(legacy_read(&fixture.workspace, &socket)))
+            .chunks(stage8(Fixture::read("workspace", "socket")))
             .await
             .unwrap_err()
             .code(),
@@ -1115,7 +1022,7 @@ async fn legacy_read_socket_and_list_unreadable_directory_keep_their_statuses() 
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o100)).unwrap();
     let result = fixture
         .service
-        .list_dir(Request::new(legacy_list(&fixture.workspace, &unreadable)))
+        .list_dir(stage8(Fixture::list("workspace", "unreadable")))
         .await;
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(result.unwrap_err().code(), Code::NotFound);

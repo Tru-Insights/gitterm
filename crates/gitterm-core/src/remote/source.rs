@@ -143,6 +143,7 @@ impl<H: SourceHost> WorkspaceSource<H> {
 
     /// Collect git status at this source's root. Errors carry user-facing
     /// context (endpoint/root), never a silent empty status.
+    #[cfg(feature = "agent-host")]
     pub async fn git_status(&self) -> Result<SourceGitStatus, String> {
         match self {
             WorkspaceSource::Local { root } => {
@@ -417,6 +418,7 @@ pub fn remote_parent_within_root(current_dir: &str, root: &str) -> Option<String
     Some(parent.to_string())
 }
 
+#[cfg(feature = "agent-host")]
 fn source_git_file(status: crate::status::GitFileStatus) -> SourceGitFile {
     SourceGitFile {
         path: status.path,

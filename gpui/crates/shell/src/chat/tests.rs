@@ -814,7 +814,7 @@ assert not sys.stdin.read()
 #[test]
 fn preview_history_roundtrips_in_guarded_catalog_and_invalid_metadata_preserves_file() {
     let (dir, preview) = fixture();
-    let writer = Arc::new(crate::preview::Writer::new(preview.claim_writer().unwrap()));
+    let writer = Arc::new(crate::preview::Writer::new(preview.clone()));
     let mut store = crate::workspace_config::WorkspaceStore::guarded(writer.clone());
     let chat = SavedChat {
         uid: "synthetic-created".into(),
@@ -1001,11 +1001,9 @@ Path('reaped-marker').write_text('finished')
         "lease must survive pane close"
     );
     let marker = cwd.join("reaped-marker");
-    let root = preview.root().to_path_buf();
     app.update(|app| {
         app.on_app_quit(move |app| {
             let marker = marker.clone();
-            let root = root.clone();
             app.global::<crate::lifetime::Barrier>().register(
                 "verify-chat-completion",
                 move || {
@@ -1017,10 +1015,6 @@ Path('reaped-marker').write_text('finished')
                     assert!(
                         output.stdout.is_empty(),
                         "fake child still exists after quit drain"
-                    );
-                    assert!(
-                        gitterm_core::state_lock::StateLock::acquire(&root).is_err(),
-                        "lock released before completion"
                     );
                     Ok(())
                 },
@@ -1039,7 +1033,12 @@ Path('reaped-marker').write_text('finished')
         !preview.root().join(".gpui-shutdown-pending").exists(),
         "quit completion failed"
     );
-    gitterm_core::state_lock::StateLock::acquire(preview.root()).unwrap();
+    assert!(
+        !preview
+            .root()
+            .join(gitterm_core::state_lock::LOCK_FILE)
+            .exists()
+    );
 }
 
 #[gpui::test]

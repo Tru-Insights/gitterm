@@ -92,6 +92,158 @@ message AgentActivity {
   uint64 delegations_open = 5;
   uint64 terminals = 6;
   uint64 preview_agents = 7;
+  uint64 dictations = 8;
+}
+
+// Audio and transcript text travel only on the authenticated local-owner listener.
+service Dictation {
+  rpc Status(DictationStatusRequest) returns (DictationStatus);
+  rpc WatchStatus(DictationStatusRequest) returns (stream DictationStatus);
+  rpc Dictate(stream DictationClientMessage) returns (stream DictationServerMessage);
+  rpc InstallModel(InstallModelRequest) returns (DictationModel);
+  rpc CancelInstall(CancelInstallRequest) returns (CancelInstallResponse);
+}
+
+message DictationStatusRequest {}
+
+message InstallModelRequest {
+  string request_id = 1;
+}
+
+message CancelInstallRequest {
+  string request_id = 1;
+}
+
+message CancelInstallResponse {}
+
+enum DictationState {
+  DICTATION_STATE_UNSPECIFIED = 0;
+  DICTATION_STATE_READY = 1;
+  DICTATION_STATE_ACTIVE = 2;
+  DICTATION_STATE_DISABLED = 3;
+  DICTATION_STATE_MODEL_MISSING = 4;
+  DICTATION_STATE_MODEL_INCOMPATIBLE = 5;
+  DICTATION_STATE_PREPARING = 6;
+}
+
+enum DictationEncoding {
+  DICTATION_ENCODING_UNSPECIFIED = 0;
+  DICTATION_ENCODING_F32_LE = 1;
+}
+
+message DictationLimits {
+  uint32 sample_rate = 1;
+  uint32 channels = 2;
+  DictationEncoding encoding = 3;
+  uint32 max_frame_bytes = 4;
+  uint32 max_duration_ms = 5;
+}
+
+message DictationModel {
+  string file_name = 1;
+  string sha256 = 2;
+  uint64 bytes = 3;
+}
+
+message DictationInstallProgress {
+  uint64 received = 1;
+  uint64 total = 2;
+  string request_id = 3;
+  bool finishing = 4;
+}
+
+message DictationStatus {
+  uint64 revision = 1;
+  DictationState state = 2;
+  string detail = 3;
+  DictationModel model = 4;
+  DictationLimits limits = 5;
+  DictationInstallProgress install = 6;
+  // Nonzero when an explicit click can start an installation.
+  uint64 install_bytes = 7;
+  string install_error = 8;
+}
+
+message DictationStart {
+  string capture_id = 1;
+  DictationEncoding encoding = 2;
+  uint32 sample_rate = 3;
+  uint32 channels = 4;
+  string language = 5;
+}
+
+message DictationStarted {}
+
+message DictationAudio {
+  uint64 seq = 1; // First frame is zero.
+  bytes data = 2;
+}
+
+message DictationFinish {
+  uint64 samples = 1;
+}
+
+message DictationCancel {}
+
+message DictationClientMessage {
+  oneof event {
+    DictationStart start = 1;
+    DictationStarted started = 2;
+    DictationAudio audio = 3;
+    DictationFinish finish = 4;
+    DictationCancel cancel = 5;
+  }
+}
+
+message DictationAccepted {
+  string capture_id = 1;
+  DictationLimits limits = 2;
+}
+
+enum DictationPhase {
+  DICTATION_PHASE_UNSPECIFIED = 0;
+  DICTATION_PHASE_RECEIVING = 1;
+  DICTATION_PHASE_TRANSCRIBING = 2;
+}
+
+message DictationProgress {
+  DictationPhase phase = 1;
+  uint32 received_ms = 2;
+  uint32 percent = 3;
+}
+
+message DictationResult {
+  string capture_id = 1;
+  string text = 2;
+}
+
+enum DictationFailureCode {
+  DICTATION_FAILURE_CODE_UNSPECIFIED = 0;
+  DICTATION_FAILURE_CODE_DISABLED = 1;
+  DICTATION_FAILURE_CODE_MODEL_MISSING = 2;
+  DICTATION_FAILURE_CODE_MODEL_INCOMPATIBLE = 3;
+  DICTATION_FAILURE_CODE_PREPARING = 4;
+  DICTATION_FAILURE_CODE_ALREADY_ACTIVE = 5;
+  DICTATION_FAILURE_CODE_MIC_TIMEOUT = 6;
+  DICTATION_FAILURE_CODE_INVALID_AUDIO = 7;
+  DICTATION_FAILURE_CODE_TOO_LONG = 8;
+  DICTATION_FAILURE_CODE_STALLED = 9;
+  DICTATION_FAILURE_CODE_INFERENCE_FAILED = 10;
+  DICTATION_FAILURE_CODE_UPDATE = 11;
+}
+
+message DictationFailed {
+  DictationFailureCode code = 1;
+  string message = 2;
+}
+
+message DictationServerMessage {
+  oneof event {
+    DictationAccepted accepted = 1;
+    DictationProgress progress = 2;
+    DictationResult result = 3;
+    DictationFailed failed = 4;
+  }
 }
 
 // Only served on the mutually authenticated local-owner listener.
@@ -1023,6 +1175,7 @@ message TaskHostEvent {
     ChatClosed chat_closed = 8;
     string task_recovery_notice = 9;
     string task_host_error_changed = 10;
+    uint64 browser_revision = 11;
   }
 }
 // Retired agent-to-client credential event. Keep its wire tag for older agents.

@@ -174,6 +174,7 @@ pub(crate) const LOCAL_AGENT_ID: &str = "gitterm-v6-local-agent";
 
 /// Read only the agent's own configuration. Never send its token to a saved
 /// remote, hostname, wildcard, or non-loopback address.
+#[cfg(test)]
 pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
     agent_from_config_dir(&home.join(".config/gitterm-v6-agent"))
 }
@@ -615,11 +616,11 @@ fn watch_agent_tasks(
 
 pub(super) const AGENT_ROOT_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 
-fn system_agent() -> Result<RemoteAgentConfig, String> {
+pub(crate) fn system_agent() -> Result<RemoteAgentConfig, String> {
     agent_from_config_dir(&system_agent_root()?)
 }
 
-fn system_agent_root() -> Result<std::path::PathBuf, String> {
+pub(crate) fn system_agent_root() -> Result<std::path::PathBuf, String> {
     use gitterm_core::{config_paths, state_lock};
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
     let desktop = config_paths::desktop_config_dir().map_err(|e| e.to_string())?;
@@ -742,7 +743,9 @@ fn connect_agent(
             runtime.block_on(async move {
                 let connected = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    gitterm_core::remote::task_host_link::connect(&backend, hello),
+                    gitterm_core::remote::task_host_link::connect_with_browser_updates(
+                        &backend, hello, true,
+                    ),
                 )
                 .await;
                 match connected {

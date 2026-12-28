@@ -31,6 +31,7 @@ pub struct FileState<T> {
     pub error: Option<String>,
     // Opaque settings fields newer desktops understand. They are part of the
     // persisted document, including across a failed save and retry.
+    #[cfg(any(feature = "agent-host", test))]
     unknown: serde_json::Map<String, serde_json::Value>,
     baseline: Option<T>,
 }
@@ -420,17 +421,18 @@ impl StoreState {
 
     fn commit_workspaces<T>(
         &mut self,
-        root: &Path,
-        notices: Option<&UnboundedSender<String>>,
+        _root: &Path,
+        _notices: Option<&UnboundedSender<String>>,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String>,
         host_tabs: bool,
         claims: WorkClaims<T>,
     ) -> Result<Option<T>, String> {
+        #[cfg(any(feature = "agent-host", test))]
         if self.catalog.is_none() {
             return commit_workspace_edit(
                 &mut self.snapshot.workspaces,
-                &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
-                notices,
+                &_root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
+                _notices,
                 edit,
             );
         }
@@ -569,6 +571,7 @@ fn acknowledged(file: WorkspacesFile) -> FileState<WorkspacesFile> {
         loaded: LoadState::Valid(file),
         dirty: false,
         error: None,
+        #[cfg(any(feature = "agent-host", test))]
         unknown: Default::default(),
     }
 }
@@ -641,10 +644,12 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct DesktopStore(Arc<Inner>);
 impl DesktopStore {
+    #[cfg(any(feature = "agent-host", test))]
     pub fn open_desktop() -> Result<Self, String> {
         Self::open(crate::config_paths::desktop_config_dir().map_err(|e| e.to_string())?)
     }
 
+    #[cfg(any(feature = "agent-host", test))]
     pub fn open(root: &Path) -> Result<Self, String> {
         Self::with_lock(Arc::new(
             StateLock::acquire(root).map_err(|e| e.to_string())?,
@@ -653,18 +658,16 @@ impl DesktopStore {
 
     /// Share the app lifetime's existing root lock. A second store using the
     /// same lease is refused too; consumers must clone the existing store.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn with_lock(lock: Arc<StateLock>) -> Result<Self, String> {
         let root = lock.root().to_path_buf();
         let snapshot = Snapshot {
             workspaces: load(&root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE)),
             settings: load(&root.join("settings.json")),
         };
-        Self::start(lock, root, snapshot, None, false)
+        Self::start(root.clone(), Some(lock), root, snapshot, None, false)
     }
 
-    /// The app's presentation lease serializes its settings writer. The agent
-    /// owns workspace persistence under its separate catalog lease.
-    ///
     /// With `stage4` (handoffs D and P active) the desktop `settings.json`
     /// and `agent-guidelines.json` are historical: they are not read, and
     /// settings and guidelines edits are refused with
@@ -673,7 +676,7 @@ impl DesktopStore {
     /// remote views live in its `global` shard (decision I4–I6 (a)), not in
     /// the catalog or `remote-workspace-views.json`.
     pub fn with_workspace_catalog(
-        presentation: Arc<StateLock>,
+        presentation: &Path,
         source: &Path,
         backend: RemoteAgentBackend,
         initial: CatalogDocument,
@@ -682,26 +685,42 @@ impl DesktopStore {
         let root = crate::state_lock::resolve_root(source).map_err(|error| error.to_string())?;
         let host =
             crate::remote::catalog::decode_document(&initial).map_err(|error| error.to_string())?;
+        let presentation =
+            crate::state_lock::resolve_root(presentation).map_err(|error| error.to_string())?;
         let settings_held_by_agent = stage4.is_some();
+        #[cfg(any(feature = "agent-host", test))]
+        let lock = (!settings_held_by_agent)
+            .then(|| StateLock::acquire(&presentation).map(Arc::new))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        #[cfg(not(any(feature = "agent-host", test)))]
+        let lock = None;
         let views = match stage4 {
             Some(shard) => DeviceViews::open_shard(shard, &host)?,
-            None => DeviceViews::open(presentation.root())?,
+            #[cfg(any(feature = "agent-host", test))]
+            None => DeviceViews::open(&presentation)?,
+            #[cfg(not(any(feature = "agent-host", test)))]
+            None => return Err("Workspace catalog requires a device presentation shard".into()),
         };
         let workspaces = acknowledged(views.project(host, None));
+        let settings = FileState {
+            loaded: LoadState::Missing,
+            dirty: false,
+            error: None,
+            #[cfg(any(feature = "agent-host", test))]
+            unknown: serde_json::Map::new(),
+            baseline: None,
+        };
+        #[cfg(any(feature = "agent-host", test))]
         let settings = if settings_held_by_agent {
-            FileState {
-                loaded: LoadState::Missing,
-                dirty: false,
-                error: None,
-                unknown: serde_json::Map::new(),
-                baseline: None,
-            }
+            settings
         } else {
             load(&root.join("settings.json"))
         };
         let catalog = CatalogOwner::new(backend.clone(), initial)?;
         Self::start(
             presentation,
+            lock,
             root,
             Snapshot {
                 workspaces,
@@ -713,13 +732,14 @@ impl DesktopStore {
     }
 
     fn start(
-        lock: Arc<StateLock>,
+        owner_root: PathBuf,
+        lock: Option<Arc<StateLock>>,
         root: PathBuf,
         snapshot: Snapshot,
         catalog_state: Option<(CatalogOwner, DeviceViews, RemoteAgentBackend)>,
         settings_held_by_agent: bool,
     ) -> Result<Self, String> {
-        let claim = Claim::new(lock.identity())?;
+        let claim = Claim::new(owner_root)?;
         let catalog = catalog_state.is_some();
         let repo_keys = catalog.then(|| Arc::new(RepoKeys::new()));
         let published_workspaces = match (&snapshot.workspaces.loaded, &repo_keys) {
@@ -886,6 +906,7 @@ impl DesktopStore {
     }
 
     /// Shared routing owner writes through the same serialized V6 store.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn save_plan_limits(&self, file: crate::plan_limits::PlanLimitsFile) -> Receipt<()> {
         self.submit(move |_, root, _, _| {
             let path = crate::plan_limits::PlanLimitsFile::path_in(root);
@@ -917,6 +938,7 @@ impl DesktopStore {
 
     /// Seed startup UIDs on the writer. A failed save leaves the unseeded
     /// catalog available to the caller and dirty for the next save.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn seed_workspaces(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
@@ -957,6 +979,7 @@ impl DesktopStore {
 
     /// Local Work controls share the desktop writer queue. The PR owner holds
     /// its poll lock until this receipt completes, then reloads its projection.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn pr_control(
         &self,
         control: crate::work::pr_actions::LocalControl,
@@ -967,6 +990,7 @@ impl DesktopStore {
 
     /// Missing or damaged workspace files gain defaults through an explicit
     /// mutation. A file that could not be read remains refused.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn edit_workspaces(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
@@ -1156,29 +1180,30 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
         self.submit(move |state, root, notices, _| {
-            if state.catalog.is_some() {
-                state.commit_workspaces(
-                    root,
+            #[cfg(any(feature = "agent-host", test))]
+            if state.catalog.is_none() {
+                let (candidate, ()) = edit_workspace_candidate(&state.workspaces, edit)?;
+                state.workspaces.loaded = LoadState::Valid(candidate);
+                state.workspaces.dirty = true;
+                save_workspace_document(
+                    &mut state.workspaces,
+                    &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
                     notices,
-                    |file| edit(file).map(Some),
-                    true,
-                    WorkClaims::None,
                 )?;
                 let LoadState::Valid(committed) = &state.workspaces.loaded else {
-                    return Err("Workspace catalog is unavailable".into());
+                    unreachable!()
                 };
                 return Ok(committed.clone());
             }
-            let (candidate, ()) = edit_workspace_candidate(&state.workspaces, edit)?;
-            state.workspaces.loaded = LoadState::Valid(candidate.clone());
-            state.workspaces.dirty = true;
-            save_workspace_document(
-                &mut state.workspaces,
-                &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
+            state.commit_workspaces(
+                root,
                 notices,
+                |file| edit(file).map(Some),
+                true,
+                WorkClaims::None,
             )?;
             let LoadState::Valid(committed) = &state.workspaces.loaded else {
-                unreachable!()
+                return Err("Workspace catalog is unavailable".into());
             };
             Ok(committed.clone())
         })
@@ -1195,62 +1220,14 @@ impl DesktopStore {
             edit,
             Edit::GuidelinesEnabled(_) | Edit::GuidelinesRepo { .. }
         ) {
+            #[cfg(not(any(feature = "agent-host", test)))]
+            return self.submit(|_, _, _, _| Err(SETTINGS_HELD_BY_AGENT.into()));
+            #[cfg(any(feature = "agent-host", test))]
             return self.submit(move |state, root, _, _| {
                 if state.settings_held_by_agent {
                     return Err(SETTINGS_HELD_BY_AGENT.into());
                 }
-                let file = match &state.workspaces.loaded {
-                    LoadState::Valid(file) => file,
-                    LoadState::Refused(error) => return Err(error.clone()),
-                    LoadState::Missing => return Err("Workspace is no longer open".into()),
-                };
-                target.index(file)?;
-                let path = root.join(crate::guidelines::SETTINGS_FILE);
-                let previous = match std::fs::read(&path) {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        match std::fs::symlink_metadata(&path) {
-                            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
-                            _ => return Err(format!("cannot read {}: {error}", path.display())),
-                        }
-                    }
-                    Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-                };
-                let mut wire: serde_json::Value = match &previous {
-                    Some(bytes) => serde_json::from_slice(bytes)
-                        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?,
-                    None => serde_json::json!({}),
-                };
-                if !wire.is_object() {
-                    return Err(format!(
-                        "cannot parse {}: expected an object",
-                        path.display()
-                    ));
-                }
-                let mut settings: crate::guidelines::GuidelinesSettings =
-                    serde_json::from_value(wire.clone())
-                        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
-                match edit {
-                    Edit::GuidelinesEnabled(on) => settings.enabled = on,
-                    Edit::GuidelinesRepo { repo, enabled } => {
-                        settings.set_repo_off(&repo, !enabled)
-                    }
-                    _ => unreachable!(),
-                }
-                // Iced's two fields, keeping fields belonging to newer desktops.
-                wire["enabled"] = settings.enabled.into();
-                wire["off_repos"] =
-                    serde_json::to_value(settings.off_repos).map_err(|e| e.to_string())?;
-                if previous.as_ref().is_none_or(|bytes| {
-                    serde_json::from_slice::<serde_json::Value>(bytes)
-                        .ok()
-                        .as_ref()
-                        != Some(&wire)
-                }) {
-                    let bytes = serde_json::to_vec_pretty(&wire).map_err(|e| e.to_string())?;
-                    crate::atomic_file::write_atomically(&path, &bytes)?;
-                }
-                Ok(file.clone())
+                edit_local_guidelines(&state.workspaces, root, target, edit)
             });
         }
         let root = self.root().to_path_buf();
@@ -1290,6 +1267,7 @@ impl DesktopStore {
         })
     }
 
+    #[cfg(any(feature = "agent-host", test))]
     pub fn edit_settings(
         &self,
         edit: impl FnOnce(&mut DesktopSettings) + Send + 'static,
@@ -1309,6 +1287,7 @@ impl DesktopStore {
         })
     }
 
+    #[cfg(any(feature = "agent-host", test))]
     pub fn save_workspaces(&self) -> Receipt<()> {
         self.submit(|state, root, notices, _| {
             if state.catalog.is_some() {
@@ -1322,6 +1301,7 @@ impl DesktopStore {
         })
     }
 
+    #[cfg(any(feature = "agent-host", test))]
     pub fn save_settings(&self) -> Receipt<()> {
         self.submit(|state, root, _, _| {
             if state.settings_held_by_agent {
@@ -1332,6 +1312,11 @@ impl DesktopStore {
     }
 
     pub fn drain(&self) -> Receipt<()> {
+        #[cfg(not(any(feature = "agent-host", test)))]
+        {
+            self.submit(|state, _, _, _| state.refresh_catalog())
+        }
+        #[cfg(any(feature = "agent-host", test))]
         self.submit(|state, root, notices, _| {
             // Try both files even if one writer is blocked.
             let workspaces = if state.catalog.is_some() {
@@ -1363,6 +1348,64 @@ impl DesktopStore {
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
+fn edit_local_guidelines(
+    workspaces: &FileState<WorkspacesFile>,
+    root: &Path,
+    target: crate::workspace_config::WorkspaceTarget,
+    edit: crate::workspace_settings::Edit,
+) -> Result<WorkspacesFile, String> {
+    use crate::workspace_settings::Edit;
+    let file = match &workspaces.loaded {
+        LoadState::Valid(file) => file,
+        LoadState::Refused(error) => return Err(error.clone()),
+        LoadState::Missing => return Err("Workspace is no longer open".into()),
+    };
+    target.index(file)?;
+    let path = root.join(crate::guidelines::SETTINGS_FILE);
+    let previous = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
+                _ => return Err(format!("cannot read {}: {error}", path.display())),
+            }
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let mut wire: serde_json::Value = match &previous {
+        Some(bytes) => serde_json::from_slice(bytes)
+            .map_err(|error| format!("cannot parse {}: {error}", path.display()))?,
+        None => serde_json::json!({}),
+    };
+    if !wire.is_object() {
+        return Err(format!(
+            "cannot parse {}: expected an object",
+            path.display()
+        ));
+    }
+    let mut settings: crate::guidelines::GuidelinesSettings = serde_json::from_value(wire.clone())
+        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    match edit {
+        Edit::GuidelinesEnabled(on) => settings.enabled = on,
+        Edit::GuidelinesRepo { repo, enabled } => settings.set_repo_off(&repo, !enabled),
+        _ => unreachable!(),
+    }
+    // Iced's two fields, keeping fields belonging to newer desktops.
+    wire["enabled"] = settings.enabled.into();
+    wire["off_repos"] = serde_json::to_value(settings.off_repos).map_err(|e| e.to_string())?;
+    if previous.as_ref().is_none_or(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .as_ref()
+            != Some(&wire)
+    }) {
+        let bytes = serde_json::to_vec_pretty(&wire).map_err(|e| e.to_string())?;
+        crate::atomic_file::write_atomically(&path, &bytes)?;
+    }
+    Ok(file.clone())
+}
+
 fn edit_workspace_candidate<T>(
     state: &FileState<WorkspacesFile>,
     edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
@@ -1381,6 +1424,7 @@ fn edit_workspace_candidate<T>(
     Ok((candidate, result))
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn commit_workspace_edit<T>(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
@@ -1405,6 +1449,7 @@ fn commit_workspace_edit<T>(
         loaded: LoadState::Valid(candidate),
         dirty: true,
         error: None,
+        #[cfg(any(feature = "agent-host", test))]
         unknown: Default::default(),
         baseline: state.baseline.clone(),
     };
@@ -1414,6 +1459,7 @@ fn commit_workspace_edit<T>(
 }
 
 /// Retain newer fields while using Iced's exact known-field serialization.
+#[cfg(any(feature = "agent-host", test))]
 fn write_plan_limits(path: &Path, file: &crate::plan_limits::PlanLimitsFile) -> Result<(), String> {
     let mut original: serde_json::Value = match std::fs::read(path) {
         Ok(bytes) => {
@@ -1452,6 +1498,7 @@ fn write_plan_limits(path: &Path, file: &crate::plan_limits::PlanLimitsFile) -> 
     crate::atomic_file::write_atomically(path, &bytes)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn keep_unknown_fields(
     raw: &serde_json::Value,
     known: &serde_json::Value,
@@ -1492,19 +1539,19 @@ fn keep_unknown_fields(
     }
 }
 
-// StateLock excludes other processes. This registry excludes duplicate owners
-// sharing the same app lease, using filesystem identity rather than path spelling.
-fn claims() -> &'static Mutex<HashSet<(u64, u64)>> {
-    static CLAIMS: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+// The agent admits one GPUI per root. Within a process, consumers also share
+// a single store for the resolved presentation path.
+fn claims() -> &'static Mutex<HashSet<PathBuf>> {
+    static CLAIMS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     CLAIMS.get_or_init(Mutex::default)
 }
-struct Claim((u64, u64));
+struct Claim(PathBuf);
 impl Claim {
-    fn new(identity: (u64, u64)) -> Result<Self, String> {
-        if !claims().lock().unwrap().insert(identity) {
+    fn new(root: PathBuf) -> Result<Self, String> {
+        if !claims().lock().unwrap().insert(root.clone()) {
             return Err("desktop persistence owner already exists for this state root".into());
         }
-        Ok(Self(identity))
+        Ok(Self(root))
     }
 }
 impl Drop for Claim {
@@ -1522,29 +1569,37 @@ pub fn read_settings(root: &Path) -> LoadState<DesktopSettings> {
 }
 
 fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
+    #[cfg(any(feature = "agent-host", test))]
     let mut unknown = serde_json::Map::new();
     let mut damage = None;
     let loaded = match std::fs::read(path) {
-        Ok(bytes) => match decode_document::<T>(
-            &bytes,
-            path.file_name().is_some_and(|name| name == "settings.json"),
-        ) {
-            Ok((document, fields)) => {
+        Ok(bytes) => {
+            #[cfg(any(feature = "agent-host", test))]
+            let decoded = decode_document::<T>(
+                &bytes,
+                path.file_name().is_some_and(|name| name == "settings.json"),
+            )
+            .map(|(document, fields)| {
                 unknown = fields;
-                LoadState::Valid(document)
+                document
+            });
+            #[cfg(not(any(feature = "agent-host", test)))]
+            let decoded = serde_json::from_slice::<T>(&bytes);
+            match decoded {
+                Ok(document) => LoadState::Valid(document),
+                Err(error)
+                    if path.file_name().is_some_and(|name| {
+                        name == crate::workspace_document::LEGACY_WORKSPACES_FILE
+                    }) =>
+                {
+                    // Defer repair until an explicit edit has a replacement and holds
+                    // the document lock. Live activation can back up the original first.
+                    damage = Some(format!("parse {}: {error}", path.display()));
+                    LoadState::Missing
+                }
+                Err(error) => LoadState::Refused(format!("parse {}: {error}", path.display())),
             }
-            Err(error)
-                if path.file_name().is_some_and(|name| {
-                    name == crate::workspace_document::LEGACY_WORKSPACES_FILE
-                }) =>
-            {
-                // Defer repair until an explicit edit has a replacement and holds
-                // the document lock. Live activation can back up the original first.
-                damage = Some(format!("parse {}: {error}", path.display()));
-                LoadState::Missing
-            }
-            Err(error) => LoadState::Refused(format!("parse {}: {error}", path.display())),
-        },
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(path) {
                 Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
@@ -1568,12 +1623,14 @@ fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
         loaded,
         dirty: false,
         error,
+        #[cfg(any(feature = "agent-host", test))]
         unknown,
     }
 }
 
 // Preserve unknown settings without changing Iced's typed serialization for
 // documents that contain only the known schema.
+#[cfg(any(feature = "agent-host", test))]
 fn decode_document<T: DeserializeOwned + Serialize>(
     bytes: &[u8],
     preserve_unknown: bool,
@@ -1589,6 +1646,7 @@ fn decode_document<T: DeserializeOwned + Serialize>(
     };
     Ok((document, unknown))
 }
+#[cfg(any(feature = "agent-host", test))]
 fn unknown_fields(
     raw: &serde_json::Value,
     known: &serde_json::Value,
@@ -1611,6 +1669,7 @@ fn unknown_fields(
     }
     fields
 }
+#[cfg(any(feature = "agent-host", test))]
 fn merge_unknown(
     value: &mut serde_json::Value,
     unknown: &serde_json::Map<String, serde_json::Value>,
@@ -1628,6 +1687,7 @@ fn merge_unknown(
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn mutate<T: Default>(state: &mut FileState<T>, edit: impl FnOnce(&mut T)) -> Result<(), String> {
     if let LoadState::Refused(error) = &state.loaded {
         return Err(error.clone());
@@ -1643,6 +1703,7 @@ fn mutate<T: Default>(state: &mut FileState<T>, edit: impl FnOnce(&mut T)) -> Re
     Ok(())
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn save_workspace_document(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
@@ -1651,6 +1712,7 @@ fn save_workspace_document(
     save_workspace_document_with(state, path, false, notices).map_err(|error| error.to_string())
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn save_workspace_document_with(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
@@ -1696,6 +1758,7 @@ fn save_workspace_document_with(
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn save_settings(state: &mut FileState<DesktopSettings>, path: &Path) -> Result<(), String> {
     // Iced's writer keeps untouched keys' bytes; nested unknown fields under a
     // rewritten key are merged back so a newer build's settings survive.
@@ -1718,6 +1781,7 @@ fn save<T: Serialize>(state: &mut FileState<T>, path: &Path) -> Result<(), Strin
     })
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn save_with<T>(
     state: &mut FileState<T>,
     path: &Path,
@@ -1875,7 +1939,8 @@ mod tests {
         let target = crate::workspace_config::WorkspaceTarget::of(&workspaces.workspaces[0]);
         let lock = Arc::new(StateLock::acquire(&root).unwrap());
         let store = DesktopStore::start(
-            lock,
+            root.clone(),
+            Some(lock),
             root.clone(),
             Snapshot {
                 workspaces: FileState {

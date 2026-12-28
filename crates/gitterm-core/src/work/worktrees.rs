@@ -46,6 +46,7 @@ pub fn parse_worktree_porcelain(text: &str) -> Vec<WorktreeInfo> {
 /// Lists the worktrees of the repository containing `repo`, with each
 /// existing path canonicalized so matches survive symlinked roots.
 #[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeInfo>, String> {
     let output = crate::git_status::git_command()
         .args(["--no-optional-locks", "worktree", "list", "--porcelain"])

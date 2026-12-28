@@ -556,7 +556,13 @@ async fn forward_request(
     let (mut parts, body) = request.into_parts();
     let mut auth = http::Request::new(());
     std::mem::swap(auth.extensions_mut(), &mut parts.extensions);
-    for key in [metadata::DEVICE_METADATA, metadata::STORES_HEADER] {
+    for key in [
+        metadata::DEVICE_METADATA,
+        metadata::STORES_HEADER,
+        metadata::GPUI_INSTANCE,
+        metadata::GPUI_ROOT,
+        metadata::LOCAL_DESKTOP_PID,
+    ] {
         if let Some(value) = parts.headers.get(key) {
             auth.headers_mut().insert(key, value.clone());
         }

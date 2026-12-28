@@ -26,7 +26,7 @@ use super::store::{Group, GroupPatch, PatchError};
 use super::writer::{StoreWriter, WriterError};
 use crate::agentd::device_identity::DesktopIdentity;
 use crate::agentd::protocol::v6 as pb;
-use crate::agentd::state_handoff::HandoffError;
+use crate::agentd::state_handoff::{self, HandoffError};
 use crate::agentd::task_host::AgentTaskHost;
 use crate::agentd::workspace_catalog::{CatalogError, CatalogWriter};
 use gitterm_core::remote::catalog::Mutation;
@@ -646,7 +646,7 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
         let first = store.snapshot();
         let (send, receive) = tokio::sync::mpsc::channel(WATCH_BUFFER);
         tokio::spawn(async move {
-            let mut seen = first.revision;
+            let mut snapshot_revision = first.revision;
             let event = pb::HostSettingsEvent {
                 revision: first.revision,
                 event: Some(pb::host_settings_event::Event::Snapshot(snapshot_message(
@@ -659,14 +659,13 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
             loop {
                 let event = match events.recv().await {
                     Ok(group) => {
-                        let revision = store.snapshot().revision;
-                        if revision <= seen || !filter(&group.name) {
-                            seen = seen.max(revision);
+                        // Groups from one patch share a revision. Only a
+                        // snapshot supersedes all groups at that revision.
+                        if group.revision <= snapshot_revision || !filter(&group.name) {
                             continue;
                         }
-                        seen = revision;
                         pb::HostSettingsEvent {
-                            revision,
+                            revision: group.revision,
                             event: Some(pb::host_settings_event::Event::Delta(group_message(
                                 &group,
                             ))),
@@ -674,7 +673,7 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snapshot = store.snapshot();
-                        seen = snapshot.revision;
+                        snapshot_revision = snapshot.revision;
                         pb::HostSettingsEvent {
                             revision: snapshot.revision,
                             event: Some(pb::host_settings_event::Event::Reset(snapshot_message(
@@ -846,10 +845,15 @@ impl pb::device_presentation_server::DevicePresentation for DevicePresentationRp
 #[allow(clippy::result_large_err)]
 async fn check_gpui_digests(root: &Path, sent: &[pb::Stage4SourceFile]) -> Result<(), Status> {
     let root = root.to_path_buf();
-    let read = tokio::task::spawn_blocking(move || names::gpui_source_files(&root))
-        .await
-        .map_err(|error| Status::internal(format!("read the GPUI root: {error}")))?
-        .map_err(|error| Status::unavailable(format!("read the GPUI root: {error}")))?;
+    let read = tokio::task::spawn_blocking(move || {
+        let Some(fence) = super::host::gpui_fence(&root).map_err(handoff_status)? else {
+            return Ok(Vec::new());
+        };
+        names::gpui_source_files(fence.root())
+            .map_err(|error| Status::unavailable(format!("read the GPUI root: {error}")))
+    })
+    .await
+    .map_err(|error| Status::internal(format!("read the GPUI root: {error}")))??;
     let mut sent: Vec<names::GpuiSourceFile> = sent
         .iter()
         .map(|file| names::GpuiSourceFile {
@@ -890,11 +894,14 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
             if !path.is_absolute() {
                 return Err(Status::invalid_argument("gpui_root must be absolute"));
             }
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let canonical =
+                state_handoff::separate(&path, self.0.host.root()).map_err(handoff_status)?;
             let is_default = self.0.default_gpui_root.as_ref().is_some_and(|default| {
                 default.canonicalize().unwrap_or_else(|_| default.clone()) == canonical
             });
             if !request.confirmed && !self.0.host.floor().is_active(names::HANDOFF_PRESENTATION) {
+                let (source, _) = self.0.source()?;
+                state_handoff::separate(&canonical, &source.root).map_err(handoff_status)?;
                 check_gpui_digests(&canonical, &request.files).await?;
             }
             Some(GpuiRoot {

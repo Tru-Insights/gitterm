@@ -18,21 +18,16 @@ use tokio::sync::watch;
 
 use crate::local_agent::lifecycle::{HealthHub, OwnerTransport};
 
-pub(crate) const COMPATIBILITY: &str =
-    "Preview agent started by GitTerm Preview (this Mac has no up-to-date GitTerm agent)";
 pub(crate) const NEEDS_AGENT: &str = "Preview needs the GitTerm agent. Start it from GitTerm.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Status {
     supervised: usize,
-    compatibility: usize,
 }
 
 impl Status {
     pub(crate) fn message(self) -> &'static str {
-        if self.compatibility != 0 {
-            COMPATIBILITY
-        } else if self.supervised != 0 {
+        if self.supervised != 0 {
             "Preview agent running under the GitTerm agent"
         } else {
             "Preview agent stopped"
@@ -76,19 +71,14 @@ impl Launcher {
         self
     }
 
-    pub(crate) fn running(&self, supervised: bool) -> Running {
+    pub(crate) fn running(&self) -> Running {
         self.activity.send_if_modified(|status| {
             let previous = status.message();
-            *if supervised {
-                &mut status.supervised
-            } else {
-                &mut status.compatibility
-            } += 1;
+            status.supervised += 1;
             status.message() != previous
         });
         Running {
             activity: self.activity.clone(),
-            supervised,
         }
     }
 
@@ -156,18 +146,13 @@ impl Launcher {
 
 pub(crate) struct Running {
     activity: watch::Sender<Status>,
-    supervised: bool,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.activity.send_if_modified(|status| {
             let previous = status.message();
-            *if self.supervised {
-                &mut status.supervised
-            } else {
-                &mut status.compatibility
-            } -= 1;
+            status.supervised -= 1;
             status.message() != previous
         });
     }
@@ -190,14 +175,4 @@ fn bundle() -> Result<PathBuf> {
         "GitTerm Preview requires its app bundle"
     );
     Ok(package.to_owned())
-}
-
-#[cfg(not(test))]
-pub(crate) fn bundled_binary() -> Result<PathBuf> {
-    let binary = bundle()?.join("Contents/MacOS/gitterm-v6-agent");
-    ensure!(
-        binary.symlink_metadata()?.is_file(),
-        "Preview agent must be beside the GitTerm executable"
-    );
-    Ok(binary)
 }

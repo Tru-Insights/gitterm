@@ -478,7 +478,7 @@ fn big_fixture_with_remote(
     big_fixture_sized(cx, remote, 7)
 }
 
-fn big_fixture_sized(
+pub(super) fn big_fixture_sized(
     cx: &mut TestAppContext,
     remote: bool,
     workspaces: usize,
@@ -923,11 +923,15 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
             .active_workspace(cx)
             .map(|workspace| (workspace, 1)))
     );
+    #[cfg(feature = "stt")]
+    let dictation_idle = crate::dictation::idle_probe(&shell, cx);
     reset();
     for _ in 0..500 {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
+    #[cfg(feature = "stt")]
+    dictation_idle(cx);
     let pulse = snapshot();
     assert_eq!(
         requests.count(),

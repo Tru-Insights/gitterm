@@ -6,11 +6,14 @@
 //! the Review… popover starts from (`review_context`). No GitTerm runner or
 //! delegation record is involved.
 
+#[cfg(feature = "agent-host")]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "agent-host")]
 use crate::git_status::git_command;
+#[cfg(feature = "agent-host")]
 use crate::task_worktree::{infer_branch_base, resolve_base, resolve_repository};
 
 /// What the reviewer looks at. Serialized as the page sends it:
@@ -235,6 +238,7 @@ pub struct ReviewContext {
 /// The base branch from the repository's `agent-workflow.config.json`:
 /// `git.baseBranch` (agent kit 0.2+), else `git.defaultBaseBranch` (the
 /// earlier kit's key, still in repos that have not moved to the agent kit).
+#[cfg(feature = "agent-host")]
 fn workflow_default_base(top_level: &Path) -> Option<String> {
     let path = top_level.join("agent-workflow.config.json");
     let text = match std::fs::read_to_string(&path) {
@@ -262,6 +266,7 @@ fn workflow_default_base(top_level: &Path) -> Option<String> {
     }
 }
 
+#[cfg(feature = "agent-host")]
 fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = git_command()
         .args(args)
@@ -284,6 +289,7 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// `git.baseBranch` (or the older `git.defaultBaseBranch`), then the base GitTerm infers when adopting an
 /// existing branch (`infer_branch_base`). A candidate that does not resolve
 /// or names the current branch is skipped. Blocking: call off the UI thread.
+#[cfg(feature = "agent-host")]
 pub fn review_context(repo_path: &Path, task_base: Option<&str>) -> ReviewContext {
     let repository = match resolve_repository(repo_path) {
         Ok(r) => r,
@@ -346,6 +352,7 @@ pub fn review_context(repo_path: &Path, task_base: Option<&str>) -> ReviewContex
     }
 }
 
+#[cfg(feature = "agent-host")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,11 +3,16 @@
 set -euo pipefail
 die() { echo "verify-gpui-bundle: $*" >&2; exit 1; }
 ROLLBACK=false
+AGENT_OWNS_STT=false
 if [ "${1:-}" = --rollback ]; then
     ROLLBACK=true
     shift
 fi
-[ "$#" -eq 1 ] || die "Usage: $0 [--rollback] <GitTerm GPUI.app>"
+if [ "${1:-}" = --agent-owned-stt ]; then
+    AGENT_OWNS_STT=true
+    shift
+fi
+[ "$#" -eq 1 ] || die "Usage: $0 [--rollback|--agent-owned-stt] <GitTerm GPUI.app>"
 APP=$1
 PLIST="$APP/Contents/Info.plist"
 [ -f "$PLIST" ] || die "Missing Info.plist: $APP"
@@ -77,11 +82,33 @@ case "$ICON" in */*|.|..) die "Invalid icon name: $ICON" ;; esac
 case "$ICON" in *.icns) ;; *) ICON="$ICON.icns" ;; esac
 [ -s "$APP/Contents/Resources/$ICON" ] || die "Missing icon: $ICON"
 codesign --verify --deep --strict "$APP" || die "Invalid code signature: $APP"
-# Unstripped release builds expose whisper's C entry points. Stripped builds
-# cannot prove the feature from their symbol table; report that limit explicitly.
+# Installers use the signed bundle's ownership marker for format selection.
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentOwnsDictation' "$PLIST" 2>/dev/null)" = true ]; then
+    AGENT_OWNS_STT=true
+fi
 SYMBOLS=$(mktemp "${TMPDIR:-/tmp}/gitterm-gpui-symbols.XXXXXX")
 trap 'rm -f "$SYMBOLS"' EXIT
-if nm -arch arm64 -g "$BINARY" > "$SYMBOLS" 2>/dev/null && [ -s "$SYMBOLS" ]; then
+if [ "$AGENT_OWNS_STT" = true ]; then
+    VOICE='[[:space:]]_(whisper_init|whisper_full|ggml_init)'
+    nm -arch arm64 -a "$BINARY" > "$SYMBOLS" || die "Cannot inspect desktop symbols"
+    [ -s "$SYMBOLS" ] || die "No desktop symbols were inspected"
+    if grep -Eq "$VOICE" "$SYMBOLS"; then
+        die "Desktop contains Whisper inference symbols: $BINARY"
+    fi
+    nm -arch arm64 -a -U "$AGENT" > "$SYMBOLS" || die "Cannot inspect agent symbols"
+    # The pinned whisper-rs binding uses a separate state for each job.
+    # An undefined import is not evidence that the implementation ships.
+    for symbol in whisper_init_from_file_with_params_no_state whisper_full_with_state ggml_init; do
+        grep -Eq "[[:space:]]_${symbol}$" "$SYMBOLS" || die "Agent lacks $symbol symbols"
+    done
+    for executable in "$BINARY" "$AGENT"; do
+        entitlements=$(codesign -d --entitlements - "$executable" 2>/dev/null) ||
+            die "Cannot read entitlements: $executable"
+        [ -z "$entitlements" ] || die "Unexpected entitlements: $executable"
+    done
+    model=$(find "$APP" -name '*.bin' -print -quit) || die "Cannot inspect model files"
+    [ -z "$model" ] || die "Model file in bundle: $model"
+elif nm -arch arm64 -g "$BINARY" > "$SYMBOLS" 2>/dev/null && [ -s "$SYMBOLS" ]; then
     grep -E '[[:space:]]_whisper_(full|init_from_file)' "$SYMBOLS" > /dev/null || die "Missing stt/whisper symbols: $BINARY"
     echo "STT: whisper symbols present"
 else

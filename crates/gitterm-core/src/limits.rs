@@ -178,7 +178,7 @@ impl PlanLimitsState {
     /// Snapshot before handing the save to the runner. Later changes stay dirty.
     /// A successful completion permits immediate draining; a failure is retried
     /// by a later tick, never by the completion handler itself.
-    #[cfg(feature = "runtime")]
+    #[cfg(all(feature = "runtime", any(feature = "agent-host", test)))]
     pub fn begin_save(&mut self, path: PathBuf) -> Option<SaveJob> {
         if !self.dirty || self.save_in_flight {
             return None;
@@ -215,15 +215,15 @@ impl CodexReadJob {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(feature = "agent-host", test)))]
 pub struct SaveJob {
     file: PlanLimitsFile,
     path: PathBuf,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(feature = "agent-host", test)))]
 impl SaveJob {
-    /// GPUI's single desktop owner; enqueue before awaiting on an executor.
+    /// Legacy desktop owner; enqueue before awaiting on an executor.
     pub fn submit_to(
         self,
         store: &crate::desktop_store::DesktopStore,
@@ -241,6 +241,7 @@ impl SaveJob {
         Ok(store.save_plan_limits(self.file))
     }
 
+    #[cfg(feature = "agent-host")]
     pub async fn run(self) -> PlanLimitsEvent {
         let result = tokio::task::spawn_blocking(move || self.file.save(&self.path))
             .await
