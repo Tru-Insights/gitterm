@@ -923,6 +923,12 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
         });
         cx.run_until_parked();
     }
+    // Forced draws compete with the search snapshot for the terminal lock.
+    // Only the finished job or the retry timer may move a search forward here.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
     fn click(id: &'static str, cx: &mut VisualTestContext) {
         draw(cx);
         let bounds = cx
@@ -970,7 +976,7 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     cx.read(|cx| assert_eq!(entity.read(cx).find_count, 0));
     cx.simulate_keystrokes("enter");
     wait(|| {
-        draw(cx);
+        settle(cx);
         entity.read_with(cx, |view, _| view.find_count_text() == "1/2")
     });
     draw(cx);
@@ -1013,7 +1019,7 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     cx.read(|cx| assert_eq!(entity.read(cx).find_count_text(), "2/2"));
     cx.simulate_keystrokes("enter");
     wait(|| {
-        draw(cx);
+        settle(cx);
         entity.read_with(cx, |view, _| view.find_count_text() == "1/2")
     });
     cx.simulate_keystrokes("cmd-a");
@@ -1041,7 +1047,7 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     cx.simulate_input("missing");
     cx.simulate_keystrokes("enter");
     wait(|| {
-        draw(cx);
+        settle(cx);
         entity.read_with(cx, |view, _| view.find_revision.is_some())
     });
     cx.read(|cx| assert_eq!(entity.read(cx).find_count_text(), "No matches"));
