@@ -118,6 +118,35 @@ impl TaskRecord {
         uuid::Uuid::new_v4().to_string()
     }
 
+    pub fn stopped_archive_lifecycle(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            TaskLifecycle::WaitingForInput | TaskLifecycle::Interrupted | TaskLifecycle::Stopped
+        )
+    }
+
+    /// Apply after checking the workspace and the owner's live session/queue facts.
+    pub fn can_archive_stopped(&self, busy: bool) -> bool {
+        self.stopped_archive_lifecycle()
+            && !busy
+            && self.worker_recovery_fences.is_empty()
+            && !self.sessions.iter().any(|session| {
+                session
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+            })
+    }
+
+    /// For a task the caller already matched by location. `workspace.name` is
+    /// often the repository's name, so it cannot tell workspaces apart.
+    pub fn belongs_to_archive_workspace(&self, uid: Option<&str>) -> bool {
+        match (self.workspace_uid.as_deref(), uid) {
+            (Some(task), Some(workspace)) => task == workspace,
+            _ => true,
+        }
+    }
+
     /// The last worker session whose attempt was interrupted by agent restart.
     pub fn interrupted_worker_session(&self) -> Option<&TaskSessionRecord> {
         if self.lifecycle != TaskLifecycle::Interrupted {
@@ -930,6 +959,15 @@ pub enum DelegationChild {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_tool_use_id: Option<String>,
     },
+}
+
+impl DelegationChild {
+    pub fn task_id(&self) -> Option<&str> {
+        match self {
+            Self::TaskSession { task_id, .. } => Some(task_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

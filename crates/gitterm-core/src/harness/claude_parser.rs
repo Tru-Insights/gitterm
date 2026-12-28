@@ -101,9 +101,7 @@ struct CanUseTool {
     decision_reason: Option<String>,
 }
 
-/// Stateful line parser for the CLI's stdout. State is limited to what the
-/// wire forces on us: stream deltas address tool calls by content-block
-/// index, and control responses must be matched to host requests.
+/// Stateful line parser for the CLI's stdout.
 #[derive(Debug, Default)]
 pub struct ClaudeFrameParser {
     /// Content block index -> tool_use id, for the current message.
@@ -131,6 +129,7 @@ pub struct ClaudeFrameParser {
     /// The latest `rate_limit_event` since the last turn ended; the next
     /// `result` carries it out on its `TurnCompleted` (TRU-211).
     rate_limit: Option<RateLimitReading>,
+    turn: ClaudeTurn,
 }
 
 impl ClaudeFrameParser {
@@ -144,6 +143,14 @@ impl ClaudeFrameParser {
     }
 
     pub fn parse_line(&mut self, line: &str) -> Vec<ParsedFrame> {
+        self.parse_line_with_interrupt(line, false)
+    }
+
+    pub(crate) fn parse_line_with_interrupt(
+        &mut self,
+        line: &str,
+        interrupt_requested: bool,
+    ) -> Vec<ParsedFrame> {
         let line = line.trim();
         if line.is_empty() {
             return Vec::new();
@@ -256,18 +263,32 @@ impl ClaudeFrameParser {
                 out
             }
             "stream_event" => self.parse_stream_event(&v["event"]),
-            // Slash-command replies (`/model sonnet`, `/effort high`, ...) are
-            // synthetic assistant messages with no stream deltas; surface
-            // their text or the turn looks like it produced nothing.
-            "assistant" if str_at("/message/model") == Some("<synthetic>") => {
-                parse_synthetic_assistant(&v)
+            "assistant" => {
+                // Slash-command replies are synthetic and have no deltas.
+                let synthetic = str_at("/message/model") == Some("<synthetic>");
+                if synthetic {
+                    self.turn.start_message();
+                }
+                if !self.turn.observe_assistant(&v) && synthetic {
+                    let frames = parse_synthetic_assistant(&v);
+                    for frame in &frames {
+                        if let ParsedFrame::Event(HarnessEvent::TextDelta(text)) = frame {
+                            self.turn.append_text(text);
+                        }
+                    }
+                    frames
+                } else {
+                    // Regular assistant frames duplicate the stream deltas.
+                    Vec::new()
+                }
             }
             "user" => parse_tool_results(&v),
             "result" => {
-                let mut event = parse_result(&v);
-                if let HarnessEvent::TurnCompleted { rate_limit, .. } = &mut event {
-                    *rate_limit = self.rate_limit.take();
-                }
+                let event = std::mem::take(&mut self.turn).result_event(
+                    &v,
+                    self.rate_limit.take(),
+                    interrupt_requested,
+                );
                 vec![ParsedFrame::Event(event)]
             }
             // Queue state of a user message sent with a `uuid` (CLI
@@ -307,7 +328,6 @@ impl ClaudeFrameParser {
             "conversation_reset" => vec![ParsedFrame::Event(HarnessEvent::ConversationReset {
                 trigger: str_at("/trigger").map(str::to_string),
             })],
-            // assistant (duplicates the stream deltas),
             // session_state_changed, keep_alive, ...
             _ => Vec::new(),
         }
@@ -344,6 +364,12 @@ impl ClaudeFrameParser {
         match event.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_start" => {
                 self.tool_blocks.clear();
+                self.turn.start_message();
+                Vec::new()
+            }
+            "message_delta" => {
+                self.turn
+                    .observe_stop_reason(event["delta"]["stop_reason"].as_str());
                 Vec::new()
             }
             "content_block_start" => {
@@ -377,7 +403,10 @@ impl ClaudeFrameParser {
                 let delta = &event["delta"];
                 match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                     "text_delta" => match delta["text"].as_str() {
-                        Some(t) if !t.is_empty() => ev(HarnessEvent::TextDelta(t.to_string())),
+                        Some(t) if !t.is_empty() => {
+                            self.turn.append_text(t);
+                            ev(HarnessEvent::TextDelta(t.to_string()))
+                        }
                         _ => Vec::new(),
                     },
                     "thinking_delta" => match delta["thinking"].as_str() {
@@ -667,37 +696,198 @@ fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn parse_result(v: &Value) -> HarnessEvent {
-    let subtype = v["subtype"].as_str().unwrap_or("");
-    let is_error = v["is_error"].as_bool().unwrap_or(false);
-    let terminal_reason = v["terminal_reason"].as_str().unwrap_or("");
-    let status = if subtype == "success" && !is_error {
-        TurnStatus::Completed
-    } else if terminal_reason.starts_with("aborted") {
-        TurnStatus::Interrupted
-    } else {
-        let message = v["result"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                v["errors"].as_array().map(|errs| {
-                    errs.iter()
-                        .map(|e| e.as_str().map(str::to_string).unwrap_or(e.to_string()))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("turn ended with {subtype} ({terminal_reason})"));
-        TurnStatus::Failed(message)
-    };
-    HarnessEvent::TurnCompleted {
-        status,
-        usage: v.get("usage").cloned().unwrap_or(Value::Null),
-        cost_usd: v["total_cost_usd"].as_f64(),
-        rate_limit: None,
+/// The top-level Claude turn's output. Both stdout and saved history feed
+/// this before publishing a terminal event to any consumer.
+#[derive(Debug, Default)]
+pub(crate) struct ClaudeTurn {
+    text: String,
+    message_starts: Vec<usize>,
+    stop_reason: Option<String>,
+    assistant_error: Option<String>,
+}
+
+impl ClaudeTurn {
+    pub(crate) fn start_message(&mut self) {
+        if !self.text.is_empty() && self.message_starts.last() != Some(&self.text.len()) {
+            self.message_starts.push(self.text.len());
+        }
+        self.stop_reason = None;
     }
+
+    pub(crate) fn append_text(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn observe_stop_reason(&mut self, reason: Option<&str>) {
+        if let Some(reason) = reason {
+            self.stop_reason = Some(reason.to_owned());
+        }
+    }
+
+    /// Records assistant outcome evidence and returns whether this message
+    /// belongs in the failure row instead of the answer.
+    pub(crate) fn observe_assistant(&mut self, frame: &Value) -> bool {
+        let message = &frame["message"];
+        self.observe_stop_reason(message["stop_reason"].as_str());
+        let blocks = message["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let texts = || {
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+        };
+        if frame["isApiErrorMessage"] == true || !frame["error"].is_null() {
+            self.assistant_error = Some(texts().collect::<Vec<_>>().join("\n"));
+            return true;
+        }
+        if self.assistant_error.is_some()
+            && message["model"] != "<synthetic>"
+            && texts().any(|text| !text.trim().is_empty())
+        {
+            self.assistant_error = None;
+        }
+        false
+    }
+
+    pub(crate) fn status_without_result(&self) -> TurnStatus {
+        match self.assistant_error.as_deref() {
+            Some(error) if !error.trim().is_empty() && !self.shown(error) => {
+                TurnStatus::Failed(error.to_owned())
+            }
+            Some(_) => TurnStatus::Failed("Claude reported an API error".into()),
+            None => TurnStatus::Completed,
+        }
+    }
+
+    fn shown(&self, text: &str) -> bool {
+        let text = text.trim();
+        !text.is_empty()
+            && (self.text.trim() == text
+                || std::iter::once(0)
+                    .chain(self.message_starts.iter().copied())
+                    .zip(
+                        self.message_starts
+                            .iter()
+                            .copied()
+                            .chain(std::iter::once(self.text.len())),
+                    )
+                    .any(|(start, end)| self.text[start..end].trim() == text))
+    }
+
+    fn result_event(
+        &self,
+        frame: &Value,
+        rate_limit: Option<RateLimitReading>,
+        interrupt_requested: bool,
+    ) -> HarnessEvent {
+        let subtype = frame["subtype"].as_str();
+        let is_error = frame["is_error"].as_bool();
+        let terminal_reason = frame["terminal_reason"].as_str();
+        let api_error_status = frame.get("api_error_status").filter(|v| !v.is_null());
+        let stop_reason = self
+            .stop_reason
+            .as_deref()
+            .or(frame["stop_reason"].as_str());
+        let errors = frame["errors"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let error_subtype = subtype.filter(|s| *s == "error" || s.starts_with("error_"));
+        let success = subtype == Some("success")
+            && is_error != Some(true)
+            && api_error_status.is_none()
+            && errors.is_empty()
+            && self.assistant_error.is_none();
+        let plain_success = success && matches!(terminal_reason, None | Some("completed"));
+        let terminal_error = terminal_reason.filter(|s| *s == "max_turns");
+        let cost_usd = frame["total_cost_usd"].as_f64();
+        let result = frame["result"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty());
+        let equals_shown_answer = !plain_success && result.is_some_and(|text| self.shown(text));
+        let result_reason = result.filter(|_| !equals_shown_answer);
+        let assistant_reason = self
+            .assistant_error
+            .as_deref()
+            .filter(|text| !text.trim().is_empty() && !self.shown(text));
+        let status = if success {
+            TurnStatus::Completed
+        } else if interrupt_requested || terminal_reason.is_some_and(|s| s.starts_with("aborted")) {
+            TurnStatus::Interrupted
+        } else if stop_reason == Some("end_turn")
+            && !self.text.trim().is_empty()
+            && error_subtype.is_none()
+            && terminal_error.is_none()
+            && api_error_status.is_none()
+            && errors.is_empty()
+            && self.assistant_error.is_none()
+            && result_reason.is_none()
+        {
+            TurnStatus::Completed
+        } else {
+            let details = errors
+                .iter()
+                .map(|error| match error {
+                    Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    other => std::borrow::Cow::Owned(other.to_string()),
+                })
+                .filter(|text| !text.trim().is_empty() && !self.shown(text))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let reason = if !details.is_empty() {
+                details
+            } else if let Some(text) = assistant_reason.or(result_reason) {
+                text.to_owned()
+            } else if let Some(code) = api_error_status {
+                format!("Claude reported an API error ({code})")
+            } else if let Some(reason) = error_subtype.or(terminal_error) {
+                format!("Claude turn ended with {}", reason.replace('_', " "))
+            } else if self.assistant_error.is_some() {
+                "Claude reported an API error".into()
+            } else {
+                "Claude reported a turn failure".into()
+            };
+            TurnStatus::Failed(reason)
+        };
+        if plain_success {
+            eprintln!("[claude-harness] turn completed: Completed cost={cost_usd:?}");
+        } else {
+            let api_error = assistant_reason
+                .or(match &status {
+                    TurnStatus::Failed(reason) if api_error_status.is_some() => Some(reason),
+                    _ => None,
+                })
+                .map(short_api_error);
+            eprintln!(
+                "[claude-harness] result subtype={subtype:?} is_error={is_error:?} terminal_reason={terminal_reason:?} api_error_status={api_error_status:?} stop_reason={:?} errors={} equals_shown_answer={equals_shown_answer} api_error={api_error:?}",
+                frame["stop_reason"].as_str().or(stop_reason),
+                errors.len(),
+            );
+        }
+        HarnessEvent::TurnCompleted {
+            status,
+            usage: frame.get("usage").cloned().unwrap_or(Value::Null),
+            cost_usd,
+            rate_limit,
+        }
+    }
+}
+
+fn short_api_error(text: &str) -> String {
+    text.trim()
+        .chars()
+        .take(240)
+        .map(|ch| {
+            if ch.is_whitespace() || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 fn parse_control_request(v: &Value) -> Vec<ParsedFrame> {
@@ -957,6 +1147,382 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn assistant_message(text: &str, stop_reason: Option<&str>) -> Value {
+        json!({
+            "type":"assistant", "parent_tool_use_id":null, "message": {
+                "role":"assistant", "model":"fixture-model", "stop_reason":stop_reason,
+                "content":[{"type":"text","text":text}],
+            },
+        })
+    }
+
+    fn synthetic_message(text: &str) -> Value {
+        let mut message = assistant_message(text, Some("stop_sequence"));
+        message["message"]["model"] = json!("<synthetic>");
+        message["isApiErrorMessage"] = json!(false);
+        message
+    }
+
+    fn streamed_answer(assistant: &Value, text: &str) -> Vec<Value> {
+        let mut wire = vec![json!({"type":"stream_event","event":{"type":"message_start"}})];
+        for chunk in text.split_inclusive(' ') {
+            wire.push(json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":chunk}}}));
+        }
+        // The final stream message_delta can follow an assistant frame
+        // whose message.stop_reason is still null.
+        let mut wire_assistant = assistant.clone();
+        wire_assistant["message"]["stop_reason"] = Value::Null;
+        wire.push(wire_assistant);
+        wire.push(json!({"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":assistant["message"]["stop_reason"]}}}));
+        wire
+    }
+
+    fn jsonl(frames: &[Value]) -> String {
+        frames
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn turn_result_matches_live_and_saved_history() {
+        use crate::attention::{harness_event_attention_reason, AttentionReason};
+        use crate::chat::history::{history_payloads, parse_claude_transcript_timed};
+        use crate::harness::transcript::TranscriptEntry;
+
+        let answer = "Here is the **answer**.";
+        let api_error = "API error: rate limited";
+        let failed = |reason: &str| TurnStatus::Failed(reason.into());
+        let cases = [
+            (
+                "answer echoed by is_error",
+                answer,
+                Some("end_turn"),
+                false,
+                json!({"subtype":"success","is_error":true,"result":answer}),
+                TurnStatus::Completed,
+            ),
+            (
+                "answer echoed without a success subtype",
+                answer,
+                Some("end_turn"),
+                false,
+                json!({"is_error":false,"result":answer}),
+                TurnStatus::Completed,
+            ),
+            (
+                "assistant and result report the same API error",
+                api_error,
+                None,
+                true,
+                json!({"subtype":"success","is_error":true,"result":api_error}),
+                failed(api_error),
+            ),
+            (
+                "explicit result errors override the answer",
+                answer,
+                Some("end_turn"),
+                false,
+                json!({"subtype":"success","is_error":false,"result":answer,"errors":[answer,"Hook failed"]}),
+                failed("Hook failed"),
+            ),
+            (
+                "partial answer followed by a different error",
+                answer,
+                None,
+                false,
+                json!({"subtype":"error_during_execution","is_error":true,"result":"Please sign in"}),
+                failed("Please sign in"),
+            ),
+            (
+                "error subtype with an echoed answer",
+                answer,
+                Some("end_turn"),
+                false,
+                json!({"subtype":"error_during_execution","is_error":true,"result":answer}),
+                failed("Claude turn ended with error during execution"),
+            ),
+            (
+                "maximum turns with an echoed answer",
+                answer,
+                Some("end_turn"),
+                false,
+                json!({"subtype":"error_max_turns","is_error":true,"terminal_reason":"max_turns","result":answer}),
+                failed("Claude turn ended with error max turns"),
+            ),
+            (
+                "harmless synthetic placeholder",
+                "No response requested.",
+                Some("stop_sequence"),
+                false,
+                json!({"subtype":"success","is_error":false,"result":"No response requested."}),
+                TurnStatus::Completed,
+            ),
+            (
+                "interrupted turn",
+                answer,
+                None,
+                false,
+                json!({"subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","errors":["Interrupted"]}),
+                TurnStatus::Interrupted,
+            ),
+        ];
+
+        for (name, text, stop_reason, is_api_error, mut result, expected) in cases {
+            result["type"] = json!("result");
+            let synthetic = is_api_error || stop_reason == Some("stop_sequence");
+            let mut assistant = if synthetic {
+                synthetic_message(text)
+            } else {
+                assistant_message(text, stop_reason)
+            };
+            if is_api_error {
+                assistant["isApiErrorMessage"] = json!(true);
+                assistant["error"] = json!("rate_limit");
+            }
+            let mut wire = if synthetic {
+                vec![assistant.clone()]
+            } else {
+                streamed_answer(&assistant, text)
+            };
+            wire.push(result);
+            let live = events(&parse_fixture(&mut ClaudeFrameParser::new(), &jsonl(&wire)));
+            let mut saved = vec![assistant];
+            if expected == TurnStatus::Interrupted {
+                saved.push(json!({"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}));
+            }
+            let Some(end @ HarnessEvent::TurnCompleted { status, .. }) = live.last() else {
+                panic!("missing turn end for {name}");
+            };
+            assert_eq!(*status, expected, "{name}");
+            assert_eq!(
+                top_level_text(&live),
+                if is_api_error { "" } else { text },
+                "{name}"
+            );
+            assert_eq!(
+                harness_event_attention_reason(end),
+                match expected {
+                    TurnStatus::Completed => Some(AttentionReason::CompletedUnread),
+                    TurnStatus::Interrupted => None,
+                    TurnStatus::Failed(_) => Some(AttentionReason::AgentFailed),
+                },
+                "{name}"
+            );
+            if is_api_error || matches!(expected, TurnStatus::Interrupted | TurnStatus::Completed) {
+                let replay = parse_claude_transcript_timed(&jsonl(&saved));
+                assert_eq!(
+                    replay.last().unwrap().entry,
+                    TranscriptEntry::Harness(end.clone()),
+                    "{name}"
+                );
+                let phone = history_payloads(replay);
+                let live_payload = crate::chat::history::harness_payload(end).unwrap();
+                assert_eq!(phone.last(), Some(&live_payload), "{name}");
+                assert_eq!(phone.len(), if is_api_error { 1 } else { 2 }, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn either_assistant_api_error_field_is_sufficient() {
+        use crate::chat::history::parse_claude_transcript;
+        use crate::harness::transcript::TranscriptEntry;
+
+        for evidence in ["isApiErrorMessage", "error"] {
+            let mut assistant = synthetic_message("API error: retry later");
+            assistant[evidence] = if evidence == "error" {
+                json!("rate_limit")
+            } else {
+                json!(true)
+            };
+            let result = json!({"type":"result","subtype":"success","is_error":false});
+            let live = events(&parse_fixture(
+                &mut ClaudeFrameParser::new(),
+                &jsonl(&[assistant.clone(), result]),
+            ));
+            assert!(matches!(&live[..], [HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed(reason), ..
+            }] if reason == "API error: retry later"));
+            assert_eq!(
+                parse_claude_transcript(&assistant.to_string()),
+                [TranscriptEntry::Harness(live[0].clone())]
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_reason_alone_keeps_successful_results_completed() {
+        let mut parser = ClaudeFrameParser::new();
+        for reason in [
+            "hook_stopped",
+            "stop_hook_prevented",
+            "background_requested",
+            "tool_deferred",
+            "conversation_ended",
+            "max_turns",
+            "aborted_streaming",
+            "future_terminal_reason",
+        ] {
+            let frame = json!({
+                "type":"result","subtype":"success","terminal_reason":reason,
+                "api_error_status":null,"errors":[],
+            });
+            assert!(
+                matches!(
+                    events(&parser.parse_line(&frame.to_string()))[..],
+                    [HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Completed,
+                        ..
+                    }]
+                ),
+                "{reason}"
+            );
+        }
+        let answer = "An answer after the CLI added a new terminal reason.";
+        let mut wire = streamed_answer(&assistant_message(answer, Some("end_turn")), answer);
+        wire.push(json!({"type":"result","subtype":"success","is_error":true,
+            "terminal_reason":"future_terminal_reason","result":answer}));
+        assert!(matches!(
+            events(&parse_fixture(&mut parser, &jsonl(&wire))).last(),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_normal_answer_recovers_an_assistant_api_error() {
+        use crate::chat::history::parse_claude_transcript;
+        use crate::harness::transcript::TranscriptEntry;
+
+        let mut prior_error = synthetic_message("API error: temporarily unavailable");
+        prior_error["isApiErrorMessage"] = json!(true);
+        prior_error["error"] = json!("server_error");
+        let answer = "The retry succeeded.";
+        let assistant = assistant_message(answer, Some("end_turn"));
+        let mut wire = vec![prior_error.clone()];
+        wire.extend(streamed_answer(&assistant, answer));
+        let mut result =
+            json!({"type":"result","subtype":"success","is_error":false,"result":answer});
+        wire.push(result.clone());
+        let live = events(&parse_fixture(&mut ClaudeFrameParser::new(), &jsonl(&wire)));
+        assert_eq!(top_level_text(&live), answer);
+        assert!(matches!(
+            live.last(),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            })
+        ));
+        assert_eq!(
+            parse_claude_transcript(&jsonl(&[prior_error, assistant])),
+            [
+                TranscriptEntry::Harness(HarnessEvent::TextDelta(answer.into())),
+                TranscriptEntry::Harness(live.last().unwrap().clone()),
+            ]
+        );
+
+        result["errors"] = json!(["Stop hook failed"]);
+        *wire.last_mut().unwrap() = result;
+        let live = events(&parse_fixture(&mut ClaudeFrameParser::new(), &jsonl(&wire)));
+        assert!(matches!(live.last(), Some(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed(reason), ..
+        }) if reason == "Stop hook failed"));
+    }
+
+    #[test]
+    fn broken_stream_is_a_failure_not_an_interrupt() {
+        // The CLI sets `aborted` on a partial message for a broken stream too.
+        let mut partial = assistant_message("Partial", None);
+        partial["aborted"] = json!(true);
+        let mut error = synthetic_message("API error: connection lost");
+        error["isApiErrorMessage"] = json!(true);
+        let mut wire = streamed_answer(&partial, "Partial");
+        wire.push(error);
+        wire.push(json!({"type":"result","subtype":"success","is_error":true,
+            "result":"API error: connection lost"}));
+        let live = events(&parse_fixture(&mut ClaudeFrameParser::new(), &jsonl(&wire)));
+        assert!(matches!(live.last(), Some(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed(reason), ..
+        }) if reason == "API error: connection lost"));
+    }
+
+    #[test]
+    fn child_frames_do_not_change_the_parent_turn_outcome() {
+        use crate::chat::history::parse_claude_transcript;
+        use crate::harness::transcript::TranscriptEntry;
+
+        let answer = "Parent answer.";
+        let assistant = assistant_message(answer, Some("end_turn"));
+        let mut child_error = synthetic_message("API error from child");
+        child_error["isApiErrorMessage"] = json!(true);
+        child_error["error"] = json!("server_error");
+        child_error["parent_tool_use_id"] = json!("toolu_child");
+        let mut child_abort = child_error.clone();
+        child_abort["aborted"] = json!(true);
+        let mut wire = streamed_answer(&assistant, answer);
+        wire.extend([
+            child_abort,
+            json!({"type":"stream_event","parent_tool_use_id":"toolu_child","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"}}}),
+            json!({"type":"result","parent_tool_use_id":"toolu_child","subtype":"error_during_execution","is_error":true}),
+            json!({"type":"result","subtype":"success","is_error":true,"result":answer}),
+        ]);
+        let live = events(&parse_fixture(&mut ClaudeFrameParser::new(), &jsonl(&wire)));
+        assert_eq!(top_level_text(&live), answer);
+        let completed: Vec<_> = live
+            .iter()
+            .filter(|e| matches!(e, HarnessEvent::TurnCompleted { .. }))
+            .collect();
+        assert!(matches!(
+            completed[..],
+            [HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            }]
+        ));
+        let mut sidechain = child_error.clone();
+        sidechain["parent_tool_use_id"] = Value::Null;
+        sidechain["isSidechain"] = json!(true);
+        let sidechain_interrupt = json!({"type":"user","isSidechain":true,
+            "message":{"role":"user","content":"[Request interrupted by user]"}});
+        let saved = jsonl(&[assistant, child_error, sidechain, sidechain_interrupt]);
+        assert_eq!(
+            parse_claude_transcript(&saved),
+            [
+                TranscriptEntry::Harness(HarnessEvent::TextDelta(answer.into())),
+                TranscriptEntry::Harness(completed[0].clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn api_error_log_text_is_single_line_and_bounded() {
+        let text = format!("API error\r\n{} tail", "é".repeat(250));
+        assert_eq!(
+            short_api_error(&text),
+            format!("API error  {}", "é".repeat(229))
+        );
+        for (field, details) in [
+            ("result", json!("API error: retry after\nrefresh")),
+            ("errors", json!(["API error: upstream timeout"])),
+        ] {
+            let mut frame = json!({"type":"result","subtype":"success","is_error":true,
+                "api_error_status":429});
+            frame[field] = details;
+            let live = events(&ClaudeFrameParser::new().parse_line(&frame.to_string()));
+            assert!(matches!(
+                live[..],
+                [HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed(_),
+                    ..
+                }]
+            ));
+        }
     }
 
     const INIT_REPLY: &str =

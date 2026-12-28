@@ -856,6 +856,16 @@ impl Shell {
                     }
                 },
             ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, host, change: &task_host::ArchiveBusyTasksChanged, cx| {
+                    if let Some(panel) = &shell.task_panel {
+                        shell
+                            .chrome
+                            .archive_busy_tasks_changed(panel, &host, &change.0, cx);
+                    }
+                },
+            ));
             subscriptions.push(
                 cx.subscribe(&host, |shell, _, _: &task_host::AgentReady, cx| {
                     if !safe_mode::active(cx) {
@@ -8929,14 +8939,22 @@ fn roster_entries(
             .and_then(|s| s.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
     };
-    let mut workers: Vec<_> = workers
-        .iter()
-        .filter(|w| w.dismissed_at.is_none())
-        .collect();
+    let mut workers: Vec<_> = workers.iter().collect();
     workers.sort_by_key(|worker| std::cmp::Reverse(stamp(&worker.created_at)));
+    let mut newer_task_ids = std::collections::HashSet::new();
     let mut rows: Vec<_> = workers
         .into_iter()
-        .map(|worker| {
+        .filter_map(|worker| {
+            let task_id = match &worker.child {
+                DelegationChild::TaskSession { task_id, .. } => Some(task_id),
+                _ => None,
+            };
+            let has_newer_worker =
+                task_id.is_some_and(|task_id| !newer_task_ids.insert(task_id.clone()));
+            // A dismissed worker still replaces the older ones on its task.
+            if worker.dismissed_at.is_some() {
+                return None;
+            }
             let (name, model, task) = match &worker.child {
                 DelegationChild::TaskSession {
                     task_id,
@@ -8946,7 +8964,9 @@ fn roster_entries(
                 } => (
                     format!("Worker · {}", preset_name.as_deref().unwrap_or("agent")),
                     model.clone().unwrap_or_else(|| "default model".into()),
-                    tasks.iter().find(|t| &t.task_id == task_id),
+                    tasks
+                        .iter()
+                        .find(|t| t.task_id.as_str() == task_id.as_str()),
                 ),
                 DelegationChild::CodexReview { model, .. } => (
                     "Codex review".into(),
@@ -8970,9 +8990,7 @@ fn roster_entries(
                 ),
             };
             let mut live = false;
-            let state = if worker.superseded_by.is_some() {
-                WorkerState::Failed
-            } else if matches!(worker.child, DelegationChild::TaskSession { .. }) {
+            let state = if matches!(worker.child, DelegationChild::TaskSession { .. }) {
                 match gitterm_core::delegations::worker_session_state(
                     &worker.status,
                     task.map(|t| t.lifecycle),
@@ -9009,7 +9027,13 @@ fn roster_entries(
                     _ => WorkerState::Failed,
                 }
             };
-            RosterEntry {
+            // A finished row keeps its place unless it was explicitly superseded.
+            let replaced =
+                worker.superseded_by.is_some() || has_newer_worker && state != WorkerState::Done;
+            if replaced && !state.is_live() {
+                return None;
+            }
+            Some(RosterEntry {
                 id: format!("dlg:{}", worker.delegation_id),
                 name,
                 model,
@@ -9042,7 +9066,7 @@ fn roster_entries(
                 duration_ms: None,
                 tokens: None,
                 sequence: 0,
-            }
+            })
         })
         .collect();
     // Input is newest first (including equal timestamps), matching card replay.
@@ -9211,6 +9235,96 @@ mod tests {
         });
         assert_eq!(rows[0].checkout, "/repo/delegation-checkout");
         assert_eq!(rows[1].checkout, "/repo/task-worktree");
+    }
+
+    #[test]
+    fn roster_entries_drop_replaced_stopped_workers_and_keep_live_workers() {
+        use gitterm_core::tasks::{Delegation, TaskRecord};
+        let worker = |id: &str,
+                      task_id: &str,
+                      state: &str,
+                      created_at: &str,
+                      superseded_by: Option<&str>| {
+            let mut worker: Delegation = serde_json::from_value(serde_json::json!({
+                "delegation_id": id,
+                "kind": "implement",
+                "parent": {"session_uid":"parent", "workspace":"repo", "cwd":"/repo"},
+                "child": {"runner":"task_session", "task_id":task_id,
+                    "task_session_id":"session", "preset_name":"Codex", "model":"gpt-6"},
+                "brief":"fixture",
+                "status":{"state":state},
+                "created_at":created_at,
+                "updated_at":created_at
+            }))
+            .unwrap();
+            worker.superseded_by = superseded_by.map(str::to_owned);
+            worker
+        };
+        let task = |task_id: &str| -> TaskRecord {
+            serde_json::from_value(serde_json::json!({
+                "schema_version":1,
+                "task_id":task_id, "title":"fixture", "objective":"fixture",
+                "created_at":"2099-01-01T00:00:00Z", "updated_at":"2099-01-01T00:00:00Z",
+                "workspace":{"name":"repo","location":{"kind":"local","directory":"/repo"}},
+                "repository":{"common_dir":"/repo/.git","remote_url":null},
+                "base":{"reference":"main","commit":"abc"}, "branch":"worker",
+                "worktree":{"state":"ready","path":"/repo/task"},
+                "executor":{"kind":"local"}, "stopping_boundary":"implement_until_tests_pass",
+                "lifecycle":"running", "attention":{}, "changes":{}, "verification":{"state":"unknown"}, "delivery":{}
+            })).unwrap()
+        };
+        let tasks = [
+            task("same-task"),
+            task("superseded-task"),
+            task("live-task"),
+        ];
+        let workers = [
+            worker("old", "same-task", "blocked", "2099-01-01T00:00:00Z", None),
+            worker(
+                "old-done",
+                "same-task",
+                "completed",
+                "2098-12-31T00:00:00Z",
+                None,
+            ),
+            worker("new", "same-task", "running", "2099-01-02T00:00:00Z", None),
+            worker(
+                "superseded",
+                "superseded-task",
+                "completed",
+                "2099-01-01T00:00:00Z",
+                Some("replacement"),
+            ),
+            worker(
+                "live-superseded",
+                "live-task",
+                "running",
+                "2099-01-01T00:00:00Z",
+                Some("replacement"),
+            ),
+        ];
+        let rows = roster_entries(&tasks, &workers, |_| {
+            gitterm_core::delegations::WorkerTab::Working
+        });
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["dlg:new", "dlg:live-superseded", "dlg:old-done"]
+        );
+        assert_eq!(
+            rows[1].state,
+            gitterm_gpui_chat::model::roster::WorkerState::Running
+        );
+
+        // Dismissing the newest stopped worker must not bring back an older one.
+        let mut dismissed = worker("b", "same-task", "blocked", "2099-01-02T00:00:00Z", None);
+        dismissed.dismissed_at = Some("2099-01-02T01:00:00Z".into());
+        let older = worker("a", "same-task", "blocked", "2099-01-01T00:00:00Z", None);
+        assert!(
+            roster_entries(&tasks, &[older, dismissed], |_| {
+                gitterm_core::delegations::WorkerTab::Closed
+            })
+            .is_empty()
+        );
     }
 
     fn roster_fixture(source: &Path) -> gitterm_core::tasks::TaskStoreDocument {
@@ -9390,6 +9504,10 @@ mod tests {
         );
         let mut closed = facts;
         closed.tabs.clear();
+        // A newer worker on the same task would replace the stopped row.
+        closed
+            .workers
+            .retain(|worker| worker.delegation_id != "worker-15");
         assert!(
             fixture_roster(&closed)
                 .iter()

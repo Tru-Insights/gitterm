@@ -67,9 +67,12 @@ impl Fixture {
 fn task(id: &str, lifecycle: TaskLifecycle) -> TaskRecord {
     let mut task = crate::tasks::fixture_task(id, &format!("Task {id}"), &format!("task/{id}"));
     task.lifecycle = lifecycle;
+    // As in saved tasks: the repository's name, not the workspace's.
+    task.workspace.name = "some-repository".into();
     let state = match lifecycle {
         TaskLifecycle::Running => Some(AttemptState::Running),
         TaskLifecycle::Queued => Some(AttemptState::Queued),
+        TaskLifecycle::WaitingForInput => Some(AttemptState::WaitingForInput),
         _ => None,
     };
     if let Some(state) = state {
@@ -166,6 +169,7 @@ fn inputs(open: &[&str]) -> Inputs {
         presence: Default::default(),
         presence_error: None,
         workspace_name: "Fixture".into(),
+        workspace_uid: None,
         has_workspace: true,
         location: Location::local(DIR),
         active_repo: Some(PathBuf::from(DIR)),
@@ -174,6 +178,7 @@ fn inputs(open: &[&str]) -> Inputs {
         compact: false,
         rail_worktrees_stale: false,
         open_sessions: open.iter().map(|id| target(id)).collect(),
+        saved_task_tabs: vec![],
         titles: Default::default(),
         presets: vec![],
         open_chats: vec![],
@@ -2011,4 +2016,116 @@ fn tru274_directory_snapshot_preserves_same_dir_results() {
             assert_eq!(snapshot.same_dir(a, b), same_dir(a, b), "{a:?} vs {b:?}");
         }
     }
+}
+
+#[test]
+fn render_archive_chips_fixture() {
+    use gpui::{HeadlessAppContext, size};
+    use gpui_apple::{AppleTextSystem, metal_renderer::MetalHeadlessRenderer};
+
+    let Some(output) = std::env::var_os("GITTERM_ARCHIVE_PICTURES") else {
+        return;
+    };
+    let output = PathBuf::from(output);
+    let stage = std::env::var("GITTERM_ARCHIVE_PICTURE_STAGE").unwrap();
+    let fixture = Fixture::new();
+    let checkout = fixture.worktree("checkout");
+    fixture.write_iced(vec![
+        with_worktree(task("failed", TaskLifecycle::Failed), checkout.clone()),
+        with_worktree(
+            task("finished", TaskLifecycle::Completed),
+            checkout.join("missing"),
+        ),
+        with_worktree(
+            task("blocked", TaskLifecycle::WaitingForInput),
+            checkout.clone(),
+        ),
+        with_worktree(
+            task("interrupted", TaskLifecycle::Interrupted),
+            checkout.clone(),
+        ),
+        with_worktree(task("stopped", TaskLifecycle::Stopped), checkout),
+    ]);
+
+    struct RailFixture {
+        panel: Entity<TaskPanel>,
+        inputs: Inputs,
+    }
+
+    impl gpui::Render for RailFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(rgb(Palette::current(cx).mantle))
+                .child(rail_view(&self.panel, Rc::new(self.inputs.clone()), cx))
+        }
+    }
+
+    let mut cx =
+        HeadlessAppContext::with_platform(Arc::new(AppleTextSystem::new()), Arc::new(()), || {
+            Ok(Some(Box::new(MetalHeadlessRenderer::new()?)))
+        });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        let (sender, receiver) = command_channel();
+        let owner = TaskHostOwner::start(
+            HostConfig {
+                roots: fixture.roots.clone(),
+                iced_config: fixture.iced.clone(),
+                ingress: Ingress::Channel(sender, receiver),
+            },
+            cx,
+        )
+        .unwrap();
+        cx.set_global(GpuiTaskHost(owner));
+    });
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        cx.update(|cx| crate::theme::apply(dark, None, cx));
+        for width in [150, 161, 360] {
+            let window = cx
+                .open_window(size(px(width as f32), px(450.)), |window, cx| {
+                    let panel = cx.new(|_| TaskPanel::default());
+                    let inputs = Inputs {
+                        compact: width <= 160,
+                        presence: Rc::new(RefCell::new(HashSet::from(["finished".into()]))),
+                        ..inputs(&[])
+                    };
+                    let rail = cx.new(|_| RailFixture { panel, inputs });
+                    cx.new(|cx| gpui_component::Root::new(rail, window, cx))
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(output.join(format!("{stage}-{theme}-{width}.png")))
+                .unwrap();
+            cx.update_window(window.into(), |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    }
+}
+
+#[gpui::test]
+fn archive_stopped_chip_hides_when_no_tasks_are_eligible(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let fixture = Fixture::new();
+    fixture.write_iced(vec![
+        task("blocked", TaskLifecycle::WaitingForInput),
+        task("interrupted", TaskLifecycle::Interrupted),
+        task("stopped", TaskLifecycle::Stopped),
+        task("queued", TaskLifecycle::Queued),
+    ]);
+    let _host = fixture.start(cx);
+    let (panel, shared, cx, _) = surfaces(cx, inputs(&["blocked"]));
+    assert!(visible("task-archive-stopped", cx));
+    assert_eq!(
+        panel.read_with(cx, |panel, _| {
+            panel.cached_stopped_count(&shared.borrow(), &[])
+        }),
+        Some(2)
+    );
+
+    *shared.borrow_mut() = inputs(&["blocked", "interrupted", "stopped"]);
+    assert!(!visible("task-archive-stopped", cx));
 }

@@ -381,6 +381,7 @@ fn tru274_late_non_primary_repo_worker_has_card_and_roster_row(cx: &mut TestAppC
     task.sessions.clear();
     let mut worker = document.delegations[0].clone();
     worker.delegation_id = "late-worker".into();
+    worker.updated_at = chrono::Utc::now().to_rfc3339();
     worker.child = DelegationChild::TaskSession {
         task_id: task.task_id.clone(),
         task_session_id: None,
@@ -619,6 +620,7 @@ fn roster_refresh_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestA
             worker.status = DelegationStatus::Failed {
                 message: "fixture".into(),
             };
+            worker.updated_at = chrono::Utc::now().to_rfc3339();
         }
     }
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();

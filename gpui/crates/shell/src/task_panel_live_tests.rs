@@ -413,3 +413,71 @@ fn task_panel_launch_sends_the_chosen_preset_name(cx: &mut TestAppContext) {
     );
     host.update(cx, |host, cx| host.quit(cx));
 }
+
+#[gpui::test]
+fn task_panel_archive_stopped_sends_one_owner_request(cx: &mut TestAppContext) {
+    if child("task_panel_archive_stopped_sends_one_owner_request") {
+        return;
+    }
+    let _app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([{"dir":git.repo,"session_uid":"placeholder-home"}]),
+        json!([]),
+    );
+    let tasks: Vec<_> = (0..151).map(|i| {
+        let mut task = task_at(&format!("stopped-{i}"), TaskLifecycle::Stopped, &git.worktree);
+        task.workspace.name = "Placeholder".into();
+        task.workspace.location = gitterm_core::tasks::WorkspaceLocationIdentity::Local {
+            directory: git.repo.clone(),
+        };
+        task
+    }).collect();
+    let archived: Vec<_> = tasks[..150].iter().map(|task| &task.task_id).collect();
+    let receipt = json!({ "archived": archived, "errors": ["1 queued task still in use"] });
+    fixture.write_iced(tasks, vec![]);
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (host, _) = start_mirror(&fixture, fake.clone(), cx);
+    peer.events.send(MirrorEvent::ReplayDone {
+        task_host_error: String::new(),
+        link_generation: "fixture-link".into(),
+    }).unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 1,
+        archive_busy_task_ids: vec!["stopped-150".into()],
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| host.read_with(cx, |host, _| {
+        host.archive_busy_tasks() == ["stopped-150"]
+    }));
+    let (shell, visual) = golive10_shell(&fixture, &host, cx);
+    let panel = shell.update_in(visual, |shell, window, cx| {
+        shell.show_task_rail(cx);
+        shell.ensure_task_panel(window, cx)
+    });
+    crate::h2_tests::draw(visual);
+    let inputs = shell.read_with(visual, |shell, cx| shell.task_inputs(cx));
+    assert_eq!(panel.read_with(visual, |panel, _| {
+        panel.cached_stopped_count(&inputs, &["stopped-150".into()])
+    }), Some(150));
+    *fake.action_reply.lock().unwrap() = Some(receipt);
+    crate::h2_tests::click(visual, "task-archive-stopped");
+    mirror_wait(cx, |cx| panel.read_with(cx, |panel, _| {
+        panel.notice.as_deref() == Some("Archived 150 tasks. 1 queued task still in use")
+    }));
+    let actions = fake.actions.lock().unwrap();
+    let [MirrorAction::ArchiveFinishedTasks(request)] = actions.as_slice() else {
+        panic!("expected one bulk archive request");
+    };
+    assert!(request.workspace.is_none());
+    let stopped = request.stopped.as_ref().unwrap();
+    assert_eq!(stopped.workspace.as_ref().unwrap().dir, git.repo.to_str().unwrap());
+    drop(actions);
+    host.update(cx, |host, cx| host.quit(cx));
+}

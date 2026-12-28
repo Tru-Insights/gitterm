@@ -518,7 +518,10 @@ impl AttentionHub {
             }
             status.clone_from(&row.status);
             let session = &row.parent.session_uid;
-            if baseline || state.closed_catalog_chats.contains(session) {
+            if baseline
+                || state.closed_catalog_chats.contains(session)
+                || store.delegation_task_archived(row)
+            {
                 continue;
             }
             let reason = match row.status {

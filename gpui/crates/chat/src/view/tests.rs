@@ -1571,6 +1571,27 @@ fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
     assert!(cx.debug_bounds("roster-worker").is_none());
 }
 
+#[gpui::test]
+fn opening_an_aged_roster_row_is_a_clean_no_op(cx: &mut TestAppContext) {
+    use roster::RosterOutcome;
+    let (chat, cx) = setup(vec![], cx);
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let captured = events.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&chat, move |_, outcome: &RosterOutcome, _| {
+            captured.borrow_mut().push(outcome.clone())
+        })
+    });
+    let now = crate::composer::now_ms();
+    let mut old = roster_entry("aged", roster::WorkerState::Failed);
+    old.ended_at_ms = Some(now.saturating_sub(25 * 60 * 60 * 1_000));
+    chat.update_in(cx, |view, window, cx| {
+        view.set_roster(vec![old], cx);
+        view.roster_outcome(RosterOutcome::Open { id: "aged".into() }, window, cx);
+    });
+    assert!(events.borrow().is_empty());
+}
+
 fn roster_entry(id: &str, state: roster::WorkerState) -> roster::RosterEntry {
     roster::RosterEntry {
         id: id.into(),

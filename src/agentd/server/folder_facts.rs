@@ -8,17 +8,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gitterm_core::{guidelines, remote::content::MAX_FOLDER_FACT_PATHS, stage4_settings};
+use gitterm_core::{guidelines, remote::content::MAX_FOLDER_FACT_PATHS};
 
-use super::super::{
-    protocol::v6::{FolderFact, FolderFactsRequest, FolderFactsResponse, FolderGuidelines},
-    stage4::host_settings::HostSnapshot,
+use super::super::protocol::v6::{
+    FolderFact, FolderFactsRequest, FolderFactsResponse, FolderGuidelines,
 };
 
 /// When each running check of a path started.
 static OUTSTANDING: LazyLock<Mutex<HashMap<PathBuf, Vec<Instant>>>> =
     LazyLock::new(Default::default);
 const DEADLINE: Duration = Duration::from_secs(2);
+
+/// The host's guideline settings and the revision they were read at.
+pub(super) type HostGuidelines = Arc<(guidelines::GuidelinesSettings, u64)>;
 
 struct Reservation(PathBuf, Instant);
 impl Reservation {
@@ -56,7 +58,7 @@ impl Drop for Reservation {
 
 pub(super) async fn read(
     input: FolderFactsRequest,
-    guidelines: Option<(PathBuf, Option<Arc<HostSnapshot>>)>,
+    guidelines: Option<(PathBuf, Option<HostGuidelines>)>,
 ) -> Result<FolderFactsResponse, &'static str> {
     if input.paths.len() > MAX_FOLDER_FACT_PATHS
         || input
@@ -110,17 +112,12 @@ pub(super) async fn read(
 fn repo_guidelines(
     path: &Path,
     root: &Path,
-    settings: Option<&HostSnapshot>,
+    settings: Option<&(guidelines::GuidelinesSettings, u64)>,
 ) -> Option<FolderGuidelines> {
     let key = guidelines::repo_key(path);
     let legacy;
-    let (settings, settings_revision) = if let Some(settings) = settings {
-        let revision = settings
-            .groups
-            .iter()
-            .find(|group| group.name == stage4_settings::GUIDELINES_GROUP)
-            .map_or(0, |group| group.revision);
-        (&settings.guidelines, Some(revision))
+    let (settings, settings_revision) = if let Some((settings, revision)) = settings {
+        (settings, Some(*revision))
     } else {
         legacy = guidelines::load_settings(root);
         (&legacy, None)
