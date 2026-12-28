@@ -557,6 +557,15 @@ pub fn worker_session_state(
         DelegationStatus::Requested | DelegationStatus::Running | DelegationStatus::Interrupted => {
         }
     }
+    // An interrupted harness without a live tab has ended. The task lifecycle
+    // can belong to a later delegation on the same task and must not revive it.
+    if *status == DelegationStatus::Interrupted {
+        match tab {
+            WorkerTab::Idle => return "interrupted",
+            WorkerTab::Closed => return "exited",
+            WorkerTab::Working | WorkerTab::AwaitingInput => {}
+        }
+    }
     if lifecycle == Some(TaskLifecycle::Queued) {
         return "queued";
     }
@@ -3644,6 +3653,34 @@ mod tests {
         );
         assert_eq!(
             worker_session_state(&S::Running, running, T::Idle),
+            "running"
+        );
+        for lifecycle in [
+            TaskLifecycle::Draft,
+            TaskLifecycle::Preparing,
+            TaskLifecycle::Ready,
+            TaskLifecycle::Queued,
+            TaskLifecycle::Running,
+            TaskLifecycle::WaitingForInput,
+            TaskLifecycle::Completed,
+            TaskLifecycle::Failed,
+            TaskLifecycle::Stopped,
+            TaskLifecycle::Interrupted,
+            TaskLifecycle::Archived,
+        ] {
+            assert_eq!(
+                worker_session_state(&S::Interrupted, Some(lifecycle), T::Idle),
+                "interrupted",
+                "lifecycle {lifecycle:?} must not revive an idle interrupted worker"
+            );
+            assert_eq!(
+                worker_session_state(&S::Interrupted, Some(lifecycle), T::Closed),
+                "exited",
+                "lifecycle {lifecycle:?} must not revive a closed interrupted worker"
+            );
+        }
+        assert_eq!(
+            worker_session_state(&S::Interrupted, Some(TaskLifecycle::Running), T::Working),
             "running"
         );
         assert_eq!(

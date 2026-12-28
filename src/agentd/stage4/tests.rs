@@ -52,6 +52,7 @@ fn stage4_proto_additive() {
                 (7, "task_progress"),
                 (8, "task_presence"),
                 (9, "durable_changes"),
+                (10, "archive_busy_task_ids"),
             ],
             "CatalogSnapshotRequest" => &[(1, "repo_keys")],
             "CatalogDocument" => &[(5, "repo_keys_follow")],
@@ -310,4 +311,43 @@ async fn floor_refuses_unnamed_local_desktop_handshakes() {
         .handshake(handshake(true, None))
         .await
         .unwrap();
+}
+
+#[test]
+fn archive_stopped_request_is_fail_closed_for_older_agents() {
+    use crate::agentd::protocol::v6::{
+        ArchiveFinishedTasksAction, StoppedTaskArchive, TaskWorkspaceScope,
+    };
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyArchive {
+        #[prost(message, optional, tag = "1")]
+        workspace: Option<TaskWorkspaceScope>,
+    }
+
+    let workspace = TaskWorkspaceScope {
+        dir: "/fixture".into(),
+        root: "/fixture".into(),
+        remote_id: None,
+    };
+    let stopped = ArchiveFinishedTasksAction {
+        workspace: None,
+        stopped: Some(StoppedTaskArchive {
+            workspace: Some(workspace.clone()),
+            workspace_uid: None,
+        }),
+    };
+    let old_request = LegacyArchive::decode(stopped.encode_to_vec().as_slice()).unwrap();
+    assert!(
+        old_request.workspace.is_none(),
+        "the old action must reject missing scope"
+    );
+
+    let old_request = LegacyArchive {
+        workspace: Some(workspace.clone()),
+    };
+    let finished =
+        ArchiveFinishedTasksAction::decode(old_request.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(finished.workspace, Some(workspace));
+    assert!(finished.stopped.is_none());
 }

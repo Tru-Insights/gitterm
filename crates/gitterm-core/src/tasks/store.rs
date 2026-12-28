@@ -316,13 +316,23 @@ impl TaskStore {
             return Ok(());
         }
         let mut candidate = self.document.as_ref().clone();
+        let slots = (tasks.len() > 1).then(|| {
+            self.tasks()
+                .iter()
+                .enumerate()
+                .map(|(slot, task)| (task.task_id.as_str(), slot))
+                .collect::<HashMap<_, _>>()
+        });
         let mut changed = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let Some(index) = candidate
-                .tasks
-                .iter()
-                .position(|existing| existing.task_id == task.task_id)
-            else {
+            let index = match &slots {
+                Some(slots) => slots.get(task.task_id.as_str()).copied(),
+                None => self
+                    .tasks()
+                    .iter()
+                    .position(|existing| existing.task_id == task.task_id),
+            };
+            let Some(index) = index else {
                 return Err(TaskStoreError::new(
                     "replace",
                     &self.path,
@@ -993,6 +1003,24 @@ impl TaskStore {
             .rev()
             .filter(|delegation| delegation.status == DelegationStatus::Interrupted)
             .collect()
+    }
+
+    pub fn delegations_blocking_stopped_archive(&self) -> HashSet<&str> {
+        self.delegations()
+            .iter()
+            .filter(|delegation| {
+                delegation.status.is_active() || delegation.worker_recovery_required
+            })
+            .filter_map(|delegation| delegation.child.task_id())
+            .collect()
+    }
+
+    pub fn delegation_task_archived(&self, delegation: &Delegation) -> bool {
+        delegation
+            .child
+            .task_id()
+            .and_then(|id| self.get(id))
+            .is_some_and(|task| task.lifecycle == TaskLifecycle::Archived)
     }
 
     pub fn delegations(&self) -> &[Delegation] {

@@ -7,9 +7,8 @@
 //! output is the same event stream the live parser produces, minus timing,
 //! usage and cost (the transcript does not carry per-turn usage).
 //!
-//! Only `user` and `assistant` lines matter. Everything else the CLI writes
-//! (`mode`, `file-history-*`, `cost-state`, hook summaries, sidechains) is
-//! bookkeeping and is skipped.
+//! Claude's saved conversations record assistant errors and user interrupt
+//! markers. The final `result` frame is only available in the live stream.
 //!
 //! Subagents get the lifecycle the live stream gives them: a
 //! `SubagentEvent` start after each Agent call, and an end with the
@@ -24,6 +23,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::types::{DeliveryCard, HarnessEvent, ItemKind, TurnStatus};
+use crate::harness::claude_parser::ClaudeTurn;
 
 /// Longest tool result carried into the timeline. The chat page shows at
 /// most this much of an output; keeping more only bloats the replay payload
@@ -119,10 +119,13 @@ pub fn parse_claude_transcript(text: &str) -> Vec<TranscriptEntry> {
 /// turn end has no timestamp: the next prompt's time includes idle time.
 pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
     let mut out = Vec::new();
-    // Whether assistant activity has been emitted since the last turn end;
-    // the transcript has no turn markers, so a new user prompt (or the end
-    // of the file) closes the turn.
+    // An ordinary turn closes at the next user prompt or EOF once there
+    // was assistant activity. An interrupt can also end a prompt that
+    // never received a response.
     let mut turn_open = false;
+    let mut prompt_pending = false;
+    let mut turn = ClaudeTurn::default();
+    let mut last_message_id = None;
     // Agent calls seen, and the background ones still awaiting their
     // completion notice.
     let mut agent_calls: HashSet<String> = HashSet::new();
@@ -137,7 +140,7 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v["isMeta"].as_bool().unwrap_or(false) || v["isSidechain"].as_bool().unwrap_or(false) {
+        if v["isMeta"] == true || v["isSidechain"] == true || !v["parent_tool_use_id"].is_null() {
             continue;
         }
         let at = v["timestamp"].as_str().map(str::to_string);
@@ -193,10 +196,26 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
                             if turn_open {
                                 out.push(TimedEntry {
                                     at: None,
-                                    entry: TranscriptEntry::Harness(turn_completed()),
+                                    entry: TranscriptEntry::Harness(turn_completed(&turn)),
                                 });
                                 turn_open = false;
                             }
+                            turn = ClaudeTurn::default();
+                            last_message_id = None;
+                            prompt_pending = true;
+                        }
+                        TranscriptEntry::Harness(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Interrupted,
+                            ..
+                        }) => {
+                            if turn_open || prompt_pending {
+                                out.push(timed(entry));
+                            }
+                            turn_open = false;
+                            prompt_pending = false;
+                            turn = ClaudeTurn::default();
+                            last_message_id = None;
+                            continue;
                         }
                         TranscriptEntry::Harness(_) => turn_open = true,
                     }
@@ -212,11 +231,23 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
                 }
             }
             Some("assistant") => {
+                let message_id = v["message"]["id"].as_str();
+                if message_id.is_none() || message_id != last_message_id.as_deref() {
+                    turn.start_message();
+                    last_message_id = message_id.map(str::to_owned);
+                }
+                if turn.observe_assistant(&v) {
+                    turn_open = true;
+                    continue;
+                }
                 let events = assistant_events(&v["message"]["content"]);
                 if !events.is_empty() {
                     turn_open = true;
                 }
                 for event in events {
+                    if let HarnessEvent::TextDelta(text) = &event {
+                        turn.append_text(text);
+                    }
                     let started_tool = match &event {
                         HarnessEvent::ItemStarted {
                             id,
@@ -276,7 +307,7 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
     if turn_open {
         out.push(TimedEntry {
             at: None,
-            entry: TranscriptEntry::Harness(turn_completed()),
+            entry: TranscriptEntry::Harness(turn_completed(&turn)),
         });
     }
     out
@@ -392,25 +423,27 @@ fn tag(text: &str, name: &str) -> Option<String> {
     Some(text[start..end].trim().to_string())
 }
 
-fn turn_completed() -> HarnessEvent {
+fn turn_completed(turn: &ClaudeTurn) -> HarnessEvent {
+    turn_end(turn.status_without_result())
+}
+
+fn turn_end(status: TurnStatus) -> HarnessEvent {
     HarnessEvent::TurnCompleted {
-        status: TurnStatus::Completed,
+        status,
         usage: Value::Null,
         cost_usd: None,
         rate_limit: None,
     }
 }
 
-/// Prompts and tool results carried by one `user` line. The CLI records
-/// its own injected messages (`<local-command-caveat>`, `<system-reminder>`
-/// wrappers, ...) as user text starting with `<`; those are not the
-/// human's words and are dropped.
 /// What an image block reads as in restored text.
 const IMAGE_MARKER: &str = "[image]";
 
+/// Prompts, interrupts and tool results carried by one `user` line.
+/// The CLI's injected wrappers start with `<` and are dropped.
 fn user_entries(content: &Value) -> Vec<TranscriptEntry> {
     match content {
-        Value::String(text) => human_prompt(text).into_iter().collect(),
+        Value::String(text) => user_text_entry(text).into_iter().collect(),
         Value::Array(blocks) => {
             let mut out = Vec::new();
             let mut text = String::new();
@@ -446,17 +479,21 @@ fn user_entries(content: &Value) -> Vec<TranscriptEntry> {
                     _ => {}
                 }
             }
-            out.extend(human_prompt(&text));
+            out.extend(user_text_entry(&text));
             out
         }
         _ => Vec::new(),
     }
 }
 
-fn human_prompt(text: &str) -> Option<TranscriptEntry> {
-    let trimmed = text.trim();
-    (!trimmed.is_empty() && !is_cli_injected(trimmed))
-        .then(|| TranscriptEntry::UserPrompt(text.to_string()))
+fn user_text_entry(text: &str) -> Option<TranscriptEntry> {
+    match text.trim() {
+        "[Request interrupted by user]" | "[Request interrupted by user for tool use]" => {
+            Some(TranscriptEntry::Harness(turn_end(TurnStatus::Interrupted)))
+        }
+        trimmed if trimmed.is_empty() || is_cli_injected(trimmed) => None,
+        _ => Some(TranscriptEntry::UserPrompt(text.to_string())),
+    }
 }
 
 fn is_cli_injected(text: &str) -> bool {
@@ -1134,10 +1171,10 @@ mod tests {
                     is_error: false,
                 }),
                 Harness(H::TextDelta("Two files.".into())),
-                Harness(turn_completed()),
+                Harness(turn_end(TurnStatus::Completed)),
                 UserPrompt("thanks".into()),
                 Harness(H::TextDelta("Welcome.".into())),
-                Harness(turn_completed()),
+                Harness(turn_end(TurnStatus::Completed)),
             ]
         );
     }
@@ -1163,6 +1200,49 @@ mod tests {
             entries,
             vec![TranscriptEntry::UserPrompt("real question".into())]
         );
+    }
+
+    #[test]
+    fn saved_interrupt_markers_close_the_turn_without_becoming_prompts() {
+        let user = |content: Value| {
+            line(
+                json!({"type":"user","isSidechain":false,"message":{"role":"user","content":content}}),
+            )
+        };
+        for marker in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            for text in [marker.to_owned(), format!("{marker}\n")] {
+                for content in [json!(text), json!([{"type":"text","text":text}])] {
+                    let source = [
+                        user(json!("Start this turn")),
+                        user(content.clone()),
+                        user(content),
+                        user(json!("Try again")),
+                        assistant(json!([{"type":"text","text":"Finished."}])),
+                    ]
+                    .join("\n");
+                    assert_eq!(
+                        parse_claude_transcript(&source),
+                        [
+                            TranscriptEntry::UserPrompt("Start this turn".into()),
+                            TranscriptEntry::Harness(turn_end(TurnStatus::Interrupted)),
+                            TranscriptEntry::UserPrompt("Try again".into()),
+                            TranscriptEntry::Harness(HarnessEvent::TextDelta("Finished.".into())),
+                            TranscriptEntry::Harness(turn_end(TurnStatus::Completed)),
+                        ],
+                        "{text:?}"
+                    );
+                }
+            }
+            let prompt = format!("Explain the message {marker}.");
+            let source = user(json!([{"type":"text","text":prompt}]));
+            assert_eq!(
+                parse_claude_transcript(&source),
+                [TranscriptEntry::UserPrompt(prompt)]
+            );
+        }
     }
 
     #[test]

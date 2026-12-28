@@ -80,17 +80,38 @@ impl TaskHostOwner {
     pub(crate) fn archive_finished(
         &self,
         workspace: gitterm_core::remote::client::TaskWorkspaceScope,
+        stopped: Option<Option<String>>,
         cx: &Context<Self>,
     ) -> Result<Task<Result<ArchiveFinishedReceipt, String>>, String> {
-        use gitterm_core::remote::client::{ArchiveFinishedTasksAction, HostAction};
+        use gitterm_core::remote::client::{
+            ArchiveFinishedTasksAction, HostAction, StoppedTaskArchive,
+        };
         let link = self.mirror_link()?;
         Ok(cx.background_spawn(async move {
-            let action = HostAction::ArchiveFinishedTasks(ArchiveFinishedTasksAction {
-                workspace: Some(workspace),
+            let stopped_archive = stopped.is_some();
+            let action = HostAction::ArchiveFinishedTasks(match stopped {
+                Some(workspace_uid) => ArchiveFinishedTasksAction {
+                    workspace: None,
+                    stopped: Some(StoppedTaskArchive {
+                        workspace: Some(workspace),
+                        workspace_uid,
+                    }),
+                },
+                None => ArchiveFinishedTasksAction {
+                    workspace: Some(workspace),
+                    stopped: None,
+                },
             });
             let reply = link.host_action(action).map_err(|error| {
-                if error.contains("HostAction requires an action") {
-                    "Update the GitTerm agent to archive finished tasks".to_owned()
+                if error.contains("HostAction requires an action")
+                    || (stopped_archive && error.contains("Select a task workspace"))
+                {
+                    let kind = if stopped_archive {
+                        "stopped"
+                    } else {
+                        "finished"
+                    };
+                    format!("Update the GitTerm agent to archive {kind} tasks")
                 } else {
                     error
                 }

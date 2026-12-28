@@ -66,21 +66,38 @@ pub(super) fn archive_finished(
     action: super::protocol::v6::ArchiveFinishedTasksAction,
 ) -> Result<Value, String> {
     use super::task_presence::{archivable, Scope};
-    let scope = Scope::from_wire(action.workspace.ok_or("Select a task workspace")?)?;
+    use gitterm_core::tasks::AttemptState;
+
+    let (scope, stopped) = match (action.workspace, action.stopped) {
+        (Some(workspace), None) => (Scope::from_wire(workspace)?, None),
+        (None, Some(stopped)) => {
+            let scope = stopped.workspace.clone().ok_or("Select a task workspace")?;
+            (Scope::from_wire(scope)?, Some(stopped))
+        }
+        (Some(_), Some(_)) => return Err("Select one archive operation".into()),
+        (None, None) => return Err("Select a task workspace".into()),
+    };
+    let scope = scope.resolve();
     let store = exec
         .host
         .store()
         .as_ref()
         .ok_or("GitTerm's task store is unavailable")?;
-    let eligible = archivable(store, &scope.resolve())
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut errors = Vec::new();
+    let eligible = if let Some(stopped) = &stopped {
+        let (eligible, busy) = stopped_archive_candidates(exec, store, &scope, stopped)?;
+        // The list already leaves these out of its count.
+        if busy != 0 && eligible.is_empty() {
+            errors.push(format!("{busy} tasks still have open sessions, queued work, active delegations, or workers that need to finish closing."));
+        }
+        eligible
+    } else {
+        archivable(store, &scope)
+    };
     let stamp = chrono::Utc::now().to_rfc3339();
     let mut updates = Vec::new();
     let mut archived = Vec::new();
-    let mut errors = Vec::new();
-    for mut task in eligible {
+    for task in eligible {
         // Keep the single-task archive's recovery fence and service gate.
         if !task.worker_recovery_fences.is_empty() {
             errors.push(format!(
@@ -99,16 +116,94 @@ pub(super) fn archive_finished(
             errors.push(format!("Archive {}: {error}", task.task_id));
             continue;
         }
+        let mut task = task.clone();
+        if let Some(attempt) = task.active_attempt_id.take().and_then(|id| {
+            task.attempts
+                .iter_mut()
+                .find(|attempt| attempt.attempt_id == id)
+        }) {
+            attempt.state = AttemptState::Stopped;
+            attempt.ended_at = Some(stamp.clone());
+        }
         archived.push(task.task_id.clone());
         task.lifecycle = TaskLifecycle::Archived;
         task.archived_at = Some(stamp.clone());
         task.updated_at.clone_from(&stamp);
         updates.push(task);
     }
-    store_mut(exec)?
-        .replace_many(updates)
-        .map_err(|error| error.to_string())?;
+    if let Err(error) = store_mut(exec)?.replace_many(updates) {
+        if stopped.is_none() {
+            return Err(error.to_string());
+        }
+        archived.clear();
+        errors.push(error.to_string());
+    }
     Ok(json!({ "archived": archived, "errors": errors }))
+}
+
+#[cfg(target_os = "macos")]
+fn stopped_archive_candidates<'a>(
+    exec: &AgentExecutor,
+    store: &'a TaskStore,
+    scope: &super::task_presence::Scope,
+    stopped: &super::protocol::v6::StoppedTaskArchive,
+) -> Result<(Vec<&'a gitterm_core::tasks::TaskRecord>, usize), String> {
+    use std::collections::HashSet;
+
+    // The committed catalog includes open tabs with no active turn. Worker ownership
+    // and the launch queue are serialized by the same executor as this write.
+    let workspaces = exec
+        .callers
+        .workspace_document()
+        .ok_or("Can't check open task tabs: the workspace catalog is unavailable")?
+        .map_err(|error| format!("Can't check open task tabs: {error}"))?;
+    let tabs = workspaces
+        .workspaces
+        .iter()
+        .filter(|row| row.may_hold_live_tabs())
+        .flat_map(|row| &row.tabs);
+    let open_sessions: HashSet<_> = tabs
+        .clone()
+        .filter_map(|tab| tab.task_session_id.as_deref())
+        .collect();
+    let mut busy_tasks = store.delegations_blocking_stopped_archive();
+    busy_tasks.extend(tabs.filter_map(|tab| tab.task_id.as_deref()));
+    let workers = exec.workers.session_states();
+    busy_tasks.extend(
+        workers
+            .iter()
+            .filter_map(|state| state.target.task_id.as_deref()),
+    );
+    busy_tasks.extend(
+        exec.host
+            .launch_queue()
+            .iter()
+            .map(|entry| entry.task_id.as_str()),
+    );
+
+    let mut paths = HashMap::new();
+    let mut count_busy = 0;
+    let eligible = store
+        .tasks()
+        .iter()
+        .filter(|task| {
+            if !task.stopped_archive_lifecycle()
+                || !task.belongs_to_archive_workspace(stopped.workspace_uid.as_deref())
+                || !scope.contains(task, &mut paths)
+            {
+                return false;
+            }
+            let busy = busy_tasks.contains(task.task_id.as_str())
+                || task
+                    .sessions
+                    .iter()
+                    .any(|session| open_sessions.contains(session.task_session_id.as_str()));
+            let eligible = task.can_archive_stopped(busy);
+            count_busy += usize::from(!eligible);
+            eligible
+        })
+        .collect();
+    Ok((eligible, count_busy))
 }
 
 pub(super) fn cancel_queue(exec: &mut AgentExecutor, task_id: String) -> Result<(), String> {

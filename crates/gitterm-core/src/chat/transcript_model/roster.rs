@@ -53,6 +53,32 @@ pub struct RosterCounts {
     pub done: usize,
 }
 
+const STOPPED_ROW_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+fn expired_stopped(row: &RosterEntry, now_ms: u64) -> bool {
+    matches!(row.state, WorkerState::Blocked | WorkerState::Failed)
+        && row
+            .ended_at_ms
+            .is_some_and(|ended| now_ms.saturating_sub(ended) > STOPPED_ROW_MAX_AGE_MS)
+}
+
+/// Rows that survive display-time ageing. Keep a chat-owned parent while any
+/// child remains visible, including a live or still-current stopped child.
+fn retained_ids(input: &[RosterEntry], now_ms: u64) -> std::collections::HashSet<&str> {
+    let mut retained: std::collections::HashSet<_> = input
+        .iter()
+        .filter(|row| !expired_stopped(row, now_ms))
+        .map(|row| row.id.as_str())
+        .collect();
+    let parents: Vec<_> = input
+        .iter()
+        .filter(|row| retained.contains(row.id.as_str()))
+        .filter_map(|row| exec_parent(&row.id))
+        .collect();
+    retained.extend(parents);
+    retained
+}
+
 impl RosterCounts {
     pub fn total(self) -> usize {
         self.waiting + self.blocked + self.failed + self.running + self.queued + self.done
@@ -77,10 +103,13 @@ impl RosterCounts {
 pub fn visible_counts(
     input: &[RosterEntry],
     hidden: &std::collections::HashSet<String>,
+    now_ms: u64,
 ) -> RosterCounts {
     let mut counts = RosterCounts::default();
+    let retained = retained_ids(input, now_ms);
     for row in input.iter().filter(|row| {
-        !hidden.contains(&row.id)
+        retained.contains(row.id.as_str())
+            && !hidden.contains(&row.id)
             && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
     }) {
         match row.state {
@@ -116,13 +145,18 @@ pub fn hideable_finished<'a>(
 
 /// Preserve host-only order; merge chat-owned rows like Iced: live, then newest.
 pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
-    let mut ordered: Vec<_> = input.iter().collect();
+    let retained = retained_ids(input, now_ms);
+    let mut ordered: Vec<_> = input
+        .iter()
+        .filter(|row| retained.contains(row.id.as_str()))
+        .collect();
     if input
         .iter()
         .any(|row| row.id.starts_with("cx:") || row.id.starts_with("sub:"))
     {
-        let mut top: Vec<_> = input
+        let mut top: Vec<_> = ordered
             .iter()
+            .copied()
             .filter(|row| exec_parent(&row.id).is_none())
             .collect();
         top.sort_by(|a, b| {
@@ -136,11 +170,10 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
         ordered = top
             .into_iter()
             .flat_map(|row| {
-                std::iter::once(row).chain(
-                    input
-                        .iter()
-                        .filter(move |child| exec_parent(&child.id) == Some(row.id.as_str())),
-                )
+                std::iter::once(row).chain(input.iter().filter(|child| {
+                    retained.contains(child.id.as_str())
+                        && exec_parent(&child.id) == Some(row.id.as_str())
+                }))
             })
             .collect();
     }
@@ -266,7 +299,7 @@ mod tests {
         ];
         let hidden = ["done".to_owned()].into_iter().collect();
         assert_eq!(
-            visible_counts(&input, &hidden),
+            visible_counts(&input, &hidden, 0),
             RosterCounts {
                 waiting: 1,
                 blocked: 1,
@@ -276,7 +309,7 @@ mod tests {
                 done: 2,
             }
         );
-        let counts = visible_counts(&input, &hidden);
+        let counts = visible_counts(&input, &hidden, 0);
         assert_eq!(counts.summary_state(), Some(WorkerState::Waiting));
         assert_eq!(
             RosterCounts {
@@ -307,7 +340,156 @@ mod tests {
             .summary_state(),
             Some(WorkerState::Done)
         );
-        assert_eq!(visible_counts(&[], &hidden).total(), 0);
+        assert_eq!(visible_counts(&[], &hidden, 0).total(), 0);
+    }
+
+    #[test]
+    fn stopped_rows_age_at_draw_time_and_counts_match_rows() {
+        let hour = 60 * 60 * 1_000;
+        let now = 200 * hour;
+        let row = |id: &str, state, ended_at_ms| RosterEntry {
+            id: id.into(),
+            name: id.into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state,
+            started_at_ms: None,
+            ended_at_ms,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
+        };
+        let input = vec![
+            row("blocked-23h", WorkerState::Blocked, Some(now - 23 * hour)),
+            row("failed-23h", WorkerState::Failed, Some(now - 23 * hour)),
+            row("blocked-24h", WorkerState::Blocked, Some(now - 24 * hour)),
+            row("blocked-25h", WorkerState::Blocked, Some(now - 25 * hour)),
+            row("failed-25h", WorkerState::Failed, Some(now - 25 * hour)),
+            row("blocked-no-end", WorkerState::Blocked, None),
+            row("live-5d", WorkerState::Running, Some(now - 5 * 24 * hour)),
+        ];
+        let hidden = std::collections::HashSet::new();
+        let shown = rows(&input, now);
+        assert_eq!(
+            shown.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            [
+                "blocked-23h",
+                "failed-23h",
+                "blocked-24h",
+                "blocked-no-end",
+                "live-5d"
+            ]
+        );
+        assert_eq!(visible_counts(&input, &hidden, now).total(), shown.len());
+
+        // The same projection is re-evaluated when drawn later; it needs no
+        // input mutation or timer to age out the previously current row.
+        assert!(rows(&input, now + 2 * hour)
+            .iter()
+            .all(|row| row.id != "blocked-23h"));
+        assert_eq!(
+            visible_counts(&input, &hidden, now + 2 * hour).total(),
+            rows(&input, now + 2 * hour).len()
+        );
+    }
+
+    #[test]
+    fn stopped_host_rows_age_in_a_chat_that_also_has_subagent_rows() {
+        let hour = 60 * 60 * 1_000;
+        let now = 100 * hour;
+        let entry = |id: &str, state, ended_at_ms| RosterEntry {
+            id: id.into(),
+            name: id.into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state,
+            started_at_ms: None,
+            ended_at_ms,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
+        };
+        let input = [
+            entry("sub:reviewer", WorkerState::Running, None),
+            entry("dlg:old", WorkerState::Failed, Some(now - 72 * hour)),
+            entry("dlg:current", WorkerState::Blocked, Some(now - hour)),
+        ];
+        let shown = rows(&input, now);
+        assert!(shown.iter().all(|row| row.id != "dlg:old"));
+        assert_eq!(shown.len(), 2);
+        assert_eq!(
+            visible_counts(&input, &Default::default(), now).total(),
+            shown.len()
+        );
+    }
+
+    #[test]
+    fn aged_chat_owned_child_does_not_remove_parent_with_current_child() {
+        let hour = 60 * 60 * 1_000;
+        let now = 100 * hour;
+        let entry = |id: &str, state, ended_at_ms| RosterEntry {
+            id: id.into(),
+            name: id.into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state,
+            started_at_ms: None,
+            ended_at_ms,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
+        };
+        let input = [
+            entry("cx:parent", WorkerState::Failed, Some(now - 30 * hour)),
+            entry("cx:parent:old", WorkerState::Failed, Some(now - 25 * hour)),
+            entry("cx:parent:current", WorkerState::Blocked, Some(now - hour)),
+        ];
+        assert_eq!(
+            rows(&input, now)
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cx:parent", "cx:parent:current"]
+        );
+    }
+
+    #[test]
+    fn three_hundred_delegations_age_and_count_in_one_projection() {
+        let now = 200 * 60 * 60 * 1_000;
+        let input: Vec<_> = (0..300)
+            .map(|index| RosterEntry {
+                id: format!("dlg:{index}"),
+                name: "Worker".into(),
+                model: String::new(),
+                checkout: String::new(),
+                activity: String::new(),
+                state: if index < 100 {
+                    WorkerState::Failed
+                } else if index < 200 {
+                    WorkerState::Blocked
+                } else {
+                    WorkerState::Running
+                },
+                started_at_ms: None,
+                ended_at_ms: Some(if index < 150 {
+                    now - 25 * 60 * 60 * 1_000
+                } else {
+                    now
+                }),
+                duration_ms: None,
+                tokens: None,
+                sequence: index,
+            })
+            .collect();
+        let counts = visible_counts(&input, &Default::default(), now);
+        assert_eq!(rows(&input, now).len(), 150);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(counts.blocked, 50);
+        assert_eq!(counts.running, 100);
+        assert_eq!(counts.total(), 150);
     }
     #[test]
     fn hide_finished_keeps_a_done_parent_with_a_non_done_child() {

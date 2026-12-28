@@ -166,6 +166,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let missing = || format!("Task {} is not available", launch.task_id);
         let store = self.host.store().as_ref().ok_or_else(missing)?;
         let task = store.get(&launch.task_id).cloned().ok_or_else(missing)?;
+        if task.lifecycle == TaskLifecycle::Archived {
+            return Err("Archived tasks cannot start workers".into());
+        }
         if let Some(fence) = task.worker_recovery_fences.first() {
             return Err(format!(
                 "Worker recovery required before launch: {}",
@@ -544,6 +547,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .get(task_id)
             .cloned()
             .ok_or("Task is no longer in the task store")?;
+        if task.lifecycle == TaskLifecycle::Archived {
+            return Err("Archived tasks cannot resume workers".into());
+        }
         if let Some(fence) = task.worker_recovery_fences.first() {
             return Err(format!(
                 "Worker recovery required before resume: {}",

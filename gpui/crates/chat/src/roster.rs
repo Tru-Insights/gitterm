@@ -77,6 +77,7 @@ pub(crate) fn render_summary(
 pub(crate) fn render(
     input: &[RosterEntry],
     hidden: &std::collections::HashSet<String>,
+    now_ms: u64,
     appearance: crate::ChatAppearance,
     scroll: &gpui::ScrollHandle,
     clocks: &mut std::collections::HashMap<String, gpui::Entity<Clock>>,
@@ -88,7 +89,7 @@ pub(crate) fn render(
     };
     use gpui_component::button::Button;
     let palette = appearance.palette();
-    let rows: Vec<_> = rows(input, crate::composer::now_ms())
+    let rows: Vec<_> = rows(input, now_ms)
         .into_iter()
         .filter(|row| {
             !hidden.contains(&row.id)

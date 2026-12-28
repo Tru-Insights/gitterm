@@ -1295,7 +1295,15 @@ message SnapshotMaintenanceAction {
 message SetRoutingPinAction { string pin_json = 1; }
 message IndexOlderChatsAction {}
 message ArchiveTaskAction { string task_id = 1; }
-message ArchiveFinishedTasksAction { TaskWorkspaceScope workspace = 1; }
+message ArchiveFinishedTasksAction {
+  TaskWorkspaceScope workspace = 1;
+  // Send without field 1 so an older agent rejects the request.
+  StoppedTaskArchive stopped = 2;
+}
+message StoppedTaskArchive {
+  TaskWorkspaceScope workspace = 1;
+  optional string workspace_uid = 2;
+}
 message TaskWorkspaceScope {
   string dir = 1;
   string root = 2;
@@ -1460,6 +1468,7 @@ message WatchTasksEvent {
   TaskPresenceUpdate task_presence = 8;
   // Absent on the first snapshot or when the recipient needs a fresh seed.
   TaskDurableChanges durable_changes = 9;
+  repeated string archive_busy_task_ids = 10;
 }
 message TaskDurableChanges {
   repeated TaskStoreRow tasks = 1;

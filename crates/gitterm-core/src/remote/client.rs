@@ -152,8 +152,9 @@ pub use super::protocol::v6::{
     DismissDelegationAction, HostActionRequest, HostActionResponse, IndexOlderChatsAction,
     LaunchFromUiAction, PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction,
     ResumeTaskWorkerAction, SendDelegationAction, SetRoutingPinAction, StopTaskAction,
-    TaskControlRequest, TaskControlResponse, TaskPresenceUpdate, TaskProgressRow,
-    TaskProgressUpdate, TaskWorkerRow, TaskWorkspaceScope, WatchTasksEvent, WatchTasksRequest,
+    StoppedTaskArchive, TaskControlRequest, TaskControlResponse, TaskPresenceUpdate,
+    TaskProgressRow, TaskProgressUpdate, TaskWorkerRow, TaskWorkspaceScope, WatchTasksEvent,
+    WatchTasksRequest,
 };
 
 pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";

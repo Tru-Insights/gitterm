@@ -159,6 +159,27 @@ impl Chrome {
             self.task_rail.update(cx, |_, cx| cx.notify());
         }
     }
+    pub(super) fn archive_busy_tasks_changed(
+        &self,
+        panel: &Entity<task_panel::TaskPanel>,
+        host: &Entity<task_host::TaskHostOwner>,
+        before: &[String],
+        cx: &mut App,
+    ) {
+        if !self.task_rail_visible.get() {
+            return;
+        }
+        let changed = self.task_input.borrow().as_ref().is_some_and(|inputs| {
+            let panel = panel.read(cx);
+            !inputs.compact
+                && panel.cached_stopped_count(inputs, before)
+                    != panel.cached_stopped_count(inputs, host.read(cx).archive_busy_tasks())
+        });
+        if changed {
+            self.redraw_task_rail(cx);
+        }
+    }
+
     pub(super) fn set_task_rail_visible(&self, visible: bool, cx: &mut App) {
         if self.task_rail_visible.replace(visible) != visible && visible {
             self.invalidate_task_rail(cx);

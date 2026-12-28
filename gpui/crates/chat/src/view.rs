@@ -504,7 +504,10 @@ impl ChatView {
         }
         self.roster = rows;
         self.refresh_external_roster();
-        if roster::visible_counts(&self.roster, &self.roster_hidden).total() == 0 {
+        if roster::visible_counts(&self.roster, &self.roster_hidden, crate::composer::now_ms())
+            .total()
+            == 0
+        {
             self.roster_open = false;
             self.roster_clocks.clear();
         }
@@ -570,7 +573,13 @@ impl ChatView {
             roster::RosterOutcome::Open { id } | roster::RosterOutcome::Dismiss { id } => id,
             _ => return,
         };
-        if !self.roster.iter().any(|row| &row.id == id) || self.roster_hidden.contains(id) {
+        let now_ms = crate::composer::now_ms();
+        if !roster::rows(&self.roster, now_ms)
+            .iter()
+            .any(|row| &row.id == id)
+            || self.roster_hidden.contains(id)
+            || roster::exec_parent(id).is_some_and(|parent| self.roster_hidden.contains(parent))
+        {
             return;
         }
         match &outcome {
@@ -590,7 +599,10 @@ impl ChatView {
     }
 
     fn finish_roster_dismissal(&mut self, cx: &mut Context<Self>) {
-        if roster::visible_counts(&self.roster, &self.roster_hidden).total() == 0 {
+        if roster::visible_counts(&self.roster, &self.roster_hidden, crate::composer::now_ms())
+            .total()
+            == 0
+        {
             self.roster_open = false;
             self.roster_clocks.clear();
         }
@@ -2206,7 +2218,9 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
         let palette = self.appearance.palette();
-        let roster_counts = roster::visible_counts(&self.roster, &self.roster_hidden);
+        let roster_now_ms = crate::composer::now_ms();
+        let roster_counts =
+            roster::visible_counts(&self.roster, &self.roster_hidden, roster_now_ms);
         // `set_read_only` has no window; the placeholder follows it here.
         let placeholder = self
             .composer_state
@@ -2438,6 +2452,7 @@ impl Render for ChatView {
                             .child(roster::render(
                                 &self.roster,
                                 &self.roster_hidden,
+                                roster_now_ms,
                                 self.appearance,
                                 &self.roster_scroll,
                                 &mut self.roster_clocks,

@@ -1,9 +1,7 @@
 //! The native Claude process loop used by the agent and the legacy Iced host.
 use super::Launch;
 use crate::chat::runtime::{reject_queued, DeliveryOutcome, EventSink, RuntimeCommand};
-use crate::chat::types::{
-    HarnessCommand, HarnessEvent, RuntimeDecision, RuntimeRequestKind, TurnStatus,
-};
+use crate::chat::types::{HarnessCommand, HarnessEvent, RuntimeDecision, RuntimeRequestKind};
 use crate::harness::claude_parser::{
     confirm_effort, control_request_frame, control_response_frame, permission_result,
     user_message_frame, ClaudeFrameParser, ControlResponseBody, HostRequest, ParsedFrame,
@@ -539,7 +537,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         harness_log(&format!("wire log write failed: {e}"));
                     }
                 }
-                for frame in parser.parse_line(&line) {
+                for frame in parser.parse_line_with_interrupt(&line, interrupt_requested) {
                     match frame {
                         ParsedFrame::Event(ev) => {
                             let ev = match ev {
@@ -562,14 +560,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                                         io.emit(HarnessEvent::Error("Turn snapshot publication timed out; history may be incomplete".into()));
                                     }
                                     in_turn = false;
-                                    let status = match status {
-                                        TurnStatus::Failed(_) if interrupt_requested => {
-                                            TurnStatus::Interrupted
-                                        }
-                                        other => other,
-                                    };
                                     interrupt_requested = false;
-                                    harness_log(&format!("turn completed: {status:?} cost={cost_usd:?}"));
                                     // A request still open when its turn ends is moot.
                                     for (request_id, _) in pending.drain() {
                                         io.emit(HarnessEvent::RuntimeRequestResolved { request_id });

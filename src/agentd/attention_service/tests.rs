@@ -1168,6 +1168,16 @@ async fn delegation_results_seed_a_catalog_parent_and_visit_clears_them() {
     while viewer.events.try_recv().is_ok() {}
     app.hub.task_commits(&store, [], [0, 1, 2], false);
     assert!(viewer.events.try_recv().is_err());
+
+    store.archive(TASK, STAMP).unwrap();
+    app.hub.task_commits(&store, [0], [], false);
+    assert_eq!(reason(&app), pb::SessionAttentionReason::Unspecified);
+    store
+        .complete_delegation(&blocked, delegation_result(), STAMP)
+        .unwrap();
+    app.hub.task_commits(&store, [], [2], false);
+    assert_eq!(reason(&app), pb::SessionAttentionReason::Unspecified);
+    assert!(viewer.events.try_recv().is_err());
 }
 
 #[tokio::test]

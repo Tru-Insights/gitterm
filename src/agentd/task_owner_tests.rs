@@ -108,6 +108,7 @@ async fn archive_finished_rechecks_the_folder_at_action_time() {
         action: Some(host_action_request::Action::ArchiveFinishedTasks(
             ArchiveFinishedTasksAction {
                 workspace: Some(scope),
+                stopped: None,
             },
         )),
     };
@@ -137,6 +138,313 @@ async fn archive_finished_rechecks_the_folder_at_action_time() {
         actual.get("fixture-1").unwrap().lifecycle,
         TaskLifecycle::Archived
     );
+    drop(watch);
+    owner.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
+    use super::super::task_presence::tests::fixture_task;
+    use gitterm_core::workspace_config::{initial_workspace, WorkspacesFile};
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let workspace = desktop.path().canonicalize().unwrap();
+    let checkout = workspace.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let sentinel = checkout.join("transcript.txt");
+    std::fs::write(&sentinel, "fixture history").unwrap();
+    let uid = "10000000-0000-4000-8000-000000000002";
+    let sibling_uid = "10000000-0000-4000-8000-000000000003";
+    let mut catalog_row = initial_workspace(&workspace);
+    catalog_row.name = "Fixture".into();
+    catalog_row.workspace_uid = Some(uid.into());
+    catalog_row.tabs[0].session_uid = Some("10000000-0000-4000-8000-000000000004".into());
+    catalog_row.tabs[0].task_id = Some("fixture-150".into());
+    catalog_row.tabs[0].task_session_id = Some("fixture-open-session".into());
+    let mut parked = catalog_row.clone();
+    parked.name = "Parked fixture".into();
+    parked.workspace_uid = Some(sibling_uid.into());
+    parked.active = false;
+    parked.tabs[0].session_uid = Some("10000000-0000-4000-8000-000000000005".into());
+    parked.tabs[0].task_id = Some("fixture-0".into());
+    parked.tabs[0].task_session_id = Some("fixture-parked-session".into());
+    let mut running_park = parked.clone();
+    running_park.name = "Running park fixture".into();
+    running_park.workspace_uid = Some("10000000-0000-4000-8000-000000000006".into());
+    running_park.tabs[0].session_uid = Some("10000000-0000-4000-8000-000000000007".into());
+    running_park.tabs[0].task_id = Some("fixture-1000".into());
+    running_park.tabs[0].task_session_id = Some("fixture-running-park-session".into());
+    running_park.extra.insert(
+        "running_park_id".into(),
+        "10000000-0000-4000-8000-000000000008".into(),
+    );
+    let catalog = WorkspacesFile {
+        workspaces: vec![catalog_row, parked, running_park],
+        ..Default::default()
+    };
+    std::fs::write(
+        workspace.join("workspaces.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    let fixture = |id, lifecycle| {
+        let mut task = fixture_task(id, &workspace, checkout.clone());
+        // Most saved tasks have no uid and carry the repository's name.
+        task.workspace.name = "some-repository".into();
+        task.workspace_uid = (id % 3 == 0).then(|| uid.into());
+        task.lifecycle = lifecycle;
+        if matches!(
+            lifecycle,
+            TaskLifecycle::WaitingForInput | TaskLifecycle::Queued
+        ) {
+            task.active_attempt_id = Some(format!("attempt-{id}"));
+            task.attempts.push(TaskExecutionAttempt {
+                attempt_id: format!("attempt-{id}"),
+                executor: task.executor.clone(),
+                harness: None,
+                state: if lifecycle == TaskLifecycle::Queued {
+                    AttemptState::Queued
+                } else {
+                    AttemptState::WaitingForInput
+                },
+                started_at: task.created_at.clone(),
+                ended_at: None,
+                session_ref: None,
+                failure: None,
+                extra: Default::default(),
+            });
+        }
+        task
+    };
+    let mut tasks: Vec<_> = (0..149)
+        .map(|id| {
+            fixture(
+                id,
+                if id % 2 == 0 {
+                    TaskLifecycle::Stopped
+                } else {
+                    TaskLifecycle::Interrupted
+                },
+            )
+        })
+        .chain((157..1000).map(|id| fixture(id, TaskLifecycle::Completed)))
+        .collect();
+    let mut sibling = fixture(154, TaskLifecycle::Stopped);
+    sibling.workspace_uid = Some(sibling_uid.into());
+    tasks.push(sibling);
+    tasks.push(fixture(1000, TaskLifecycle::Stopped));
+    let document = TaskStoreDocument {
+        tasks,
+        ..Default::default()
+    };
+    std::fs::write(
+        workspace.join("tasks.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+
+    let service = service(&workspace, agent.path());
+    let owner = service.task_host().unwrap();
+    let (before, delegation_records) = owner
+        .update_test_task_store(|store| {
+            let now = "2026-01-01T00:00:00Z";
+            store
+                .insert(fixture(149, TaskLifecycle::WaitingForInput))
+                .unwrap();
+            store
+                .insert(fixture(150, TaskLifecycle::WaitingForInput))
+                .unwrap();
+            let mut queued = fixture(151, TaskLifecycle::Queued);
+            queued.worker_recovery_fences.push(WorkerRecoveryFence {
+                session_id: None,
+                delegation_id: None,
+                reason: WorkerRecoveryReason::MissingIdentity,
+            });
+            store.insert(queued).unwrap();
+            store.insert(fixture(152, TaskLifecycle::Stopped)).unwrap();
+            store.insert(fixture(155, TaskLifecycle::Stopped)).unwrap();
+            store
+                .insert(fixture(156, TaskLifecycle::Interrupted))
+                .unwrap();
+            let mut draining = fixture(153, TaskLifecycle::Interrupted);
+            draining.sessions.push(TaskSessionRecord {
+                task_session_id: "fixture-draining".into(),
+                label: "Draining worker".into(),
+                harness: None,
+                conversation: None,
+                objective_delivery: Default::default(),
+                launch_identity: None,
+                worker: Some(Box::new(WorkerSessionFacts {
+                    guarded: true,
+                    ..Default::default()
+                })),
+                extra: Default::default(),
+                created_at: now.into(),
+                updated_at: now.into(),
+            });
+            store.insert(draining).unwrap();
+            for (task, status) in [
+                (0, DelegationStatus::Interrupted),
+                (152, DelegationStatus::Running),
+                (155, DelegationStatus::Requested),
+            ] {
+                let mut delegation = Delegation::new_requested(
+                    NewDelegation {
+                        kind: DelegationKind::Implement,
+                        parent: DelegationParent {
+                            session_uid: FIXTURE_PARENT_UID.into(),
+                            chat_session_id: None,
+                            workspace: "Fixture".into(),
+                            cwd: workspace.clone(),
+                        },
+                        child: DelegationChild::TaskSession {
+                            task_id: format!("fixture-{task}"),
+                            task_session_id: None,
+                            conversation: None,
+                            preset_name: None,
+                            model: None,
+                            role: None,
+                        },
+                        brief: "Fixture delegation".into(),
+                        target: None,
+                        previous: None,
+                        options: Default::default(),
+                    },
+                    now,
+                );
+                if status == DelegationStatus::Running {
+                    delegation.status = status.clone();
+                }
+                let id = delegation.delegation_id.clone();
+                store.insert_delegation(delegation).unwrap();
+                if status == DelegationStatus::Interrupted {
+                    store.set_delegation_status(&id, status, now).unwrap();
+                }
+            }
+            (store.tasks().to_vec(), store.delegations().to_vec())
+        })
+        .await;
+
+    let commits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = commits.clone();
+    owner
+        .update_test_task_store(|store| {
+            store.add_commit_observer(move |_, tasks, delegations| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((tasks.len(), delegations.len()));
+            });
+        })
+        .await;
+
+    // The first entry cannot be promoted until recovery. The second has an
+    // interrupted lifecycle but still has a deferred launch in the queue.
+    owner.queue_test_task("fixture-151").await;
+    owner.queue_test_task("fixture-156").await;
+    let mut watch = service
+        .watch_tasks(request(WatchTasksRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    let expected_revision = owner.update_test_task_store(|store| store.revision()).await;
+    // Wait for the agent's worker snapshot to pick up the fixture writes.
+    let seed = watch.next().await.unwrap().unwrap();
+    assert_eq!(seed.store_revision, expected_revision);
+    assert_eq!(seed.archive_busy_task_ids, ["fixture-151", "fixture-156"]);
+
+    let action = HostActionRequest {
+        action: Some(host_action_request::Action::ArchiveFinishedTasks(
+            ArchiveFinishedTasksAction {
+                workspace: None,
+                stopped: Some(StoppedTaskArchive {
+                    workspace: Some(TaskWorkspaceScope {
+                        dir: workspace.to_str().unwrap().into(),
+                        root: workspace.to_str().unwrap().into(),
+                        remote_id: None,
+                    }),
+                    workspace_uid: Some(uid.into()),
+                }),
+            },
+        )),
+    };
+    let submit = |action| async {
+        let reply = service
+            .host_action(request(action))
+            .await
+            .unwrap()
+            .into_inner();
+        serde_json::from_str::<serde_json::Value>(&reply.result_json).unwrap()
+    };
+    let archived = submit(action.clone()).await;
+    let expected_ids: Vec<_> = (0..150).map(|id| format!("fixture-{id}")).collect();
+    assert_eq!(archived["archived"], serde_json::json!(expected_ids));
+    assert_eq!(archived["errors"], serde_json::json!([]));
+    let change = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = watch.next().await.unwrap().unwrap();
+            if event.store_revision != seed.store_revision {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let delta = change.durable_changes.unwrap();
+    assert_eq!(delta.tasks.len(), 150);
+    assert!(delta.delegations.is_empty());
+    let actual = TaskStore::load_read_only(owner.task_store_path()).unwrap();
+    assert_eq!(actual.delegations(), delegation_records);
+    for old in before {
+        let new = actual.get(&old.task_id).unwrap();
+        if archived["archived"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == &old.task_id)
+        {
+            assert_eq!(new.lifecycle, TaskLifecycle::Archived);
+            assert_eq!(new.worktree, old.worktree);
+            assert_eq!(new.branch, old.branch);
+            assert_eq!(new.sessions, old.sessions);
+        } else {
+            assert_eq!(new, &old);
+        }
+    }
+    assert_eq!(
+        actual.get("fixture-149").unwrap().attempts[0].state,
+        AttemptState::Stopped
+    );
+    assert_eq!(
+        std::fs::read_to_string(sentinel).unwrap(),
+        "fixture history"
+    );
+
+    let repeat = submit(action).await;
+    assert_eq!(repeat["archived"], serde_json::json!([]));
+    assert!(repeat["errors"][0].as_str().unwrap().starts_with("6 tasks"));
+    assert_eq!(
+        owner.update_test_task_store(|store| store.revision()).await,
+        change.store_revision
+    );
+    let restart = service
+        .host_action(request(HostActionRequest {
+            action: Some(host_action_request::Action::LaunchFromUi(
+                LaunchFromUiAction {
+                    task_id: "fixture-0".into(),
+                    preset_name: None,
+                },
+            )),
+        }))
+        .await
+        .unwrap_err();
+    assert!(restart
+        .message()
+        .contains("Archived tasks cannot start workers"));
+    assert_eq!(*commits.lock().unwrap(), [(150, 0)]);
     drop(watch);
     owner.shutdown().await.unwrap();
 }

@@ -662,6 +662,8 @@ impl AgentTaskHost {
         let attention = local.attention().filter(|_| !preview).cloned();
         let durable_changes = Arc::new(durable_changes::Changes::default());
         if let Some(store) = executor.host.store_mut().as_mut() {
+            // The PR feed installs the base observer. Add the other consumers after it.
+            prs.use_committed_tasks(store);
             durable_changes.seed(store.revision());
             let changes = Arc::downgrade(&durable_changes);
             store.add_commit_observer(move |store, tasks, delegations| {
@@ -669,7 +671,6 @@ impl AgentTaskHost {
                     changes.committed(store, tasks, delegations);
                 }
             });
-            prs.use_committed_tasks(store);
             if !preview {
                 progress.reset_tasks();
                 progress.task_commits(store, 0..store.tasks().len());
@@ -754,6 +755,7 @@ impl AgentTaskHost {
             task_progress: None,
             task_presence: None,
             durable_changes: None,
+            archive_busy_task_ids: Vec::new(),
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -956,7 +958,7 @@ impl AgentTaskHost {
                                 let executor = executor.clone();
                                 tokio::task::spawn_blocking(move || {
                                     super::task_panel::archive_finished(&mut executor.blocking_lock(), request)
-                                }).await.map_err(|error| format!("Archive finished tasks: {error}")).and_then(|result| result)
+                                }).await.map_err(|error| format!("Archive tasks: {error}")).and_then(|result| result)
                             };
                             #[cfg(not(target_os = "macos"))]
                             let result = {
@@ -1516,6 +1518,7 @@ impl AgentTaskHost {
                     let same_workers = seen.as_ref().is_some_and(|previous: &WatchTasksEvent| {
                         previous.workers == event.workers
                             && previous.store_revision == event.store_revision
+                            && previous.archive_busy_task_ids == event.archive_busy_task_ids
                     });
                     let mut readiness = event.subsystems.clone();
                     readiness.push(phone.borrow_and_update().clone());
@@ -1550,12 +1553,14 @@ impl AgentTaskHost {
                             },
                             task_progress: initial_progress.take(),
                             task_presence: None,
+                            archive_busy_task_ids: event.archive_busy_task_ids.clone(),
                             durable_changes: seen.as_ref().and_then(|previous| {
                                 durable_changes.since(previous.store_revision, event.store_revision)
                             }),
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),
+                            archive_busy_task_ids: snapshot.archive_busy_task_ids.clone(),
                             store_revision: snapshot.store_revision,
                             ..Default::default()
                         });
@@ -1752,6 +1757,21 @@ impl AgentTaskHost {
         )
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn queue_test_task(&self, task_id: &str) {
+        let mut executor = self.executor.lock().await;
+        executor
+            .host
+            .launch_queue_mut()
+            .push(gitterm_core::task_host::QueuedTaskLaunch {
+                task_id: task_id.into(),
+                preset_idx: None,
+                origin: gitterm_core::task_commands::TaskLaunchOrigin::User,
+                user_model_choice: false,
+            });
+        self.publish(&executor);
+    }
+
     #[cfg(target_os = "macos")]
     #[allow(clippy::result_large_err)] // Preserve the RPC status at the blocking boundary.
     pub(super) fn set_attention_front(
@@ -1804,6 +1824,19 @@ impl AgentTaskHost {
     }
 
     fn publish(&self, exec: &AgentExecutor) {
+        let sessions = exec.workers.session_states();
+        let working: HashSet<_> = sessions
+            .iter()
+            .filter(|state| state.task_live)
+            .filter_map(|state| state.target.task_session_id.as_deref())
+            .collect();
+        let mut archive_busy: Vec<_> = sessions
+            .iter()
+            .filter_map(|state| state.target.task_id.as_ref())
+            .chain(exec.host.launch_queue().iter().map(|entry| &entry.task_id))
+            .collect();
+        archive_busy.sort_unstable();
+        archive_busy.dedup();
         let workers: Vec<_> = exec
             .host
             .store()
@@ -1815,10 +1848,7 @@ impl AgentTaskHost {
                     task_id: task.task_id.clone(),
                     task_session_id: session.task_session_id.clone(),
                     workspace: task.workspace.name.clone(),
-                    live: exec.workers.session_states().iter().any(|state| {
-                        state.target.task_session_id.as_deref() == Some(&session.task_session_id)
-                            && state.task_live
-                    }),
+                    live: working.contains(session.task_session_id.as_str()),
                     needs_input: exec.workers.needs_input(&session.task_session_id),
                     agent_session_id: exec
                         .workers
@@ -1837,8 +1867,15 @@ impl AgentTaskHost {
                 .take_while(|(old, new)| old == new)
                 .count();
             let workers_changed = prefix != previous.len() || prefix != workers.len();
-            if !workers_changed && snapshot.store_revision == revision {
+            let busy_changed = !archive_busy
+                .iter()
+                .copied()
+                .eq(&snapshot.archive_busy_task_ids);
+            if !workers_changed && !busy_changed && snapshot.store_revision == revision {
                 return false;
+            }
+            if busy_changed {
+                snapshot.archive_busy_task_ids = archive_busy.into_iter().cloned().collect();
             }
             #[cfg(target_os = "macos")]
             if let Some(attention) = self.attention.as_ref().filter(|_| workers_changed) {

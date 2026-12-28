@@ -42,7 +42,14 @@ pub fn is_linear_issue_key(value: &str) -> bool {
 
 /// The store's existing lifecycle replacement rule.
 pub fn validate_task_transition(previous: &TaskRecord, task: &TaskRecord) -> Result<(), String> {
-    if !previous.lifecycle.can_transition_to(task.lifecycle) {
+    let closed_blocked_attempt = previous.lifecycle == TaskLifecycle::WaitingForInput
+        && task.lifecycle == TaskLifecycle::Archived
+        && task.active_attempt_id.is_none()
+        && task.attempts.iter().any(|attempt| {
+            Some(&attempt.attempt_id) == previous.active_attempt_id.as_ref()
+                && attempt.state == AttemptState::Stopped
+        });
+    if !closed_blocked_attempt && !previous.lifecycle.can_transition_to(task.lifecycle) {
         return Err(format!(
             "task {} cannot transition from {:?} to {:?}",
             task.task_id, previous.lifecycle, task.lifecycle

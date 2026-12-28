@@ -331,6 +331,11 @@ pub struct ParkedInfo {
 }
 
 impl<C> WorkspaceConfig<C> {
+    /// Its tabs may have live sessions: open, or parked with work running.
+    pub fn may_hold_live_tabs(&self) -> bool {
+        self.active || self.done_at.is_none() && self.extra.contains_key("running_park_id")
+    }
+
     /// Repair tabs saved with the empty local directory placeholder used at creation.
     pub fn repair_local_tab_directories(&mut self) {
         if !local_workspace(self) {
