@@ -376,6 +376,7 @@ pub(crate) fn fixture_with(
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    cx.update(|cx| cx.set_global(crate::content::client::FixtureFolders(root.path().into())));
     let source = root.path().join("iced");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("workspaces.json"), r#"{"active_workspace":0,"workspaces":[

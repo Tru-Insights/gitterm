@@ -12,14 +12,17 @@ pub struct IndexSnapshot {
     pub entries: Arc<Vec<ChatIndexEntry>>,
     claude: Arc<HashMap<String, usize>>,
     checkout_roots: Arc<HashMap<PathBuf, PathBuf>>,
-    checkout_revision: u64,
+    pub(super) checkout_revision: u64,
+    pub(super) positions: Arc<HashMap<PathBuf, usize>>,
 }
 impl IndexSnapshot {
     fn new(generation: u64, entries: Vec<ChatIndexEntry>, index: &LocalIndex) -> Self {
         let mut claude = HashMap::new();
         let mut checkout_roots = HashMap::new();
+        let mut positions = HashMap::with_capacity(entries.len());
         // Newest first, including when multiple transcripts share an ID.
         for (position, entry) in entries.iter().enumerate() {
+            positions.insert(entry.path.clone(), position);
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 checkout_roots.entry(entry.cwd.clone())
             {
@@ -35,6 +38,7 @@ impl IndexSnapshot {
             claude: Arc::new(claude),
             checkout_roots: Arc::new(checkout_roots),
             checkout_revision: index.checkout_revision(),
+            positions: Arc::new(positions),
         }
     }
 
@@ -106,7 +110,7 @@ impl SharedLocalIndex {
             false,
             std::time::Instant::now(),
             std::time::SystemTime::now(),
-            |index, home| index.try_refresh(home),
+            LocalIndex::try_refresh_published,
         )
     }
     /// Does not start the controller. Agent loops register before calling this.
@@ -118,7 +122,7 @@ impl SharedLocalIndex {
         now: std::time::Instant,
         wall: std::time::SystemTime,
     ) -> Result<IndexSnapshot, String> {
-        self.refresh_impl(true, now, wall, |index, home| index.try_refresh(home))
+        self.refresh_impl(true, now, wall, LocalIndex::try_refresh_published)
     }
     /// Agent service lifetime, shared across config interests for this home.
     #[cfg(test)]
@@ -212,25 +216,16 @@ impl SharedLocalIndex {
         }
         self.inputs.stop()
     }
-    #[cfg(test)]
-    fn refresh_with(
-        &self,
-        walk: impl FnOnce(&mut LocalIndex, &Path) -> Vec<ChatIndexEntry>,
-    ) -> IndexSnapshot {
-        self.refresh_impl(
-            false,
-            std::time::Instant::now(),
-            std::time::SystemTime::now(),
-            |index, home| Ok(walk(index, home)),
-        )
-        .unwrap()
-    }
     fn refresh_impl(
         &self,
         background: bool,
         now: std::time::Instant,
         wall: std::time::SystemTime,
-        walk: impl FnOnce(&mut LocalIndex, &Path) -> Result<Vec<ChatIndexEntry>, String>,
+        walk: impl FnOnce(
+            &mut LocalIndex,
+            &Path,
+            Option<&IndexSnapshot>,
+        ) -> Result<Option<Vec<ChatIndexEntry>>, String>,
     ) -> Result<IndexSnapshot, String> {
         let mut state = self
             .state
@@ -297,13 +292,16 @@ impl SharedLocalIndex {
         // Wake all waiters even on a worker panic, so they can retry instead of
         // waiting forever. Never publish an empty substitute for a failed walk.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let entries = walk(&mut index, &self.home)?;
-            Ok::<_, String>(
-                (prior.generation == 0
-                    || prior.checkout_revision != index.checkout_revision()
-                    || *prior.entries != entries)
-                    .then(|| IndexSnapshot::new(prior.generation + 1, entries, &index)),
-            )
+            let entries = walk(
+                &mut index,
+                &self.home,
+                (prior.generation != 0).then_some(&prior),
+            )?;
+            Ok::<_, String>(entries.map(|entries| {
+                let next = IndexSnapshot::new(prior.generation + 1, entries, &index);
+                index.mark_published(&next);
+                next
+            }))
         }));
         let mut state = self
             .state
@@ -353,12 +351,18 @@ impl SharedLocalIndex {
         started: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     ) -> IndexSnapshot {
-        self.refresh_with(|index, home| {
-            let entries = index.refresh(home);
-            started.send(()).unwrap();
-            release.recv().unwrap();
-            entries
-        })
+        self.refresh_impl(
+            false,
+            std::time::Instant::now(),
+            std::time::SystemTime::now(),
+            |index, home, prior| {
+                let result = index.try_refresh_published(home, prior);
+                started.send(()).unwrap();
+                release.recv().unwrap();
+                result
+            },
+        )
+        .unwrap()
     }
     #[cfg(test)]
     pub(crate) fn age_for_test(&self, age: std::time::Duration) {
@@ -411,14 +415,7 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let first = owner.clone();
-        let handle = std::thread::spawn(move || {
-            first.refresh_with(|index, home| {
-                let entries = index.refresh(home);
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                entries
-            })
-        });
+        let handle = std::thread::spawn(move || first.test_refresh_paused(started_tx, release_rx));
         started_rx.recv().unwrap();
         write(dir.path(), "second");
         let queued: Vec<_> = (0..70)
@@ -450,9 +447,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         write(home.path(), "fixture");
         let owner = SharedLocalIndex::new(home.path().into());
-        assert!(std::panic::catch_unwind(
-            || owner.refresh_with(|_, _| panic!("fixture walk failed"))
-        )
+        assert!(std::panic::catch_unwind(|| owner.refresh_impl(
+            false,
+            std::time::Instant::now(),
+            std::time::SystemTime::now(),
+            |_, _, _| panic!("fixture walk failed")
+        ))
         .is_err());
         assert_eq!(owner.refresh().unwrap().entries.len(), 1);
     }
@@ -586,11 +586,7 @@ mod tests {
         let owner = SharedLocalIndex::new(home.path().into());
         let at = std::time::Instant::now();
         let wall = std::time::SystemTime::now();
-        let run = |at, wall| {
-            owner
-                .refresh_impl(true, at, wall, |index, home| index.try_refresh(home))
-                .unwrap()
-        };
+        let run = |at, wall| owner.refresh_background_at(at, wall).unwrap();
         run(at, wall);
         write(home.path(), "missed-event");
         assert_eq!(run(at + INPUT_SAFETY_INTERVAL / 2, wall).entries.len(), 1);
@@ -652,19 +648,131 @@ mod tests {
         let owner = SharedLocalIndex::new(home.path().into());
         let at = std::time::Instant::now();
         let wall = std::time::SystemTime::now();
-        let first = owner
-            .refresh_impl(true, at, wall, |i, h| i.try_refresh(h))
-            .unwrap();
+        let first = owner.refresh_background_at(at, wall).unwrap();
         owner.inputs.dirty(Domain::Index, false);
         let next = owner
-            .refresh_impl(true, at + INPUT_FLOOR, wall + INPUT_FLOOR, |i, h| {
-                i.try_refresh(h)
-            })
+            .refresh_background_at(at + INPUT_FLOOR, wall + INPUT_FLOOR)
             .unwrap();
         assert!(Arc::ptr_eq(&first.entries, &next.entries));
         assert_eq!(first.generation, next.generation);
         assert_eq!(owner.counts(), Default::default());
     }
+
+    #[test]
+    fn find_safety_walk_keeps_rows_without_copying() {
+        use super::super::watch::INPUT_SAFETY_INTERVAL;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let project = home.join(".claude/projects/fixture");
+        let changing_cwd = home.join("closing checkout");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&changing_cwd).unwrap();
+        let write = |id: &str, cwd: &Path, title: &str, timestamp: &str| {
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                serde_json::json!({
+                    "type": "user", "cwd": cwd, "timestamp": timestamp,
+                    "message": {"role": "user", "content": title}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let tied = "2026-01-01T00:00:00Z";
+        write("editing", home, "before", tied);
+        write("closing", &changing_cwd, "closing", tied);
+        write("unchanged", home, "unchanged", tied);
+        let owner = SharedLocalIndex::new(home.into());
+        let initial = owner.refresh_background().unwrap();
+        let at = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let safety_walk = |step| {
+            let elapsed = INPUT_SAFETY_INTERVAL * step;
+            owner
+                .refresh_background_at(at + elapsed, wall + elapsed)
+                .unwrap()
+        };
+        let quiet = safety_walk(1);
+        assert_eq!(owner.passes_started(), 2);
+        assert!(Arc::ptr_eq(&initial.entries, &quiet.entries));
+        assert_eq!(initial.generation, quiet.generation);
+        assert_eq!(owner.counts(), Default::default());
+
+        write("editing", home, "after", "2026-01-02T00:00:00Z");
+        std::fs::remove_dir(&changing_cwd).unwrap();
+        let changed = safety_walk(2);
+        assert_eq!(changed.generation, initial.generation + 1);
+        assert_eq!(changed.entries[0].id, "editing");
+        assert_eq!(changed.entries[0].title, "after");
+        assert!(changed.claude_entry("closing").unwrap().dead_cwd);
+        let mut changed_ids: Vec<_> = changed
+            .entries
+            .iter()
+            .filter(|entry| initial.claude_entry(&entry.id) != Some(entry))
+            .map(|entry| entry.id.as_str())
+            .collect();
+        changed_ids.sort_unstable();
+        assert_eq!(changed_ids, ["closing", "editing"]);
+        assert_eq!(
+            *changed.entries,
+            super::super::index::build_local_index(home)
+        );
+        assert_eq!(owner.counts().rows_materialized, 3);
+        assert_eq!(owner.counts().full_sorts, 1);
+        assert!(Arc::ptr_eq(&changed.entries, &safety_walk(3).entries));
+        assert_eq!(owner.counts(), Default::default());
+    }
+
+    #[test]
+    fn find_equal_mtime_walk_order_publishes_and_counts_each_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let folder = home.join(".claude/projects/fixture");
+        std::fs::create_dir_all(&folder).unwrap();
+        for id in ["first", "second"] {
+            let path = folder.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "type": "user", "cwd": home,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"role": "user", "content": id}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345))
+                .unwrap();
+        }
+        let owner = SharedLocalIndex::new(home.into());
+        let walk = |reverse| {
+            owner
+                .refresh_impl(
+                    false,
+                    std::time::Instant::now(),
+                    std::time::SystemTime::now(),
+                    |index, home, prior| index.test_ordered_walk(home, prior, reverse),
+                )
+                .unwrap()
+        };
+        let first = walk(false);
+        assert_eq!(first.entries[0].mtime, first.entries[1].mtime);
+        assert_eq!(&first.entries[0].id, "first");
+        assert_eq!(owner.counts().rows_materialized, 2);
+        let second = walk(true);
+        assert_eq!(&second.entries[0].id, "second");
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(!Arc::ptr_eq(&first.entries, &second.entries));
+        assert_eq!(owner.counts().rows_materialized, 2);
+        assert_eq!(owner.counts().transcripts_parsed, 0);
+        assert!(Arc::ptr_eq(&second.entries, &walk(true).entries));
+        assert_eq!(owner.counts().rows_materialized, 0);
+    }
+
     #[test]
     fn failed_queued_pass_returns_error_to_all_seventy_waiters_without_rewalking() {
         let home = tempfile::tempdir().unwrap();
@@ -679,7 +787,7 @@ mod tests {
                 false,
                 std::time::Instant::now(),
                 std::time::SystemTime::now(),
-                |_, _| {
+                |_, _, _| {
                     start.send(()).unwrap();
                     blocked.recv().unwrap();
                     Err("injected read failure".into())

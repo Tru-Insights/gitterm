@@ -163,6 +163,8 @@ fn target(task_id: &str) -> Target {
 fn inputs(open: &[&str]) -> Inputs {
     Inputs {
         directories: Default::default(),
+        presence: Default::default(),
+        presence_error: None,
         workspace_name: "Fixture".into(),
         has_workspace: true,
         location: Location::local(DIR),
@@ -216,9 +218,26 @@ impl gpui::Render for Surfaces {
                 paths.extend(task.worktree.path.clone());
             }
         }
-        let mut directories = DirectorySnapshot::resolve(store.map(TaskStore::revision), paths);
-        directories.missing_worktrees = missing_task_worktrees(store);
-        inputs.directories = Rc::new(directories);
+        inputs.directories = Rc::new(DirectorySnapshot::resolve(
+            store.map(TaskStore::revision),
+            paths,
+            &HashMap::new(),
+        ));
+        inputs.presence = Rc::new(std::cell::RefCell::new(
+            store
+                .into_iter()
+                .flat_map(|store| store.tasks())
+                .filter(|task| {
+                    task.executor == ExecutorTarget::Local
+                        && task
+                            .worktree
+                            .path
+                            .as_ref()
+                            .is_some_and(|path| !path.is_dir())
+                })
+                .map(|task| task.task_id.clone())
+                .collect(),
+        ));
         div()
             .size_full()
             .flex()
@@ -1808,7 +1827,7 @@ fn tru274_task_rail_reuses_projection_during_slide_and_clock_frames(cx: &mut Tes
 
 #[gpui::test]
 fn tru274_cached_rail_tracks_tasks_workspace_paths_and_symlinks(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let _app = crate::test_app::Cleanup::new(cx);
     let fixture = Fixture::new();
     let workspace = fixture.worktree("workspace");
     let alias = fixture.dir.path().join("alias");
@@ -1916,19 +1935,34 @@ fn tru274_cached_rail_tracks_tasks_workspace_paths_and_symlinks(cx: &mut TestApp
     assert!(visible("task-row-placeholder-linked", cx));
     click("task-filter-all", cx);
     assert!(!visible("task-archive-finished", cx));
+    use gitterm_core::remote::protocol::v6::{TaskPresenceRow, TaskPresenceUpdate};
+    let owner_presence = |missing| TaskPresenceUpdate {
+        replace: false,
+        rows: vec![TaskPresenceRow {
+            task_id: "placeholder-added".into(),
+            missing,
+        }],
+    };
     std::fs::remove_dir(&checked_checkout).unwrap();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(5));
+    assert!(!visible("task-archive-finished", cx));
+    shell.update(cx, |shell, cx| {
+        shell.apply_task_presence(owner_presence(true), cx)
+    });
+    draw(cx);
     assert!(
         visible("task-archive-finished", cx),
-        "missing worktree refreshes on Iced tick"
+        "owner delta marks missing worktree"
     );
     std::fs::create_dir(&checked_checkout).unwrap();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(5));
+    shell.update(cx, |shell, cx| {
+        shell.apply_task_presence(owner_presence(false), cx)
+    });
+    draw(cx);
     assert!(
         !visible("task-archive-finished", cx),
-        "restored worktree refreshes on Iced tick"
+        "owner delta restores worktree"
     );
     let other = fixture.worktree("other-workspace");
     shell.update(cx, |shell, cx| {
@@ -1971,7 +2005,7 @@ fn tru274_directory_snapshot_preserves_same_dir_results() {
         PathBuf::from("."),
         std::env::current_dir().unwrap(),
     ];
-    let snapshot = DirectorySnapshot::resolve(None, paths.clone());
+    let snapshot = DirectorySnapshot::resolve(None, paths.clone(), &HashMap::new());
     for a in &paths {
         for b in &paths {
             assert_eq!(snapshot.same_dir(a, b), same_dir(a, b), "{a:?} vs {b:?}");

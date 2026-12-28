@@ -34,9 +34,9 @@ pub(crate) struct SavedFacts {
     pub repo_machines: Vec<Machine>,
     pub remote_workspaces: Vec<RemoteWorkspace>,
     /// Iced's Ready list: each home with a next-to-merge PR or open news.
-    pub ready_groups: Vec<crate::park_sheet::ReadyGroup>,
+    pub ready_groups: std::sync::Arc<[std::sync::Arc<crate::park_sheet::ReadyGroup>]>,
     /// Iced's Parked list entries read from `workspaces.json`, newest first.
-    pub parked_rows: Vec<SavedParked>,
+    pub parked_rows: std::sync::Arc<[std::sync::Arc<SavedParked>]>,
 }
 /// A closed, parked workspace of Iced's file, as the Parked list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +68,16 @@ pub(crate) fn repo_machines(
 }
 
 impl SavedFacts {
+    pub(super) fn same_bar(&self, other: &Self) -> bool {
+        self.ready == other.ready
+            && self.news_count == other.news_count
+            && self.parked == other.parked
+            && self.attention_counts == other.attention_counts
+            && self.news == other.news
+            && self.repo_machines == other.repo_machines
+            && self.remote_workspaces == other.remote_workspaces
+    }
+
     #[cfg(test)]
     pub(crate) fn read_from(
         source: &std::path::Path,
@@ -105,30 +115,76 @@ impl SavedFacts {
         facts: &crate::workspace_config::ChatFactsSource,
         connections: Option<&crate::stage4_live::Stage4Live>,
     ) -> anyhow::Result<Self> {
-        use gitterm_core::{chats::ChatBackend, merge_plan, prs};
-        use std::collections::{HashMap, HashSet};
-        let (watch, plans) = live
-            .map(|live| live.read(|snapshot| (snapshot.watch.clone(), snapshot.plans.clone())))
-            .unwrap_or_default();
         let tasks = tasks.load().map_err(anyhow::Error::msg)?;
-        let briefs: HashMap<_, _> = watch
-            .prs
-            .iter()
-            .filter_map(|(id, pr)| Some((id.clone(), pr.brief()?)))
-            .collect();
+        let home_roots = catalog
+            .all()
+            .filter_map(|(id, row)| {
+                Self::home_roots(id, row, roots.get(&id).map_or(&[][..], Vec::as_slice))
+                    .map(|roots| (id, row, roots))
+            })
+            .collect::<Vec<_>>();
+        let facts = facts
+            .read_tree(
+                home_roots
+                    .iter()
+                    .flat_map(|(_, _, roots)| roots.iter().cloned()),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let project = |snapshot: &crate::pr_live::Snapshot| {
+            home_roots
+                .into_iter()
+                .map(|(id, row, roots)| {
+                    (id, project_home(id, row, roots, colors, &facts, snapshot))
+                })
+                .collect()
+        };
+        let homes = if let Some(live) = live {
+            live.read(project)
+        } else {
+            project(&Default::default())
+        };
+        Ok(Self::assemble(
+            catalog,
+            colors,
+            iced_tab_attention_counts(catalog.open(), &tasks),
+            &homes,
+            connections,
+            None,
+        ))
+    }
+
+    pub(super) fn home_roots(
+        _: WorkspaceId,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        extra: &[String],
+    ) -> Option<Vec<String>> {
+        (crate::work_focus::local(saved) && (saved.active || saved.is_parked())).then(|| {
+            let mut roots = saved.chats.clone();
+            if saved.active {
+                roots.extend(extra.iter().cloned());
+            }
+            roots.extend(
+                saved
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.chat_session_id.clone()),
+            );
+            roots
+        })
+    }
+
+    pub(super) fn assemble(
+        catalog: &crate::workspace_config::IcedCatalog,
+        colors: Colors,
+        attention_counts: std::collections::HashMap<WorkspaceId, usize>,
+        homes: &std::collections::HashMap<WorkspaceId, SavedHome>,
+        connections: Option<&crate::stage4_live::Stage4Live>,
+        rows: Option<&crate::saved_facts::ListRows>,
+    ) -> Self {
         let mut result = Self {
-            parked: catalog.closed().iter().filter(|w| w.is_parked()).count(),
+            attention_counts,
             ..Default::default()
         };
-        let news_color = |kind: prs::NewsKind| match kind {
-            prs::NewsKind::ChecksFailed | prs::NewsKind::Conflicting | prs::NewsKind::Closed => {
-                colors.red
-            }
-            prs::NewsKind::RequiredChecksPassed | prs::NewsKind::Merged => colors.green,
-            prs::NewsKind::NewActivity => colors.blue,
-        };
-        let mut parked_news: HashMap<WorkspaceId, News> = HashMap::new();
-        result.attention_counts = iced_tab_attention_counts(catalog.open(), &tasks);
         #[cfg(test)]
         if connections.is_none() {
             result.repo_machines =
@@ -142,194 +198,207 @@ impl SavedFacts {
                 #[cfg(not(test))]
                 Vec::new()
             });
-        result.remote_workspaces = remote_sessions
+        let open_remote: std::collections::HashSet<_> = catalog
+            .workspaces()
             .iter()
-            .filter(|session| {
-                !catalog.workspaces().iter().any(|workspace| {
-                    workspace
-                        .remote_session
-                        .as_ref()
-                        .is_some_and(|open| open.session_name == session.session_name)
-                })
+            .filter_map(|row| {
+                row.remote_session
+                    .as_ref()
+                    .map(|open| open.session_name.as_str())
             })
+            .collect();
+        result.remote_workspaces = remote_sessions
+            .into_iter()
+            .filter(|session| !open_remote.contains(session.session_name.as_str()))
             .map(|session| RemoteWorkspace {
-                session_name: session.session_name.clone(),
                 name: format!("{}:{}", session.host_name, session.label),
+                session_name: session.session_name,
             })
             .collect();
-        let homes = catalog
-            .open()
-            .chain(catalog.closed_rows().filter(|(_, row)| row.is_parked()));
-        let homes: Vec<_> = homes
-            .filter(|(_, saved)| crate::work_focus::local(saved))
-            .map(|(workspace, saved)| {
-                let id = saved.active.then_some(workspace);
-                let mut home_roots = saved.chats.clone();
-                if let Some(extra) = id.and_then(|id| roots.get(&id)) {
-                    home_roots.extend(extra.iter().cloned());
+        for (id, _) in catalog.all() {
+            if let Some(home) = homes.get(&id) {
+                result.ready += home.ready;
+                result.news_count += home.news_count;
+                if let Some((_, news)) = &home.latest {
+                    result.news.insert(id, news.clone());
                 }
-                home_roots.extend(saved.tabs.iter().filter_map(|t| t.chat_session_id.clone()));
-                (workspace, saved, id, home_roots)
-            })
-            .collect();
-        let facts = facts
-            .read_tree(
-                homes
-                    .iter()
-                    .flat_map(|(_, _, _, roots)| roots.iter().cloned()),
-            )
-            .map_err(anyhow::Error::msg)?;
-        for (workspace, saved, id, home_roots) in homes {
-            let mut seen_roots = HashSet::new();
-            let mut seen_prs = HashSet::new();
-            let mut newest = None;
-            let mut next_rows = Vec::new();
-            let mut home_news: Vec<(String, crate::park_sheet::ReadyNews)> = Vec::new();
-            for root in home_roots
-                .into_iter()
-                .filter(|root| seen_roots.insert(root.clone()))
-            {
-                if let Some(plan) = plans.get(&root)
-                    && let Some(next) =
-                        merge_plan::next_to_merge(&merge_plan::order_plan(plan, &briefs))
-                {
-                    result.ready += 1;
-                    let key = next.entry.key();
-                    next_rows.push(crate::park_sheet::ReadyNext {
-                        number: key.number,
-                        repo: key.repo.clone(),
-                        title: watch
-                            .prs
-                            .get(&key.id())
-                            .and_then(|pr| pr.snapshot.core.as_ref())
-                            .map(|core| core.title.clone())
-                            .unwrap_or_default(),
-                    });
-                }
-                let mut keys: Vec<_> = plans
-                    .get(&root)
-                    .into_iter()
-                    .flat_map(|plan| plan.entries.iter().map(|entry| entry.key()))
-                    .collect();
-                let mut pending = vec![root];
-                let mut seen_chats = HashSet::new();
-                while let Some(chat) = pending.pop() {
-                    if !seen_chats.insert(chat.clone()) {
-                        continue;
-                    }
-                    for backend in ChatBackend::ALL {
-                        if let Some(row) = facts.get(&(backend, chat.clone())) {
-                            pending.extend(
-                                row.facts
-                                    .children
-                                    .iter()
-                                    .map(|child| child.session_id.clone()),
-                            );
-                            keys.extend(row.facts.prs.iter().map(|pr| pr.key()));
-                        }
-                    }
-                }
-                for key in keys.into_iter().filter(|key| seen_prs.insert(key.id())) {
-                    if let Some(pr) = watch.prs.get(&key.id()) {
-                        for news in pr.open_news() {
-                            result.news_count += 1;
-                            home_news.push((
-                                news.at.clone(),
-                                crate::park_sheet::ReadyNews {
-                                    number: pr.key.number,
-                                    label: pr.key.label(),
-                                    text: news.text.clone(),
-                                    color: news_color(news.kind),
-                                },
-                            ));
-                            if newest
-                                .as_ref()
-                                .is_none_or(|(_, old): &(_, &prs::NewsItem)| news.at > old.at)
-                            {
-                                newest = Some((pr.key.number, news));
-                            }
-                        }
-                    }
-                }
-            }
-            // Newest first, as Iced's `home_news`.
-            home_news.sort_by(|a, b| b.0.cmp(&a.0));
-            let home_news: Vec<_> = home_news.into_iter().map(|(_, news)| news).collect();
-            if id.is_none()
-                && let Some(first) = home_news.first()
-            {
-                let mut label = format!("{} {}", first.label, first.text);
-                if home_news.len() > 1 {
-                    label.push_str(&format!(" \u{00B7} +{} more", home_news.len() - 1));
-                }
-                parked_news.insert(
-                    workspace,
-                    News {
-                        label,
-                        color: first.color,
-                    },
-                );
-            }
-            if !next_rows.is_empty() || !home_news.is_empty() {
-                result.ready_groups.push(crate::park_sheet::ReadyGroup {
-                    name: saved.name.clone(),
-                    home: match id {
-                        Some(id) => crate::park_sheet::ReadyHome::Open(id),
-                        None => crate::park_sheet::ReadyHome::Parked(workspace),
-                    },
-                    next: next_rows,
-                    news: home_news,
-                });
-            }
-            if let (Some(id), Some((number, news))) = (id, newest) {
-                result.news.insert(
-                    id,
-                    News {
-                        label: format!("#{number} {}", news.text),
-                        color: news_color(news.kind),
-                    },
-                );
             }
         }
-        // Iced's `parked_order`: most recently parked first; stamp-less entries
-        // keep file order after them.
-        let mut parked: Vec<_> = catalog
-            .closed_rows()
-            .filter(|(_, w)| w.is_parked())
-            .map(|(id, w)| {
-                let at = w
-                    .parked
-                    .as_ref()
-                    .and_then(|p| gitterm_core::work::summary::parse_stamp(&p.parked_at));
-                (at, id, w)
-            })
-            .collect();
-        parked.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
-        result.parked_rows = parked
-            .into_iter()
-            .map(|(_, id, w)| SavedParked {
-                workspace: id,
-                key: gitterm_core::park::Key {
-                    name: w.name.clone(),
-                    dir: w.dir.clone(),
-                },
-                color: colors.workspace(w.color),
-                chats: w.chats.len(),
-                info: w
-                    .parked
-                    .as_ref()
-                    .map(|p| gitterm_core::park::Info::new(&p.note, p.parked_at.clone())),
-                news: parked_news.remove(&id),
-            })
-            .collect();
-        Ok(result)
+        let initial;
+        let rows = match rows {
+            Some(rows) => rows,
+            None => {
+                initial = crate::saved_facts::ListRows::initial(catalog, colors, homes);
+                &initial
+            }
+        };
+        result.parked = rows.parked.len();
+        result.parked_rows = rows.parked.clone();
+        result.ready_groups = rows.ready.clone();
+        result
     }
+}
+
+#[derive(Default)]
+pub(super) struct SavedHome {
+    ready: usize,
+    news_count: usize,
+    latest: Option<(String, News)>,
+    pub(super) parked_news: Option<News>,
+    pub(super) group: Option<std::sync::Arc<crate::park_sheet::ReadyGroup>>,
+    pub(super) roots: std::collections::HashSet<String>,
+    pub(super) chats: std::collections::HashSet<String>,
+    pub(super) prs: std::collections::HashSet<String>,
+}
+
+pub(super) type FactRows = std::collections::HashMap<
+    (gitterm_core::chats::ChatBackend, String),
+    crate::workspace_config::SavedChatFact,
+>;
+
+pub(super) fn project_home(
+    workspace: WorkspaceId,
+    saved: &gitterm_core::workspace_config::WorkspaceConfig,
+    home_roots: Vec<String>,
+    colors: Colors,
+    facts: &FactRows,
+    snapshot: &crate::pr_live::Snapshot,
+) -> SavedHome {
+    use gitterm_core::{chats::ChatBackend, merge_plan, prs};
+    use std::collections::HashSet;
+    let watch = &snapshot.watch;
+    let plans = &snapshot.plans;
+    let id = saved.active.then_some(workspace);
+    let mut output = SavedHome::default();
+    let news_color = |kind: prs::NewsKind| match kind {
+        prs::NewsKind::ChecksFailed | prs::NewsKind::Conflicting | prs::NewsKind::Closed => {
+            colors.red
+        }
+        prs::NewsKind::RequiredChecksPassed | prs::NewsKind::Merged => colors.green,
+        prs::NewsKind::NewActivity => colors.blue,
+    };
+    let mut seen_roots = HashSet::new();
+    let mut newest = None;
+    let mut next_rows = Vec::new();
+    let mut home_news: Vec<(String, crate::park_sheet::ReadyNews)> = Vec::new();
+    for root in home_roots
+        .into_iter()
+        .filter(|root| seen_roots.insert(root.clone()))
+    {
+        output.roots.insert(root.clone());
+        if let Some(plan) = plans.get(&root)
+            && let Some(next) = merge_plan::next_to_merge(&merge_plan::order_plan(
+                plan,
+                &plan
+                    .entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let id = entry.key().id();
+                        Some((id.clone(), watch.prs.get(&id)?.brief()?))
+                    })
+                    .collect(),
+            ))
+        {
+            output.ready += 1;
+            let key = next.entry.key();
+            next_rows.push(crate::park_sheet::ReadyNext {
+                number: key.number,
+                repo: key.repo.clone(),
+                title: watch
+                    .prs
+                    .get(&key.id())
+                    .and_then(|pr| pr.snapshot.core.as_ref())
+                    .map(|core| core.title.clone())
+                    .unwrap_or_default(),
+            });
+        }
+        let mut keys: Vec<_> = plans
+            .get(&root)
+            .into_iter()
+            .flat_map(|plan| plan.entries.iter().map(|entry| entry.key()))
+            .collect();
+        let mut pending = vec![root];
+
+        while let Some(chat) = pending.pop() {
+            if !output.chats.insert(chat.clone()) {
+                continue;
+            }
+            for backend in ChatBackend::ALL {
+                if let Some(row) = facts.get(&(backend, chat.clone())) {
+                    pending.extend(
+                        row.facts
+                            .children
+                            .iter()
+                            .map(|child| child.session_id.clone()),
+                    );
+                    keys.extend(row.facts.prs.iter().map(|pr| pr.key()));
+                }
+            }
+        }
+        for key in keys.into_iter().filter(|key| output.prs.insert(key.id())) {
+            if let Some(pr) = watch.prs.get(&key.id()) {
+                for news in pr.open_news() {
+                    output.news_count += 1;
+                    home_news.push((
+                        news.at.clone(),
+                        crate::park_sheet::ReadyNews {
+                            number: pr.key.number,
+                            label: pr.key.label(),
+                            text: news.text.clone(),
+                            color: news_color(news.kind),
+                        },
+                    ));
+                    if newest
+                        .as_ref()
+                        .is_none_or(|(_, old): &(_, &prs::NewsItem)| news.at > old.at)
+                    {
+                        newest = Some((pr.key.number, news));
+                    }
+                }
+            }
+        }
+    }
+    home_news.sort_by(|a, b| b.0.cmp(&a.0));
+    let home_news: Vec<_> = home_news.into_iter().map(|(_, news)| news).collect();
+    if id.is_none()
+        && let Some(first) = home_news.first()
+    {
+        let mut label = format!("{} {}", first.label, first.text);
+        if home_news.len() > 1 {
+            label.push_str(&format!(" · +{} more", home_news.len() - 1));
+        }
+        output.parked_news = Some(News {
+            label,
+            color: first.color,
+        });
+    }
+    if !next_rows.is_empty() || !home_news.is_empty() {
+        output.group = Some(std::sync::Arc::new(crate::park_sheet::ReadyGroup {
+            name: saved.name.clone(),
+            home: id.map_or(
+                crate::park_sheet::ReadyHome::Parked(workspace),
+                crate::park_sheet::ReadyHome::Open,
+            ),
+            next: next_rows,
+            news: home_news,
+        }));
+    }
+    if let (Some(_), Some((number, news))) = (id, newest) {
+        output.latest = Some((
+            news.at.clone(),
+            News {
+                label: format!("#{number} {}", news.text),
+                color: news_color(news.kind),
+            },
+        ));
+    }
+    output
 }
 
 /// Iced's workspace chip counts tabs whose live `TabState.attention` is set.
 /// GPUI projects the durable equivalent per configured tab: task attention and
 /// completed/failed/blocked workers both belong to that tab, so they count once.
-fn iced_tab_attention_counts<'a>(
+pub(super) fn iced_tab_attention_counts<'a>(
     workspaces: impl Iterator<
         Item = (
             WorkspaceId,
@@ -1705,6 +1774,7 @@ impl crate::Shell {
                 .detach();
             }
             Outcome::OpenRemoteWorkspace(session_name) => {
+                let keys = store.repo_keys();
                 self.owner
                     .update(cx, |owner, _| owner.begin_workspace_save());
                 let home = dirs::home_dir().unwrap_or_else(|| ".".into());
@@ -1716,14 +1786,20 @@ impl crate::Shell {
                                 gitterm_core::workspace_config::WorkspaceTarget::of(&workspace)
                                     .index(file)
                             },
-                            |file, index| {
+                            move |file, index| {
                                 let mut saved =
                                     crate::workspace_config::LiveWorkspaceSaved::from_document(
                                         file, index,
                                     );
                                 // Catalog reads normalize legacy repo records in memory.
                                 let mut projected = file.clone();
-                                projected.normalize_repos();
+                                projected.normalize_repos_with(|dir, location| {
+                                    crate::workspace_config::catalog_repo_key(
+                                        dir,
+                                        location,
+                                        keys.as_deref(),
+                                    )
+                                });
                                 saved.repos = projected.repos;
                                 saved
                             },

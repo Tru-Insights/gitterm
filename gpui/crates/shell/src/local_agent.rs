@@ -90,8 +90,12 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
         Err("Agent chat facts unavailable".into())
     }
-    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
-        Err("Agent snapshot checkout paths unavailable".into())
+    fn maintain_snapshots(
+        &self,
+        _action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+        _cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        Err("Agent snapshot maintenance unavailable".into())
     }
     fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
         Err("Agent plan limits unavailable".into())
@@ -133,6 +137,13 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
         Err("Agent browser controls unavailable".into())
     }
+    fn watch_task_presence(
+        &self,
+        _scope: gitterm_core::remote::client::TaskWorkspaceScope,
+    ) -> Result<WorkerEvents, String> {
+        Err("Update the GitTerm agent for task worktree status".into())
+    }
+
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
         Err("Agent task watch unavailable".into())
     }
@@ -265,18 +276,6 @@ pub(crate) fn workspace_catalog_owner(
     };
     Ok(crate::remote_client::fixture_backend(agent))
 }
-/// P1 bundles the bridge beside the desktop executable. Development installs
-/// use the per-user binary, never an arbitrary executable from PATH.
-// Its only caller (`chat::preview_agent::bundled_agent`) is compiled out of tests.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn attach_binary(exe: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
-    exe.parent()
-        .filter(|dir| dir.ends_with("Contents/MacOS"))
-        .map(|dir| dir.join("gitterm-v6-agent"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| home.join(".local/bin/gitterm-v6-agent"))
-}
-
 #[cfg(test)]
 pub(crate) struct SystemLink;
 
@@ -299,6 +298,13 @@ impl LocalAgentLink for FixtureLink {
         hello.browser_mcp_url.clear();
         hello.browser_mcp_token.clear();
         connect_system(self.0.clone(), hello).map_err(|e| e.to_string())
+    }
+    fn maintain_snapshots(
+        &self,
+        action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        maintain_snapshots_at(local_backend(self.0.clone())?, action, cancelled)
     }
 }
 
@@ -358,15 +364,12 @@ impl LocalAgentLink for TransportLink {
             .map_err(|error| format!("Start PR watch: {error}"))?;
         Ok(receive)
     }
-    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
-        system_call(|backend| {
-            Box::pin(async move {
-                backend
-                    .snapshot_checkouts()
-                    .await
-                    .map_err(|error| error.to_string())
-            })
-        })
+    fn maintain_snapshots(
+        &self,
+        action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        maintain_snapshots_at(system_backend()?, action, cancelled)
     }
     fn list_chat_facts(
         &self,
@@ -498,7 +501,13 @@ impl LocalAgentLink for TransportLink {
         })
     }
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
-        watch_agent_tasks(system_backend()?)
+        watch_agent_tasks(system_backend()?, None)
+    }
+    fn watch_task_presence(
+        &self,
+        scope: gitterm_core::remote::client::TaskWorkspaceScope,
+    ) -> Result<WorkerEvents, String> {
+        watch_agent_tasks(system_backend()?, Some(scope))
     }
     fn connect(&self, hello: Hello) -> Result<Connection, String> {
         connect_system(system_agent()?, hello).map_err(|e| e.to_string())
@@ -523,7 +532,13 @@ impl LocalAgentLink for PreviewTaskLink {
     }
 
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
-        watch_agent_tasks(self.backend.clone())
+        watch_agent_tasks(self.backend.clone(), None)
+    }
+    fn watch_task_presence(
+        &self,
+        scope: gitterm_core::remote::client::TaskWorkspaceScope,
+    ) -> Result<WorkerEvents, String> {
+        watch_agent_tasks(self.backend.clone(), Some(scope))
     }
 }
 
@@ -545,6 +560,7 @@ fn task_control_at(
 
 fn watch_agent_tasks(
     backend: gitterm_core::remote::client::RemoteAgentBackend,
+    presence: Option<gitterm_core::remote::client::TaskWorkspaceScope>,
 ) -> Result<WorkerEvents, String> {
     let (send, receive) = tokio::sync::mpsc::unbounded_channel();
     std::thread::Builder::new()
@@ -561,7 +577,8 @@ fn watch_agent_tasks(
                         backend.watch_tasks_with_options(
                             gitterm_core::remote::client::WatchTasksRequest {
                                 pr_deltas: true,
-                                progress: true,
+                                progress: presence.is_none(),
+                                presence,
                             },
                         ),
                     );
@@ -599,6 +616,10 @@ fn watch_agent_tasks(
 pub(super) const AGENT_ROOT_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 
 fn system_agent() -> Result<RemoteAgentConfig, String> {
+    agent_from_config_dir(&system_agent_root()?)
+}
+
+fn system_agent_root() -> Result<std::path::PathBuf, String> {
     use gitterm_core::{config_paths, state_lock};
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
     let desktop = config_paths::desktop_config_dir().map_err(|e| e.to_string())?;
@@ -615,7 +636,7 @@ fn system_agent() -> Result<RemoteAgentConfig, String> {
             "An isolated desktop requires a separate {AGENT_ROOT_ENV}"
         ));
     }
-    agent_from_config_dir(&agent)
+    Ok(agent)
 }
 
 fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
@@ -642,6 +663,28 @@ fn system_call_with_timeout<T: Send + 'static>(
     + 'static,
 ) -> Result<T, String> {
     agent_call(system_backend()?, timeout, call)
+}
+
+fn maintain_snapshots_at(
+    backend: gitterm_core::remote::client::RemoteAgentBackend,
+    action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    use gitterm_core::remote::client::HostAction;
+
+    agent_call(backend, None, move |backend| {
+        Box::pin(async move {
+            if *cancelled.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancelled.changed() => Ok(()),
+                result = backend.host_action(HostAction::SnapshotMaintenance(action)) => {
+                    result.map(|_| ()).map_err(|error| error.to_string())
+                }
+            }
+        })
+    })
 }
 
 fn agent_call<T: Send + 'static>(

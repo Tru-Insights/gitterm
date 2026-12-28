@@ -1,5 +1,7 @@
 //! Settings sheet (A02–A10): Preview refusals and Live V6 parity.
+use super::WorkspaceSettingsSheet;
 use crate::*;
+
 use gpui::{TestAppContext, VisualTestContext};
 use std::{
     path::{Path, PathBuf},
@@ -20,15 +22,24 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 struct Fixture {
+    catalog: Option<CatalogFixture>,
+    _health_runtime: Option<tokio::runtime::Runtime>,
     _root: tempfile::TempDir,
     source: PathBuf,
     shell: Entity<Shell>,
 }
 
+type CatalogFixture = (
+    gitterm_core::desktop_store::DesktopStore,
+    crate::chat::agent_fixture::AgentFixture,
+);
+
 fn fixture(cx: &mut TestAppContext, guidelines_file: bool) -> (Fixture, &mut VisualTestContext) {
-    cx.background_executor.allow_parking();
-    cx.update(gpui_component::init);
-    cx.update(install_app_menus);
+    let (root, source) = fixture_source(guidelines_file);
+    mount_fixture(cx, root, source, None)
+}
+
+fn fixture_source(guidelines_file: bool) -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let source = root.path().join("iced");
     let work = root.path().join("work");
@@ -72,8 +83,28 @@ fn fixture(cx: &mut TestAppContext, guidelines_file: bool) -> (Fixture, &mut Vis
         .to_string(),
     )
     .unwrap();
+    (root, source)
+}
+
+fn mount_fixture(
+    cx: &mut TestAppContext,
+    root: tempfile::TempDir,
+    source: PathBuf,
+    catalog: Option<CatalogFixture>,
+) -> (Fixture, &mut VisualTestContext) {
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    cx.update(install_app_menus);
     let mut store = preview::tests::guarded_store(&root.path().join("preview"));
-    let model = workspace_config::load_iced_workspaces_from(&mut store, &source);
+    let model = if let Some((desktop, _)) = &catalog {
+        let file = desktop.committed_workspaces().wait().unwrap();
+        let iced = workspace_config::IcedCatalog::from_document(&source, file);
+        let model = WorkspaceStatus::from_iced(&iced);
+        store.iced = Some(iced);
+        model
+    } else {
+        workspace_config::load_iced_workspaces_from(&mut store, &source)
+    };
     let layout = store.guard.as_ref().unwrap().preview().layout();
     let settings = workspace_config::load_iced_settings_from(&source);
     let (shell, cx) = cx.add_window_view(|window, cx| {
@@ -93,6 +124,8 @@ fn fixture(cx: &mut TestAppContext, guidelines_file: bool) -> (Fixture, &mut Vis
     draw(cx);
     (
         Fixture {
+            catalog,
+            _health_runtime: None,
             _root: root,
             source,
             shell,
@@ -155,7 +188,7 @@ fn gear_opens_sheet_with_fixture_values_and_esc_closes(cx: &mut TestAppContext) 
     assert!(!model.guidelines_enabled);
     assert!(!model.guidelines_workspace);
     assert!(model.chrome);
-    assert!(model.guidelines_repo.is_some());
+    assert!(model.guidelines_repo.is_none());
     assert!(
         model.decisions.starts_with("other \u{00B7} "),
         "{}",
@@ -169,7 +202,7 @@ fn gear_opens_sheet_with_fixture_values_and_esc_closes(cx: &mut TestAppContext) 
         "settings-profile-alpha",
         "settings-guidelines-all",
         "settings-guidelines-workspace",
-        "settings-guidelines-repo",
+        "settings-guidelines-repo-status",
         "settings-edit-guidelines",
         "settings-chrome",
         "settings-decisions",
@@ -207,7 +240,6 @@ fn write_controls_change_nothing_and_show_their_notice(cx: &mut TestAppContext) 
             "settings-guidelines-workspace",
             "Guidelines for this workspace",
         ),
-        ("settings-guidelines-repo", "Guidelines for this repo"),
         ("settings-chrome", "Claude in Chrome"),
         ("settings-decisions", "Decisions repo"),
     ];
@@ -259,41 +291,289 @@ fn write_controls_change_nothing_and_show_their_notice(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn edit_guidelines_opens_viewer_when_file_exists(cx: &mut TestAppContext) {
+fn edit_guidelines_opens_viewer_when_agent_admits_file(cx: &mut TestAppContext) {
+    use crate::chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY};
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (f, cx) = fixture(cx, true);
-    let before = snapshot(&f.source);
+    let root = f._root.path();
+    let home = root.join("guidelines-home");
+    let presentation = root.join("guidelines-presentation");
+    for directory in [&home, &presentation] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let agent = AgentFixture::start_for_stage4_audit(&home, &f.source, root, &presentation);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(crate::local_agent::lifecycle::HealthHub::fixture(
+            runtime.handle().clone(),
+            agent.state_dir.clone(),
+        ));
+    });
+    let path = gitterm_core::guidelines::guidelines_path(&f.source);
+    let guidelines = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     click(cx, "pstrip-settings");
     click(cx, "settings-edit-guidelines");
-    assert!(cx.debug_bounds("settings-card").is_none(), "sheet closes");
-    let opened = cx.read(|cx| {
-        let shell = f.shell.read(cx);
-        let state = shell.active(cx);
-        let path = f.source.join("agent-guidelines.md");
-        state
-            .panes
-            .contains_key(&content_pane_id(state.workspace.id, &path))
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(40));
+        draw(cx);
+        if cx.read(|cx| {
+            f.shell
+                .read(cx)
+                .settings_sheet
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .notice()
+                .is_some()
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing guidelines notice did not arrive"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.read(|cx| {
+        assert_eq!(
+            f.shell
+                .read(cx)
+                .settings_sheet
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .notice(),
+            Some("Edit guidelines · not available in preview"),
+        )
     });
-    assert!(opened, "guidelines file opens in the viewer");
+    assert!(!path.exists());
+    std::fs::write(&path, guidelines).unwrap();
+    let before = snapshot(&f.source);
+    cx.simulate_keystrokes("escape");
+    click(cx, "pstrip-settings");
+    click(cx, "settings-edit-guidelines");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(40));
+        draw(cx);
+        let opened = cx.read(|cx| {
+            let shell = f.shell.read(cx);
+            let workspace = shell.active(cx).workspace.id;
+            let content = shell.content.read(cx);
+            if let Some(sheet) = &shell.settings_sheet {
+                assert!(
+                    sheet.read(cx).notice().is_none(),
+                    "{:?}",
+                    sheet.read(cx).notice()
+                );
+            }
+            let Some(id) = shell.session_viewer_pane(workspace, cx) else {
+                return false;
+            };
+            assert!(content.failure(&id).is_none(), "{:?}", content.failure(&id));
+            content
+                .document(&id)
+                .is_some_and(|document| document.html().contains("fixture guidelines text"))
+        });
+        if opened {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "guidelines file did not open in the viewer"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cx.debug_bounds("settings-card").is_none(), "sheet closes");
     assert_eq!(snapshot(&f.source), before);
 }
 
 #[gpui::test]
-fn edit_guidelines_without_file_shows_notice_and_creates_nothing(cx: &mut TestAppContext) {
+fn edit_guidelines_without_agent_keeps_preview_sheet_and_creates_nothing(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (f, cx) = fixture(cx, false);
     let before = snapshot(&f.source);
     click(cx, "pstrip-settings");
     click(cx, "settings-edit-guidelines");
-    assert_eq!(
-        notice(&f, cx).as_deref(),
-        Some("Edit guidelines \u{00B7} not available in preview")
-    );
+    cx.read(|cx| {
+        let sheet = f.shell.read(cx).settings_sheet.as_ref().unwrap();
+        assert_eq!(
+            sheet.read(cx).notice(),
+            Some("Preview needs the GitTerm agent. Start it from GitTerm.")
+        );
+    });
     assert!(
         cx.debug_bounds("settings-card").is_some(),
         "sheet stays open"
     );
     assert_eq!(snapshot(&f.source), before);
+}
+
+fn settings_agent_roots(root: &Path) -> (PathBuf, PathBuf) {
+    use crate::chat::agent_fixture::STAGE4_FIXTURE_KEYCHAIN_LIBRARY;
+    let home = root.join("guidelines-home");
+    let presentation = root.join("guidelines-presentation");
+    for dir in [&home, &presentation] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    (home, presentation)
+}
+
+#[track_caller]
+fn wait_repo_row(
+    f: &Fixture,
+    cx: &mut VisualTestContext,
+    check: impl Fn(&WorkspaceSettingsSheet) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        draw(cx);
+        if cx.read(|cx| check(f.shell.read(cx).settings_sheet.as_ref().unwrap().read(cx))) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unexpected guidelines row: {:?}",
+            cx.read(|cx| {
+                let sheet = f.shell.read(cx).settings_sheet.as_ref().unwrap().read(cx);
+                (
+                    sheet.model.guidelines_path.clone(),
+                    sheet.model.guidelines_repo.clone(),
+                    sheet.guidelines_issue.clone(),
+                )
+            })
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn guidelines_row_loads_missing_folder_and_recovers_with_sheet_open(cx: &mut TestAppContext) {
+    use crate::chat::agent_fixture::AgentFixture;
+    use crate::local_agent::lifecycle::HealthHub;
+    use gitterm_core::remote::content::UPDATE_AGENT;
+
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (f, cx) = fixture(cx, true);
+    let root = f._root.path();
+    let (home, presentation) = settings_agent_roots(root);
+    let agent = AgentFixture::start_for_stage4_audit(&home, &f.source, root, &presentation);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let state = agent.state_dir.clone();
+    cx.update(|_, cx| cx.set_global(HealthHub::fixture(runtime.handle().clone(), state)));
+    let missing = root.join("work");
+    std::fs::remove_dir(&missing).unwrap();
+    f.shell.update_in(cx, |shell, window, cx| {
+        shell.open_settings_sheet(WorkspaceId::fixture(1), window, cx);
+        let sheet = shell.settings_sheet.as_ref().unwrap().read(cx);
+        assert!(sheet.guidelines_task.is_some());
+        assert!(sheet.guidelines_issue.is_none());
+        assert!(sheet.model.guidelines_repo.is_none());
+    });
+    wait_repo_row(&f, cx, |sheet| {
+        sheet
+            .model
+            .guidelines_repo
+            .as_ref()
+            .is_some_and(|(path, on)| Path::new(path) == missing && *on)
+    });
+    assert!(cx.debug_bounds("settings-guidelines-repo").is_some());
+    click(cx, "settings-guidelines-repo");
+    assert_eq!(
+        notice(&f, cx).as_deref(),
+        Some("Guidelines for this repo · not available in preview")
+    );
+    drop(agent);
+    wait_repo_row(&f, cx, |sheet| {
+        sheet.model.guidelines_repo.is_none()
+            && sheet.guidelines_issue.as_deref() == Some(crate::preview_launch::NEEDS_AGENT)
+    });
+    assert!(cx.debug_bounds("settings-guidelines-repo-status").is_some());
+    let _replacement =
+        AgentFixture::restart_for_stage4_audit(&home, &f.source, root, &presentation);
+    wait_repo_row(&f, cx, |sheet| sheet.model.guidelines_repo.is_some());
+    assert!(cx.debug_bounds("settings-guidelines-repo-status").is_none());
+
+    f.shell.update_in(cx, |shell, window, cx| {
+        shell.close_settings_sheet(window, cx);
+    });
+    let old_root = root.join("old-agent");
+    std::fs::create_dir(&old_root).unwrap();
+    let stop = runtime.block_on(crate::local_agent::lifecycle::agent_without_folder_facts(
+        &old_root,
+    ));
+    cx.update(|_, cx| cx.set_global(HealthHub::fixture(runtime.handle().clone(), old_root)));
+    click(cx, "pstrip-settings");
+    wait_repo_row(&f, cx, |sheet| {
+        sheet.guidelines_issue.as_deref() == Some(UPDATE_AGENT)
+    });
+    assert!(cx.debug_bounds("settings-guidelines-repo").is_none());
+    assert!(cx.debug_bounds("settings-guidelines-repo-status").is_some());
+    runtime.block_on(stop);
+}
+
+fn live_guidelines_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+    use crate::chat::agent_fixture::AgentFixture;
+    use crate::local_agent::lifecycle::HealthHub;
+    let (root, source) = fixture_source(true);
+    let (home, presentation) = settings_agent_roots(root.path());
+    let agent = AgentFixture::start_for_stage4_audit(&home, &source, root.path(), &presentation);
+    let vault = gitterm_core::remote::stage4_client::MemoryVault::default();
+    let live = crate::stage4_live::connect(&agent.state_dir, &source, &presentation, false, &vault)
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let desktop = agent.connect_desktop(&source, &root.path().join("desktop-presentation"));
+    cx.update(|cx| {
+        cx.set_global(HealthHub::fixture(
+            runtime.handle().clone(),
+            agent.state_dir.clone(),
+        ));
+        cx.set_global(live);
+        cx.set_global(workspace_config::LiveWorkspaces(desktop.clone()));
+    });
+    let (mut f, cx) = mount_fixture(cx, root, source, Some((desktop, agent)));
+    f._health_runtime = Some(runtime);
+    click(cx, "pstrip-settings");
+    wait_repo_row(&f, cx, |sheet| sheet.model.guidelines_repo.is_some());
+    (f, cx)
 }
 
 fn live_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
@@ -317,7 +597,38 @@ fn live_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
 }
 
 fn saved(f: &Fixture) -> gitterm_core::workspace_config::WorkspacesFile {
+    if let Some((desktop, _)) = &f.catalog {
+        return desktop.committed_workspaces().wait().unwrap();
+    }
     serde_json::from_slice(&std::fs::read(f.source.join("workspaces.json")).unwrap()).unwrap()
+}
+
+fn install_catalog(fixture: &mut Fixture, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        cx.remove_global::<workspace_config::LiveWorkspaces>();
+    });
+    let (agent, desktop) =
+        crate::chat::agent_fixture::AgentFixture::desktop(fixture._root.path(), &fixture.source);
+    let keys = desktop.repo_keys().unwrap();
+    let file = desktop.committed_workspaces().wait().unwrap();
+    let home = file.workspaces[0].home_dir();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while keys.canonical_path(home).is_none() {
+        assert!(Instant::now() < deadline, "home repo key was not published");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fixture.shell.update(cx, |shell, cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop.clone()));
+        shell.watch_repo_paths(cx);
+    });
+    fixture.catalog = Some((desktop, agent));
+    draw(cx);
+}
+
+fn catalog_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+    let (mut fixture, cx) = live_fixture(cx);
+    install_catalog(&mut fixture, cx);
+    (fixture, cx)
 }
 
 fn wait_complete(f: &Fixture, cx: &mut VisualTestContext) {
@@ -338,8 +649,11 @@ fn wait_saved(f: &Fixture, cx: &mut VisualTestContext) {
 }
 
 fn assert_saved(f: &Fixture, expected: &gitterm_core::workspace_config::WorkspacesFile) {
-    let wire: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(f.source.join("workspaces.json")).unwrap()).unwrap();
+    let wire: serde_json::Value = if f.catalog.is_some() {
+        serde_json::to_value(saved(f)).unwrap()
+    } else {
+        serde_json::from_slice(&std::fs::read(f.source.join("workspaces.json")).unwrap()).unwrap()
+    };
     assert_eq!(wire, serde_json::to_value(expected).unwrap());
     assert_eq!(wire["future_document"], serde_json::json!({"keep":1}));
     assert_eq!(
@@ -359,7 +673,7 @@ fn assert_saved(f: &Fixture, expected: &gitterm_core::workspace_config::Workspac
 #[gpui::test]
 fn live_env_add_remove_and_profile_match_iced_handlers(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = catalog_fixture(cx);
     let untouched_settings = std::fs::read(f.source.join("settings.json")).unwrap();
     let mut expected = saved(&f);
     expected.normalize_repos();
@@ -429,7 +743,7 @@ fn live_env_add_remove_and_profile_match_iced_handlers(cx: &mut TestAppContext) 
 #[gpui::test]
 fn live_guidelines_all_workspace_and_repo_match_iced_handlers(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = live_guidelines_fixture(cx);
     let before = std::fs::read(f.source.join("workspaces.json")).unwrap();
     let mut expected = saved(&f);
     click(cx, "settings-guidelines-all");
@@ -448,6 +762,7 @@ fn live_guidelines_all_workspace_and_repo_match_iced_handlers(cx: &mut TestAppCo
     expected.workspaces[0].guidelines_off = false;
     assert_saved(&f, &expected);
     let workspaces_before_repo = std::fs::read(f.source.join("workspaces.json")).unwrap();
+    wait_repo_row(&f, cx, |sheet| sheet.model.guidelines_repo.is_some());
     click(cx, "settings-guidelines-repo");
     wait_saved(&f, cx);
     let mut iced = gitterm_core::guidelines::GuidelinesSettings::default();
@@ -461,6 +776,7 @@ fn live_guidelines_all_workspace_and_repo_match_iced_handlers(cx: &mut TestAppCo
         std::fs::read(f.source.join("workspaces.json")).unwrap(),
         workspaces_before_repo
     );
+    wait_repo_row(&f, cx, |sheet| sheet.model.guidelines_repo.is_some());
     click(cx, "settings-guidelines-repo");
     wait_saved(&f, cx);
     assert!(
@@ -570,7 +886,7 @@ fn live_guidelines_repo_follows_current_session_and_survives_model_refresh(
     cx: &mut TestAppContext,
 ) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = live_guidelines_fixture(cx);
     let expected = saved(&f);
     let repo_b = gitterm_core::guidelines::repo_key(Path::new(&expected.workspaces[0].repos[1]));
     f.shell.update_in(cx, |shell, window, cx| {
@@ -584,7 +900,7 @@ fn live_guidelines_repo_follows_current_session_and_survives_model_refresh(
                 .iced_workspace(WorkspaceId::fixture(1))
                 .unwrap()
                 .active_tab,
-            Some(0)
+            expected.workspaces[0].active_tab
         );
         shell.open_settings_sheet(WorkspaceId::fixture(1), window, cx);
     });
@@ -592,6 +908,7 @@ fn live_guidelines_repo_follows_current_session_and_survives_model_refresh(
     // An unrelated save rebuilds the model too: it must still use B.
     click(cx, "settings-chrome");
     wait_saved(&f, cx);
+    wait_repo_row(&f, cx, |sheet| sheet.model.guidelines_repo.is_some());
     cx.read(|cx| {
         let sheet = f.shell.read(cx).settings_sheet.as_ref().unwrap().read(cx);
         assert_eq!(
@@ -631,21 +948,22 @@ fn assert_env_draft(f: &Fixture, cx: &mut VisualTestContext, key: &str, value: &
 
 #[gpui::test]
 fn live_failed_env_add_retains_draft_for_successful_retry(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (mut f, cx) = live_fixture(cx);
     set_env_draft(&f, cx, " NEW ", " value ");
     let before = std::fs::read(f.source.join("workspaces.json")).unwrap();
-    std::fs::set_permissions(&f.source, std::fs::Permissions::from_mode(0o555)).unwrap();
     click(cx, "settings-env-add");
     wait_complete(&f, cx);
-    std::fs::set_permissions(&f.source, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(notice(&f, cx).unwrap().contains("workspaces.json"));
+    assert_eq!(
+        notice(&f, cx).as_deref(),
+        Some("The owning agent has not published this repo's settings")
+    );
     assert_eq!(
         std::fs::read(f.source.join("workspaces.json")).unwrap(),
         before
     );
     assert_env_draft(&f, cx, " NEW ", " value ");
+    install_catalog(&mut f, cx);
     click(cx, "settings-env-add");
     wait_saved(&f, cx);
     assert_env_draft(&f, cx, "", "");
@@ -655,7 +973,7 @@ fn live_failed_env_add_retains_draft_for_successful_retry(cx: &mut TestAppContex
 #[gpui::test]
 fn live_pending_save_visibly_disables_writes_and_preserves_env_draft(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = live_guidelines_fixture(cx);
     set_env_draft(&f, cx, "NEW", "value");
     // Model an in-flight owner save (including saves started outside the sheet).
     // Its blocking receipt must not run on GPUI's deterministic test executor.
@@ -721,7 +1039,7 @@ fn live_pending_save_visibly_disables_writes_and_preserves_env_draft(cx: &mut Te
 #[gpui::test]
 fn live_env_add_acknowledgement_preserves_a_newer_draft(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = live_fixture(cx);
+    let (f, cx) = catalog_fixture(cx);
     set_env_draft(&f, cx, "FIRST", "one");
     // Start the real save and edit the draft before yielding to the executor.
     f.shell.update_in(cx, |shell, window, cx| {

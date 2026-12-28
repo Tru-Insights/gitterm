@@ -64,8 +64,16 @@ impl RosterFacts {
         tasks: &TaskSource,
     ) -> anyhow::Result<Self> {
         let store = tasks.load()?;
-        let mut paths = CanonicalPathMemo::default();
-        Ok(Self {
+        Ok(Self::from_store(catalog, &store, None))
+    }
+
+    pub(crate) fn from_store(
+        catalog: &crate::workspace_config::IcedCatalog,
+        store: &gitterm_core::tasks::TaskStore,
+        keys: Option<&gitterm_core::desktop_store::RepoKeys>,
+    ) -> Self {
+        let mut paths = CanonicalPathMemo::new(keys);
+        Self {
             tasks: store.tasks().to_vec(),
             workspace_tasks: workspace_task_ids(catalog.open(), store.tasks(), &mut paths),
             workers: store.delegations().iter().rev().cloned().collect(),
@@ -78,7 +86,7 @@ impl RosterFacts {
                 })
                 .flat_map(|w| w.tabs.iter().cloned())
                 .collect(),
-        })
+        }
     }
 }
 
@@ -90,20 +98,68 @@ fn workspace_task_ids<'a>(
         ),
     >,
     tasks: &[gitterm_core::tasks::TaskRecord],
-    paths: &mut CanonicalPathMemo,
+    paths: &mut CanonicalPathMemo<'_>,
 ) -> std::collections::HashMap<WorkspaceId, std::collections::HashSet<String>> {
-    workspaces
-        .map(|(id, workspace)| {
-            (
-                id,
-                tasks
-                    .iter()
-                    .filter(|task| task_in_workspace(task, workspace, paths))
-                    .map(|task| task.task_id.clone())
-                    .collect(),
-            )
-        })
-        .collect()
+    use gitterm_core::{
+        remote::config::WorkspaceLocationConfig,
+        tasks::{TaskLifecycle, WorkspaceLocationIdentity},
+    };
+    use std::{collections::HashMap, path::Path};
+    let mut local = HashMap::<_, Vec<_>>::new();
+    let mut remote = HashMap::<_, Vec<_>>::new();
+    let mut members: HashMap<_, std::collections::HashSet<_>> = HashMap::new();
+    let mut local_uids = HashMap::<_, Vec<_>>::new();
+    for (id, workspace) in workspaces {
+        members.insert(id, Default::default());
+        if crate::work_focus::local(workspace) {
+            if let Some(uid) = &workspace.workspace_uid {
+                local_uids.entry(uid.as_str()).or_default().push(id);
+            }
+            let dir = paths.canonicalized(Path::new(&workspace.dir));
+            let root = match &workspace.location {
+                Some(WorkspaceLocationConfig::Local { root }) => {
+                    paths.canonicalized(Path::new(root))
+                }
+                _ => dir.clone(),
+            };
+            if root != dir {
+                local.entry(root).or_default().push(id);
+            }
+            local.entry(dir).or_default().push(id);
+        } else if let Some(WorkspaceLocationConfig::RemoteAgent {
+            remote_id, root, ..
+        }) = &workspace.location
+        {
+            remote
+                .entry((remote_id.as_str(), root.as_str()))
+                .or_default()
+                .push(id);
+        }
+    }
+    for task in tasks
+        .iter()
+        .filter(|task| task.lifecycle != TaskLifecycle::Archived)
+    {
+        let (matches, uid_matches) = match &task.workspace.location {
+            WorkspaceLocationIdentity::Local { directory } if !local.is_empty() => (
+                local.get(&paths.canonicalized(directory)),
+                task.workspace_uid
+                    .as_deref()
+                    .and_then(|uid| local_uids.get(uid)),
+            ),
+            WorkspaceLocationIdentity::RemoteAgent { remote_id, root } => {
+                (remote.get(&(remote_id.as_str(), root.as_str())), None)
+            }
+            _ => (None, None),
+        };
+        for id in matches.into_iter().chain(uid_matches).flatten() {
+            members
+                .get_mut(id)
+                .expect("workspace was indexed")
+                .insert(task.task_id.clone());
+        }
+    }
+    members
 }
 
 /// Where the panes read tasks and delegations (H5b B8b): the preview task
@@ -602,18 +658,10 @@ pub(crate) fn iced_active_tab(saved: &gitterm_core::workspace_config::WorkspaceC
         .active_tab
         .filter(|&i| i < saved.tabs.len())
         .or_else(|| {
-            saved.tabs.iter().position(|tab| {
-                let equal =
-                    |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-                        (Ok(a), Ok(b)) => a == b,
-                        _ => a == b,
-                    };
-                equal(&tab.dir, &saved.dir)
-                    || tab
-                        .repo_dir
-                        .as_deref()
-                        .is_some_and(|dir| equal(dir, &saved.dir))
-            })
+            saved
+                .tabs
+                .iter()
+                .position(|tab| tab.dir == saved.dir || tab.repo_dir.as_ref() == Some(&saved.dir))
         })
         .unwrap_or(0)
 }
@@ -632,18 +680,25 @@ pub(crate) struct IcedWorkData {
     inputs: gitterm_core::work::state::Inputs,
     summary: gitterm_core::work::summary::WorkSummary,
     pub(crate) branches: Vec<gitterm_core::work::summary::BranchStatus>,
-    documents: gitterm_core::work::documents::ScanResult,
     errors: Vec<String>,
 }
 
 #[derive(Default)]
-struct CanonicalPathMemo {
+pub(super) struct CanonicalPathMemo<'a> {
+    keys: Option<&'a gitterm_core::desktop_store::RepoKeys>,
     paths: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
     #[cfg(test)]
     calls: usize,
 }
 
-impl CanonicalPathMemo {
+impl<'a> CanonicalPathMemo<'a> {
+    pub(super) fn new(keys: Option<&'a gitterm_core::desktop_store::RepoKeys>) -> Self {
+        Self {
+            keys,
+            ..Default::default()
+        }
+    }
+
     fn canonicalized(&mut self, path: &std::path::Path) -> std::path::PathBuf {
         if let Some(canonical) = self.paths.get(path) {
             return canonical.clone();
@@ -652,27 +707,37 @@ impl CanonicalPathMemo {
         {
             self.calls += 1;
         }
+        #[cfg(test)]
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        #[cfg(not(test))]
+        let canonical = path.to_owned();
+        let canonical = self
+            .keys
+            .and_then(|keys| keys.canonical_path(path.to_str()?))
+            .unwrap_or(canonical);
         self.paths.insert(path.to_owned(), canonical.clone());
         canonical
     }
 }
 
-fn task_in_workspace(
+pub(super) fn task_in_workspace(
     task: &gitterm_core::tasks::TaskRecord,
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
-    paths: &mut CanonicalPathMemo,
+    paths: &mut CanonicalPathMemo<'_>,
 ) -> bool {
     use gitterm_core::tasks::{TaskLifecycle, WorkspaceLocationIdentity};
     use std::path::Path;
     if task.lifecycle == TaskLifecycle::Archived {
         return false;
     }
-    let equal = |a: &Path, b: &Path, paths: &mut CanonicalPathMemo| {
+    let equal = |a: &Path, b: &Path, paths: &mut CanonicalPathMemo<'_>| {
         a == b || paths.canonicalized(a) == paths.canonicalized(b)
     };
     match (&task.workspace.location, &saved.location) {
         (WorkspaceLocationIdentity::Local { directory }, _) if crate::work_focus::local(saved) => {
+            if task.workspace_uid.is_some() && saved.workspace_uid == task.workspace_uid {
+                return true;
+            }
             let root = match &saved.location {
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) => {
                     Path::new(root)
@@ -882,7 +947,6 @@ impl IcedWorkData {
                     .collect(),
                 owned_chats: vec![],
                 chat_owners: HashMap::new(),
-                running_by_repo: HashMap::new(),
                 selected_checkout: None,
             },
             tasks: vec![],
@@ -896,11 +960,9 @@ impl IcedWorkData {
                 source,
                 tasks: vec![],
                 focus,
-                documents: None,
             },
             summary,
             branches,
-            documents: Default::default(),
             errors: vec!["Host worker summaries are not available yet".into()],
         })
     }
@@ -930,6 +992,8 @@ impl IcedWorkData {
         previous: Option<&Self>,
         facts_source: &crate::workspace_config::ChatFactsSource,
         entries: Option<&[gitterm_core::chats::ChatIndexEntry]>,
+        workspace_missing: bool,
+        repo_keys: Option<&gitterm_core::desktop_store::RepoKeys>,
         publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         Self::read_projected(
@@ -943,6 +1007,8 @@ impl IcedWorkData {
             previous,
             true,
             facts_source,
+            workspace_missing,
+            repo_keys,
             publish,
         )
     }
@@ -996,6 +1062,8 @@ impl IcedWorkData {
             previous,
             measure_branches,
             &facts_source,
+            !std::path::Path::new(&saved.dir).exists(),
+            None,
             &mut publish,
         )?;
         if data.facts.local && measure_branches {
@@ -1048,15 +1116,16 @@ impl IcedWorkData {
         previous: Option<&Self>,
         measure_branches: bool,
         facts_source: &crate::workspace_config::ChatFactsSource,
+        workspace_missing: bool,
+        repo_keys: Option<&gitterm_core::desktop_store::RepoKeys>,
         mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         use gitterm_core::{
             chats,
             tasks::*,
-            work::{documents, state::*, summary::*},
+            work::{state::*, summary::*},
         };
         use std::{
-            collections::HashMap,
             path::{Path, PathBuf},
             time::SystemTime,
         };
@@ -1093,11 +1162,10 @@ impl IcedWorkData {
                 .iter()
                 .flat_map(|w| w.chats.iter().map(|chat| (chat.clone(), w.name.clone())))
                 .collect(),
-            running_by_repo: HashMap::new(),
             selected_checkout: None,
         };
         let store = task_source.load()?;
-        let mut paths = CanonicalPathMemo::default();
+        let mut paths = CanonicalPathMemo::new(repo_keys);
         let mut tasks: Vec<_> = store
             .tasks()
             .iter()
@@ -1215,18 +1283,13 @@ impl IcedWorkData {
                     latest: None,
                     mtime: row.modified,
                     size: 0,
-                    dead_cwd: !Path::new(&saved.dir).exists(),
+                    dead_cwd: workspace_missing,
                     root_id: None,
                     facts: Some(chat_facts.clone()),
                 });
             }
         }
         gitterm_core::chat_facts::resolve_tree(&mut entries, &links);
-        let task_worktrees: Vec<PathBuf> = store
-            .tasks()
-            .iter()
-            .filter_map(|t| t.worktree.path.clone())
-            .collect();
         let branches = vec![];
         if local {
             let previous =
@@ -1240,7 +1303,10 @@ impl IcedWorkData {
                 let run_command = document
                     .repos
                     .iter()
-                    .find(|r| r.dir == *dir && r.key().is_local())
+                    .find(|r| {
+                        r.dir == *dir
+                            && !matches!(r.location, Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
+                    })
                     .and_then(|r| r.run_command.clone());
                 if previous.is_some_and(|before| {
                     path != facts.home
@@ -1261,53 +1327,11 @@ impl IcedWorkData {
         } else {
             errors.push("The overview reads this Mac's chats and checkouts; this workspace is on another machine.".into());
         }
-        let work_entries = match &source {
-            Source::Owned(roots) => chats_under(&entries, roots),
-            Source::Folder(dir) => work_chats(&entries, dir),
-        };
-        for repo in &facts.repos {
-            let common =
-                documents::GitDiscovery::git_common_dir(&mut CatalogDocuments, &repo.dir).ok();
-            let running = store
-                .tasks()
-                .iter()
-                .filter(|task| {
-                    task.lifecycle == TaskLifecycle::Running
-                        && common.as_ref().is_some_and(|common| {
-                            paths.canonicalized(&task.repository.common_dir)
-                                == paths.canonicalized(common)
-                        })
-                })
-                .count();
-            if running > 0 {
-                facts.running_by_repo.insert(repo.dir.clone(), running);
-            }
-        }
-        let written = work_entries
-            .iter()
-            .filter_map(|e| e.facts.as_ref())
-            .flat_map(|f| f.documents.iter().cloned())
-            .collect();
-        let request = documents::ScanRequest {
-            docs_dir: gitterm_core::workspace_config::document_roots(Path::new(&saved.dir)).1,
-            written,
-            repos: facts.repos.iter().map(|r| r.dir.clone()).collect(),
-            task_worktrees,
-        };
-        let documents = if local && measure_branches {
-            scan_work_documents(&request)
-        } else {
-            previous
-                .filter(|data| local && data.facts.id == id && data.facts.dir == facts.dir)
-                .map(|data| data.documents.clone())
-                .unwrap_or_default()
-        };
         let inputs = Inputs {
             workspace: id,
             source,
             tasks: infos,
             focus,
-            documents: local.then_some(request),
         };
         let roots: Vec<_> = if saved.chats.is_empty() {
             summary
@@ -1369,17 +1393,15 @@ impl IcedWorkData {
             inputs,
             summary,
             branches,
-            documents,
             errors,
         };
         // Real work can own hundreds of checkouts. Publish its overview before
         // probing status/base candidates for every branch, as Iced does.
         eprintln!(
-            "[work-sidebar] overview {} (workspace {id}): {} repos, {} chats, {} documents in {:?}",
+            "[work-sidebar] overview {} (workspace {id}): {} repos, {} chats in {:?}",
             config.display(),
             data.facts.repos.len(),
             data.summary.coordinators.len(),
-            data.documents.documents.len(),
             started.elapsed()
         );
         data.publish_partial(previous, &mut publish);
@@ -1405,7 +1427,6 @@ impl IcedWorkData {
             // A partial harness/status read cannot remove a repo or its facts.
             // The completed read is authoritative, including removals.
             self.facts.repos = previous.facts.repos.clone();
-            self.facts.running_by_repo = previous.facts.running_by_repo.clone();
             self.summary.repos = previous.summary.repos.clone();
             self.branches = previous.branches.clone();
             self.pull_requests = previous.pull_requests.clone();
@@ -1428,40 +1449,31 @@ impl IcedWorkData {
             wall_time: SystemTime::now(),
         });
         for effect in effects {
-            match effect {
-                Effect::BuildSummary { stamp, .. } => {
-                    for refresh in state.reduce(Intent::SummaryFinished {
+            let Effect::BuildSummary { stamp, .. } = effect else {
+                // Index backfill would write Iced data and is never executed.
+                continue;
+            };
+            for refresh in state.reduce(Intent::SummaryFinished {
+                stamp,
+                result: Box::new(Ok(self.summary.clone())),
+                now: Instant::now(),
+                visible: true,
+            }) {
+                if let Effect::Refresh { stamp, .. } = refresh {
+                    state.reduce(Intent::RefreshFinished {
                         stamp,
-                        result: Box::new(Ok(self.summary.clone())),
+                        result: RefreshOutcome {
+                            mode: RefreshMode::Full,
+                            branches: self.branches.clone(),
+                            errors: self.errors.clone(),
+                            git_runs: 0,
+                            skipped_unchanged: 0,
+                            took: Default::default(),
+                        },
                         now: Instant::now(),
                         visible: true,
-                    }) {
-                        if let Effect::Refresh { stamp, .. } = refresh {
-                            state.reduce(Intent::RefreshFinished {
-                                stamp,
-                                result: RefreshOutcome {
-                                    mode: RefreshMode::Full,
-                                    branches: self.branches.clone(),
-                                    errors: self.errors.clone(),
-                                    git_runs: 0,
-                                    skipped_unchanged: 0,
-                                    took: Default::default(),
-                                },
-                                now: Instant::now(),
-                                visible: true,
-                            });
-                        }
-                    }
-                }
-                Effect::ScanDocuments { stamp, .. } => {
-                    state.reduce(Intent::DocumentsFinished {
-                        stamp,
-                        result: Ok(self.documents.clone()),
-                        now: Instant::now(),
                     });
                 }
-                // Index backfill would write Iced data and is never executed.
-                _ => {}
             }
         }
     }
@@ -1549,7 +1561,6 @@ mod work_index_tests {
             dir: repos[3].clone(),
             edits: 7,
         }];
-        first.facts.running_by_repo.insert(repos[3].clone(), 2);
         first.branches.push(crate::work_sidebar::tests::branch(
             repos[3].to_str().unwrap(),
             "feature",
@@ -1561,7 +1572,6 @@ mod work_index_tests {
             publications += 1;
             assert_eq!(data.facts.repos.len(), 4);
             assert_eq!(data.summary.repos, first.summary.repos);
-            assert_eq!(data.facts.running_by_repo, first.facts.running_by_repo);
             let listed = data
                 .facts
                 .repos
@@ -1614,7 +1624,6 @@ mod work_index_tests {
         );
         assert_eq!(full.facts.repos.len(), 3);
         assert!(full.summary.repos.is_empty());
-        assert!(full.facts.running_by_repo.is_empty());
         assert!(full.branches.is_empty());
     }
 
@@ -1742,6 +1751,7 @@ pub(crate) struct SessionContext {
     pub terminal_dir: Option<std::path::PathBuf>,
     pub repo: std::path::PathBuf,
     pub task_root: Option<std::path::PathBuf>,
+    pub task_id: Option<String>,
     pub task_context: bool,
     pub panel_repo: Option<std::path::PathBuf>,
     pub follow: gitterm_core::session::SessionWorktree,
@@ -1936,6 +1946,7 @@ mod tab_context_tests {
                 terminal_dir: Some(repo.clone()),
                 repo: repo.clone(),
                 task_root: None,
+                task_id: None,
                 task_context: false,
                 panel_repo: None,
                 follow: Default::default(),
@@ -1973,101 +1984,6 @@ mod tab_context_tests {
             assert_eq!(owner.model.workspaces[0].root, linked);
         });
     }
-}
-
-struct CatalogDocuments;
-
-impl gitterm_core::work::documents::GitDiscovery for CatalogDocuments {
-    fn list_worktrees(
-        &mut self,
-        repo: &std::path::Path,
-    ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
-        use gitterm_core::work::summary::WorktreeInfo;
-        use std::fs;
-
-        let common = self.git_common_dir(repo)?;
-        let main = if common.file_name().is_some_and(|name| name == ".git") {
-            common.parent().unwrap_or(repo)
-        } else {
-            repo
-        };
-        let mut rows = vec![WorktreeInfo {
-            path: main.to_path_buf(),
-            branch: None,
-        }];
-        let registrations = match fs::read_dir(common.join("worktrees")) {
-            Ok(registrations) => registrations,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
-            Err(error) => {
-                return Err(format!(
-                    "Read worktree registrations in {}: {error}",
-                    common.display()
-                ));
-            }
-        };
-        for entry in registrations {
-            let entry = entry.map_err(|error| format!("Read worktree registration: {error}"))?;
-            let admin = entry.path();
-            let Ok(marker) = fs::read_to_string(admin.join("gitdir")) else {
-                continue;
-            };
-            let marker = admin.join(marker.trim_end());
-            let Ok(marker) = marker.canonicalize() else {
-                continue;
-            };
-            let Some(checkout) = marker
-                .parent()
-                .filter(|_| marker.file_name().is_some_and(|name| name == ".git"))
-            else {
-                continue;
-            };
-            let registered = gitterm_core::workspace_overview::gitdir_of(checkout)
-                .and_then(|dir| dir.canonicalize().ok());
-            if registered.is_none() || registered != admin.canonicalize().ok() {
-                continue;
-            }
-            let branch = fs::read_to_string(admin.join("HEAD"))
-                .ok()
-                .and_then(|head| {
-                    head.trim_end()
-                        .strip_prefix("ref: refs/heads/")
-                        .map(str::to_owned)
-                });
-            rows.push(WorktreeInfo {
-                path: checkout.to_path_buf(),
-                branch,
-            });
-        }
-        rows[1..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(rows)
-    }
-
-    fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        // A workspace folder may sit inside a larger repo.
-        let gitdir = root
-            .ancestors()
-            .find_map(gitterm_core::workspace_overview::gitdir_of)
-            .ok_or_else(|| format!("Resolve repository metadata in {}", root.display()))?;
-        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-            Ok(common) => gitdir.join(common.trim_end()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => gitdir,
-            Err(error) => {
-                return Err(format!(
-                    "Read common directory in {}: {error}",
-                    gitdir.display()
-                ));
-            }
-        };
-        common
-            .canonicalize()
-            .map_err(|error| format!("Resolve {}: {error}", common.display()))
-    }
-}
-
-pub(crate) fn scan_work_documents(
-    request: &gitterm_core::work::documents::ScanRequest,
-) -> gitterm_core::work::documents::ScanResult {
-    gitterm_core::work::documents::scan(request, &mut CatalogDocuments)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ thread_local! {
     pub(super) static DIRECTORY_SCANS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_SYNCS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_BINDINGS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static MIRROR_WORKER_PROJECTIONS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SPINE_CLOCK_TICKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
@@ -461,17 +462,44 @@ fn big_fixture(
     BigChats,
     &mut gpui::VisualTestContext,
 ) {
+    big_fixture_with_remote(cx, false)
+}
+
+fn big_fixture_with_remote(
+    cx: &mut TestAppContext,
+    remote: bool,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Entity<Shell>,
+    BigChats,
+    &mut gpui::VisualTestContext,
+) {
+    big_fixture_sized(cx, remote, 7)
+}
+
+fn big_fixture_sized(
+    cx: &mut TestAppContext,
+    remote: bool,
+    workspaces: usize,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Entity<Shell>,
+    BigChats,
+    &mut gpui::VisualTestContext,
+) {
     let checkouts = tempfile::tempdir_in("/private/tmp").unwrap();
     let (root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"] = serde_json::json!(
-            (0..7)
+            (0..workspaces)
                 .map(|w| {
                     let dir = checkouts.path().join(format!("work-{w}"));
                     std::fs::create_dir(&dir).unwrap();
                     serde_json::json!({
                     "name": format!("Workspace {w}"), "abbrev": "W", "color": "blue",
                     "dir": dir, "active_tab": 0,
-                    "tabs": (0..if w == 0 {11} else {10}).map(|_| serde_json::json!({
+                        "tabs": (0..if workspaces == 7 { if w == 0 {11} else {10} } else { if w < 30 {2} else {1} }).map(|_| serde_json::json!({
                         "dir": dir, "tab_kind": "agent",
                         "agent_config": {"backend":"claude", "model":"default"},
                         "chat_session_id":"saved-chat"
@@ -480,6 +508,17 @@ fn big_fixture(
                 })
                 .collect::<Vec<_>>()
         );
+        if remote {
+            let host = notifications::tests::MINI;
+            file["remote_agents"] = serde_json::json!([{
+                "id": host, "name": "Fixture Mini", "endpoint": "http://127.0.0.1:1",
+                "auth": {"type": "token", "token_ref": "fixture"}
+            }]);
+            file["workspaces"][6]["location"] = serde_json::json!({
+                "kind": "remote_agent", "remote_id": host,
+                "workspace_id": "fixture-budget-mini", "root": checkouts.path().join("work-6"),
+            });
+        }
     });
     // The Always-visible scrollbar's dependency idle hold uses wall time but
     // sleeps on the fake executor. Zero the invisible hold so it can settle.
@@ -529,7 +568,7 @@ fn big_fixture(
         cx.notify();
         chats
     });
-    assert_eq!(chats.len(), 71);
+    assert_eq!(chats.len(), if workspaces == 7 { 71 } else { 70 });
     (root, checkouts, shell, chats, cx)
 }
 
@@ -537,6 +576,210 @@ fn big_fixture(
 #[gpui::test]
 fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     check_attention_pulse_budget(cx, false);
+}
+
+#[gpui::test]
+fn health_event_renders_only_status_views(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let health =
+        cx.update(|cx| crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx));
+    let (_root, _checkouts, shell, chats, cx) = big_fixture_sized(cx, false, 40);
+    cx.run_until_parked();
+    let _repo = wait_for_idle_loads(&shell, cx);
+
+    let reset = || {
+        SHELL_RENDERS.set(0);
+        PANEL_BUILDS.set(0);
+        SIDEBAR_RENDERS.set(0);
+        PANE_RENDERS.with_borrow_mut(|counts| counts.clear());
+        typing_redraw_tests::PREPARES.set(0);
+        typing_redraw_tests::SPINES.set(0);
+        typing_redraw_tests::STRIPS.set(0);
+        typing_redraw_tests::BARS.set(0);
+    };
+    // The banner has its own row, so showing or hiding it moves the views
+    // below it: each may draw once more. Everything else keeps its cache.
+    let check_moved = |case, frames, moved| {
+        assert_eq!(SHELL_RENDERS.get(), frames, "{case}: Shell renders");
+        assert_eq!(typing_redraw_tests::PREPARES.get(), 0, "{case}: prepare");
+        assert_eq!(typing_redraw_tests::SPINES.get(), 0, "{case}: spine");
+        assert!(typing_redraw_tests::STRIPS.get() <= moved, "{case}: strip");
+        assert!(typing_redraw_tests::BARS.get() <= moved, "{case}: bar");
+        assert!(SIDEBAR_RENDERS.get() <= moved, "{case}: Work sidebar");
+        assert!(PANEL_BUILDS.get() <= frames, "{case}: workspace panel");
+        PANE_RENDERS.with_borrow(|counts| {
+            for (index, (pane, _)) in chats.iter().enumerate() {
+                let allowed = if index == 0 { frames } else { 0 };
+                assert!(
+                    counts.get(&pane.entity_id()).copied().unwrap_or(0) <= allowed,
+                    "{case}: pane {index} rendered"
+                );
+            }
+        });
+    };
+    let check = |case, frames| check_moved(case, frames, 0);
+    reset();
+    for index in 0..100 {
+        cx.update(|_, cx| health.ready(format!("fixture-{index}"), 0, cx));
+        cx.run_until_parked();
+    }
+    check("Settings closed, 100 Ready changes", 0);
+
+    open_health_settings(&shell, cx);
+    reset();
+    for _ in 0..100 {
+        cx.update(|_, cx| health.ready("fixture-99".into(), 0, cx));
+        cx.run_until_parked();
+    }
+    check("Settings open, 100 identical rows", 0);
+
+    for index in 1..=100 {
+        cx.update(|_, cx| health.ready("fixture-99".into(), index, cx));
+        cx.run_until_parked();
+    }
+    check("100 counter changes inside one second", 0);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    check("trailing counter redraw", 1);
+    reset();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    check("no repeating counter timer", 0);
+
+    cx.update(|_, cx| health.ready("fixture-100".into(), 100, cx));
+    cx.run_until_parked();
+    check("one text change with Settings open", 1);
+    reset();
+    cx.update(|_, cx| health.stopped(cx));
+    cx.run_until_parked();
+    check_moved("one state change with Settings open", 1, 1);
+
+    cx.update(|_, cx| health.ready("fixture-99".into(), 100, cx));
+    shell.update(cx, |shell, cx| {
+        shell.settings_sheet.as_ref().unwrap().update(cx, |_, cx| {
+            cx.emit(workspace_settings_sheet::Outcome::Close);
+        });
+    });
+    h2_tests::draw(cx);
+    reset();
+    for _ in 0..2 {
+        cx.update(|_, cx| health.stopped(cx));
+        cx.run_until_parked();
+    }
+    check_moved("banner appears once with Settings closed", 1, 1);
+    reset();
+    cx.update(|_, cx| health.ready("fixture-99".into(), 100, cx));
+    cx.run_until_parked();
+    check_moved("banner disappears once with Settings closed", 1, 1);
+}
+
+fn open_health_settings(shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+    shell.update_in(cx, |shell, window, cx| {
+        let workspace = shell.active_workspace(cx).unwrap();
+        shell.open_settings_sheet(workspace, window, cx);
+        assert!(shell.settings_sheet.is_some());
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+#[ignore = "wall-clock draw comparison, run on its own in debug and release"]
+fn health_event_draw_time_at_scale(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let health =
+        cx.update(|cx| crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx));
+    let (_root, _checkouts, shell, chats, cx) = big_fixture_sized(cx, false, 40);
+    let _repo = wait_for_idle_loads(&shell, cx);
+    open_health_settings(&shell, cx);
+    let owner = shell.read_with(cx, |shell, _| shell.owner.clone());
+    let (_, pending) = &chats[69];
+    pending.update(cx, |chat, cx| {
+        let source = chat.runtime_source();
+        chat.receive_runtime_event(
+            &source,
+            gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
+                    request_id: "health-budget-request".into(),
+                    tool_use_id: "health-budget-request".into(),
+                    kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
+                        tool_name: "fixture".into(),
+                        input: serde_json::json!({}),
+                        suggestions: vec![],
+                        decision_reason: None,
+                    },
+                },
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        let elapsed = cx.update(|window, cx| {
+            let start = Instant::now();
+            window.draw(cx).clear(cx);
+            start.elapsed()
+        });
+        cx.run_until_parked();
+        elapsed
+    };
+    let mut status = Vec::new();
+    let mut pulse = Vec::new();
+    let mut shell_only = Vec::new();
+    for _ in 0..21 {
+        cx.update(|_, cx| health.stopped(cx));
+        status.push(draw(cx));
+        shell_only.push(draw(cx));
+        assert!(owner.update(cx, |owner, cx| owner.tick_attention_pulse(cx)));
+        pulse.push(draw(cx));
+        cx.update(|_, cx| health.ready("fixture".into(), 0, cx));
+        cx.run_until_parked();
+    }
+    let median = |mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    };
+    let (health, pulse, shell) = (median(status), median(pulse), median(shell_only));
+    eprintln!(
+        "70 panes / 40 workspaces / 10,000 visible events, median full draw: health={health:?}, pulse={pulse:?}, Shell only={shell:?}"
+    );
+    // The two draws do the same work; leave room for scheduler noise.
+    assert!(health <= pulse + pulse / 10);
+    if !cfg!(debug_assertions) {
+        assert!(health <= shell + Duration::from_millis(1));
+    }
+}
+
+#[gpui::test]
+fn saved_facts_and_repo_keys_do_not_poll(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (_root, _checkouts, shell, _chats, cx) = big_fixture(cx);
+    cx.run_until_parked();
+    let reads = crate::roster_sync_tests::FACTS_READS.get();
+    let resolves = crate::typing_redraw_tests::REPO_KEY_RESOLVES.get();
+    let mirror_loads = |cx: &App| {
+        cx.try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|host| host.0.read(cx).test_mirror_store_loads())
+    };
+    let old_store_loads = shell.read_with(cx, |_, cx| mirror_loads(cx));
+    for _ in 0..7 {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    }
+    assert_eq!(crate::roster_sync_tests::FACTS_READS.get(), reads);
+    assert_eq!(
+        crate::typing_redraw_tests::REPO_KEY_RESOLVES.get(),
+        resolves
+    );
+    assert_eq!(
+        shell.read_with(cx, |_, cx| mirror_loads(cx)),
+        old_store_loads
+    );
 }
 
 /// The same idle ceilings with a real Watch and production row projection.
@@ -547,8 +790,9 @@ fn big_workspace_agent_attention_pulse_budget(cx: &mut TestAppContext) {
 
 fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let wire = agent_attention.then(|| notifications::tests::install_budget_watch(cx));
-    let (root, _checkouts, shell, chats, cx) = big_fixture(cx);
+    let watches = agent_attention.then(|| notifications::tests::install_budget_watches(cx));
+    let wire = watches.as_ref().map(|(local, _)| local);
+    let (root, _checkouts, shell, chats, cx) = big_fixture_with_remote(cx, agent_attention);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
     let pulse_events = Rc::new(Cell::new(0));
     let mut observers = Vec::new();
@@ -570,11 +814,12 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
             }),
         );
     });
-    let pending = &chats[70].1;
+    let pending = &chats[if agent_attention { 60 } else { 70 }].1;
     let pending_uid = pending.read_with(cx, |chat, _| chat.target().session_uid);
     let row_changes = Rc::new(Cell::new(0));
     if let Some(wire) = &wire {
         wire.wait_for_front(cx);
+        watches.as_ref().unwrap().1.wait_for_front(cx);
         let changes = row_changes.clone();
         observers.push(shell.update(cx, |shell, cx| {
             cx.subscribe(
@@ -618,7 +863,7 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
-    let _repo_fixture = wait_for_idle_loads(&shell, cx);
+    let (_repo_root, repo_agent) = wait_for_idle_loads(&shell, cx);
     let reset = || {
         counts.iter().for_each(|c| c.set(0));
         pulse_events.set(0);
@@ -668,14 +913,35 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
     });
     let submitted = writer.submitted();
     let work_updates = crate::work_sidebar::WORK_UPDATES.get();
+    MIRROR_WORKER_PROJECTIONS.set(0);
+    // The fixture's Repo Scope and Find backend share this request signer.
+    // Even a request rejected by the fixture agent is counted here.
+    let requests = crate::repo_client::FixtureRequests::record(&repo_agent.config);
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.owner.read(cx).repo_subscription()),
+        shell.read_with(cx, |shell, cx| shell
+            .active_workspace(cx)
+            .map(|workspace| (workspace, 1)))
+    );
     reset();
     for _ in 0..500 {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
     let pulse = snapshot();
-    if let Some(wire) = &wire {
-        wire.assert_one_watch();
+    assert_eq!(
+        requests.count(),
+        0,
+        "Repo and Find RPCs during the settled idle sample"
+    );
+    assert_eq!(
+        MIRROR_WORKER_PROJECTIONS.get(),
+        0,
+        "idle clocks must not reproject worker rows"
+    );
+    if let Some((local, mini)) = &watches {
+        local.assert_one_watch();
+        mini.assert_one_watch();
         assert!((71..=213).contains(&typing_redraw_tests::ATTENTION.get()));
     }
     assert_eq!(stage4.writes(), 0, "Stage 4 writes while idle");
@@ -725,7 +991,7 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
     let hidden = {
         reset();
         NOTIFICATION_BINDINGS.set(0);
-        let fronts = wire.as_ref().map(notifications::tests::Wire::front_count);
+        let fronts = wire.map(notifications::tests::Wire::front_count);
         chats[70].0.update(cx, |pane, cx| {
             pane.title = "Changed hidden title".into();
             cx.notify();

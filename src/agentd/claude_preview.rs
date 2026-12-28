@@ -24,12 +24,23 @@ const HELP_LIMIT: usize = 256 * 1024;
 const AUTH_LIMIT: usize = 16 * 1024;
 
 impl Provider {
-    pub fn new(preview: Arc<Preview>, executable: &Path) -> Result<Self> {
-        let home = dirs::home_dir().context("resolve GitTerm process home for Claude keychain")?;
-        Self::new_with_home(preview, executable, home)
+    pub fn new_with_home(
+        preview: Arc<Preview>,
+        executable: &Path,
+        real_home: PathBuf,
+    ) -> Result<Self> {
+        Self::new_with_path(preview, executable, real_home, None)
     }
-    fn new_with_home(preview: Arc<Preview>, executable: &Path, real_home: PathBuf) -> Result<Self> {
-        let spec = ProbeSpec::claude_status(&preview, executable)?;
+    pub(super) fn new_with_path(
+        preview: Arc<Preview>,
+        executable: &Path,
+        real_home: PathBuf,
+        search_path: Option<std::ffi::OsString>,
+    ) -> Result<Self> {
+        let spec = match search_path {
+            Some(path) => ProbeSpec::claude_status_with_path(&preview, executable, path)?,
+            None => ProbeSpec::claude_status(&preview, executable)?,
+        };
         preview.scoped(&preview.provider())?;
         Ok(Self {
             preview,

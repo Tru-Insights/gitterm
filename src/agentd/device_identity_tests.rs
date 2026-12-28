@@ -671,6 +671,7 @@ struct Agent {
     _dirs: (tempfile::TempDir, tempfile::TempDir),
     local_owner: SocketAddr,
     legacy: SocketAddr,
+    service: GitTermAgentService,
 }
 
 impl Agent {
@@ -680,6 +681,10 @@ impl Agent {
 }
 
 async fn agent(os: &Arc<MemoryBinding>) -> Agent {
+    agent_fixture(os, false).await
+}
+
+async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
     let records = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -689,7 +694,18 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
     .unwrap();
     let identity = super::DesktopIdentity::new(records.path(), os.clone() as Arc<dyn OsBinding>);
     let service = GitTermAgentService::new("fixture".into())
-        .with_workspace_config_root(config.path().to_path_buf())
+        .with_workspace_config_root(config.path().to_path_buf());
+    let service = if health {
+        let service = service.with_health(records.path());
+        #[cfg(target_os = "macos")]
+        let service = service.with_stage4_floor(crate::agentd::stage4::floor::Stage4Floor::load(
+            records.path(),
+        ));
+        service
+    } else {
+        service
+    };
+    let service = service
         .with_local_host(records.path(), TOKEN.into())
         .unwrap()
         .with_desktop_identity(identity.clone());
@@ -711,6 +727,7 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
         listener,
     ));
     // The legacy listener exactly as `serve` runs it.
+    let fixture_service = service.clone();
     let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let legacy = legacy_listener.local_addr().unwrap();
     tokio::spawn(crate::agentd::server::serve_bound(
@@ -729,7 +746,53 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
         _dirs: (records, config),
         local_owner,
         legacy,
+        service: fixture_service,
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn observed_health_connection_names_the_stores_before_and_after_the_floor_rises() {
+    use crate::agentd::protocol::v6::{lifecycle_client::LifecycleClient, WatchHealthRequest};
+    use gitterm_core::{
+        remote::{client::local_desktop_headers, stage4_client::LocalAgent},
+        stage4,
+    };
+
+    let agent = agent_fixture(&Arc::new(MemoryBinding::default()), true).await;
+    let local = LocalAgent::new(agent.local_owner, TOKEN.into());
+    let (channel, _connection) = local_owner::channel_with_connection(&local, None)
+        .await
+        .unwrap();
+    let mut handshake = GitTermAgentClient::new(channel.clone());
+    let request = || {
+        let mut request = Request::new(handshake_request());
+        local_desktop_headers(&mut request, std::process::id());
+        request
+    };
+    handshake.handshake(request()).await.unwrap();
+    let mut request = Request::new(WatchHealthRequest {});
+    gitterm_core::remote::client::local_owner_headers(&mut request);
+    let mut watch = LifecycleClient::new(channel)
+        .watch(request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(watch.message().await.unwrap().unwrap().root.is_some());
+
+    let floor = agent.service.stage4_floor().unwrap();
+    let drain = floor.drain_connections();
+    assert!(!drain.has_old_sessions());
+    let lock = gitterm_core::state_lock::StateLock::acquire_named(
+        agent.records(),
+        ".health-floor-fixture.lock",
+    )
+    .unwrap();
+    floor.raise(&lock, stage4::HANDOFF_CONNECTIONS).unwrap();
+    drop(drain);
+    let mut request = Request::new(handshake_request());
+    local_desktop_headers(&mut request, std::process::id());
+    handshake.handshake(request).await.unwrap();
 }
 
 fn with_device<T>(message: T, proof: &str) -> Request<T> {
@@ -760,6 +823,196 @@ async fn owner_channel(agent: &Agent) -> Channel {
     local_owner::channel(agent.local_owner, TOKEN.into(), None)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn watch_projection_per_principal() {
+    use crate::agentd::{
+        lifecycle::CAPABILITY,
+        mcp_credentials::Tokens,
+        phones::{PhoneRegistry, PhoneScope},
+        protocol::v6::{
+            lifecycle_client::LifecycleClient, lifecycle_server::Lifecycle, AgentActivity,
+            LifecycleState, WatchHealthRequest,
+        },
+    };
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent_fixture(&os, true).await;
+    let owner = owner_channel(&agent).await;
+    let shared = tonic::transport::Endpoint::from_shared(format!("http://{}", agent.legacy))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut handshake = GitTermAgentClient::new(owner.clone());
+    assert!(handshake
+        .handshake(handshake_request())
+        .await
+        .unwrap()
+        .into_inner()
+        .capabilities
+        .iter()
+        .any(|name| name == CAPABILITY));
+    let mut handshake = GitTermAgentClient::new(shared.clone());
+    assert!(handshake
+        .handshake(with_bearer(handshake_request(), "shared-bearer"))
+        .await
+        .unwrap()
+        .into_inner()
+        .capabilities
+        .iter()
+        .any(|name| name == CAPABILITY));
+
+    agent.service.health_activity().runs_changed(1);
+    let mut owner_client = LifecycleClient::new(owner);
+    let mut relayed = Request::new(WatchHealthRequest {});
+    relayed.metadata_mut().insert(
+        gitterm_core::remote::metadata::CONNECTION,
+        "fixture-remote".parse().unwrap(),
+    );
+    assert_eq!(
+        owner_client.watch(relayed).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let mut owner_watch = owner_client
+        .watch(WatchHealthRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let full = owner_watch.message().await.unwrap().unwrap();
+    assert_eq!(full.root.as_deref(), agent.records().to_str());
+    assert_eq!(
+        full.endpoint.as_deref(),
+        Some(agent.local_owner.to_string().as_str())
+    );
+    assert_eq!(
+        full.activity,
+        Some(AgentActivity {
+            runs: 1,
+            ..Default::default()
+        })
+    );
+    assert_eq!(full.state, LifecycleState::Ready as i32);
+
+    let mut shared_client = LifecycleClient::new(shared);
+    let mut relayed = with_bearer(WatchHealthRequest {}, "shared-bearer");
+    relayed.metadata_mut().insert(
+        gitterm_core::remote::metadata::CONNECTION,
+        "fixture-remote".parse().unwrap(),
+    );
+    assert_eq!(
+        shared_client.watch(relayed).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let mut shared_watch = shared_client
+        .watch(with_bearer(WatchHealthRequest {}, "shared-bearer"))
+        .await
+        .unwrap()
+        .into_inner();
+    let public = shared_watch.message().await.unwrap().unwrap();
+    assert_eq!(public.agent_version, full.agent_version);
+    assert_eq!(public.protocol, full.protocol);
+    assert_eq!(public.capabilities, full.capabilities);
+    assert_eq!(public.state, full.state);
+    assert!(public.root.is_none() && public.endpoint.is_none() && public.activity.is_none());
+    let mut remote = with_bearer(WatchHealthRequest {}, "shared-bearer");
+    remote
+        .extensions_mut()
+        .insert(tonic::transport::server::TcpConnectInfo {
+            local_addr: Some(agent.legacy),
+            remote_addr: Some("192.0.2.1:1234".parse().unwrap()),
+        });
+    let lifecycle = agent.service.health_service(None, true).unwrap();
+    let mut remote_watch = lifecycle.watch(remote).await.unwrap().into_inner();
+    use futures_util::StreamExt as _;
+    assert_eq!(remote_watch.next().await.unwrap().unwrap(), public);
+    let legacy_owner = shared_client
+        .watch(with_bearer(WatchHealthRequest {}, TOKEN))
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_owner.root, full.root);
+    assert_eq!(legacy_owner.activity, full.activity);
+    assert_eq!(
+        legacy_owner.endpoint.as_deref(),
+        Some(agent.legacy.to_string().as_str())
+    );
+    // When the bearer credentials are identical, knowing that value on
+    // loopback cannot replace the local-owner proof.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let same_token = Arc::new(TOKEN.to_owned());
+    let server = tokio::spawn(crate::agentd::server::serve_bound(
+        agent.service.clone(),
+        same_token.clone(),
+        same_token,
+        listener,
+    ));
+    let ambiguous = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(
+        LifecycleClient::new(ambiguous)
+            .watch(with_bearer(WatchHealthRequest {}, TOKEN))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap()
+            .unwrap(),
+        public
+    );
+    server.abort();
+
+    agent.service.health_activity().runs_changed(2);
+    assert_eq!(
+        owner_watch
+            .message()
+            .await
+            .unwrap()
+            .unwrap()
+            .activity
+            .unwrap()
+            .runs,
+        2
+    );
+    let status = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        shared_watch.message(),
+    )
+    .await;
+    assert!(
+        status.is_err(),
+        "shared watcher woke on a private activity transition"
+    );
+
+    let phones = PhoneRegistry::load(agent.records()).unwrap();
+    let phone = phones
+        .redeem(
+            &phones
+                .create_pairing("Fixture phone", PhoneScope::View)
+                .unwrap()
+                .code,
+        )
+        .unwrap();
+    let mcp = Tokens::load_or_create(agent.records()).unwrap();
+    for token in [&phone.token, &mcp.task, &mcp.browser] {
+        assert_eq!(
+            shared_client
+                .watch(with_bearer(WatchHealthRequest {}, token))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+    }
 }
 
 #[tokio::test]
@@ -1207,7 +1460,7 @@ async fn desktop_enrollment_client() {
     let empty = tempfile::tempdir().unwrap();
     assert!(matches!(
         LocalAgent::read(empty.path()),
-        Err(Stage4Error::AgentDown(_))
+        Err(Stage4Error::AgentUnavailable(_))
     ));
     std::fs::write(agent.records().join(stage4_client::TOKEN_FILE), TOKEN).unwrap();
     let local = LocalAgent::read(agent.records()).unwrap();

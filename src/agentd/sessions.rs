@@ -7,6 +7,8 @@
 //! Sessions do not survive an agent restart; tmux-behind-agent is the
 //! documented upgrade path if that ever matters.
 
+mod title_folder;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::{
@@ -18,7 +20,10 @@ use std::time::Duration;
 use alacritty_terminal::{
     event::VoidListener,
     term::{test::TermSize, Config, TermMode},
-    vte::ansi::{Handler, KeyboardModes, KeyboardModesApplyBehavior, Mode, PrivateMode, Processor},
+    vte::ansi::{
+        Handler, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, PrivateMode,
+        Processor,
+    },
     Term,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,7 +34,12 @@ use gitterm_core::remote::launch::{managed_terminal_id, AgentSessionLaunch};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::Notify;
 
+use super::protocol::v6::TerminalPlacement;
+use super::run_url;
 use super::worker_terminals::{spawn_worker_child, WorkerLaunch, WorkerSession};
+
+#[cfg(target_os = "macos")]
+mod logs;
 
 /// Bytes of recent output kept per session for reattach replay.
 const REPLAY_BYTES: usize = 256 * 1024;
@@ -44,6 +54,7 @@ const EXIT_REPLAY_TTL: Duration = Duration::from_secs(300);
 pub enum SessionOutput {
     Data(prost::bytes::Bytes),
     Exited(i32),
+    RunUrl(Arc<str>),
 }
 
 struct OutputBuffer {
@@ -52,6 +63,7 @@ struct OutputBuffer {
     changed: Notify,
     space: Notify,
     blocking_space: Condvar,
+    run_runtime: Option<tokio::runtime::Handle>,
 }
 
 #[derive(Default)]
@@ -59,6 +71,7 @@ struct OutputHistory {
     bytes: VecDeque<u8>,
     end: u64,
     exit: Option<i32>,
+    health: Option<super::lifecycle::PtyActivity>,
     attachments: Vec<Arc<AtomicU64>>,
     writer_blocked: bool,
     stopped: bool,
@@ -68,6 +81,10 @@ struct OutputHistory {
     wake_after: Option<u64>,
     emulator: Option<(Processor, TerminalModes)>,
     exited_modes: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    logs: logs::LogBuffer,
+    run_url: Option<Arc<str>>,
+    settle_at: Option<tokio::time::Instant>,
 }
 
 /// Worker Term emits title changes from its existing parser. The ordinary
@@ -78,6 +95,7 @@ pub(crate) struct TerminalTitleListener {
     #[cfg(target_os = "macos")]
     source: Option<Arc<TerminalTitleSource>>,
     last: std::cell::RefCell<Option<String>>,
+    folders: Option<title_folder::Candidates>,
 }
 
 struct WorkerProgress {
@@ -129,11 +147,10 @@ impl TerminalTitleListener {
         #[cfg(target_os = "macos")]
         let attention = self.source.as_ref();
         #[cfg(target_os = "macos")]
-        if attention.is_none() && self.progress.is_none() {
-            return;
-        }
+        let observed = attention.is_some() || self.progress.is_some() || self.folders.is_some();
         #[cfg(not(target_os = "macos"))]
-        if self.progress.is_none() {
+        let observed = self.progress.is_some() || self.folders.is_some();
+        if !observed {
             return;
         }
         let mut last = self.last.borrow_mut();
@@ -141,6 +158,9 @@ impl TerminalTitleListener {
             return;
         }
         last.clone_from(&title);
+        if let Some(folders) = &self.folders {
+            folders.title(title.as_deref());
+        }
         if let Some((progress, title)) = self.progress.as_ref().zip(title.as_deref()) {
             progress.inbox.title(&progress.session, title);
         }
@@ -165,10 +185,65 @@ impl alacritty_terminal::event::EventListener for TerminalTitleListener {
 /// transitions on the agent so bulk text never needs a second grid update.
 struct TerminalModes(
     Term<VoidListener>,
-    #[cfg(target_os = "macos")] TerminalTitleListener,
+    Option<Box<run_url::Scanner>>,
+    TerminalTitleListener,
 );
 
 impl Handler for TerminalModes {
+    fn input(&mut self, c: char) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.write(c);
+        }
+    }
+
+    fn linefeed(&mut self) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.finish_line();
+        }
+    }
+
+    fn newline(&mut self) {
+        self.linefeed();
+    }
+
+    fn carriage_return(&mut self) {
+        self.goto_col(0);
+    }
+
+    fn goto_col(&mut self, col: usize) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.set_column(col);
+        }
+    }
+
+    fn backspace(&mut self) {
+        self.move_backward(1);
+    }
+
+    fn move_backward(&mut self, count: usize) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.backward(count);
+        }
+    }
+
+    fn move_forward(&mut self, count: usize) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.forward(count);
+        }
+    }
+
+    fn put_tab(&mut self, count: u16) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.tab(count);
+        }
+    }
+
+    fn clear_line(&mut self, mode: LineClearMode) {
+        if let Some(scanner) = &mut self.1 {
+            scanner.clear_line(mode);
+        }
+    }
+
     fn set_mode(&mut self, mode: Mode) {
         self.0.set_mode(mode);
     }
@@ -205,15 +280,17 @@ impl Handler for TerminalModes {
         self.0.set_keyboard_mode(mode, behavior);
     }
 
-    #[cfg(target_os = "macos")]
     fn set_title(&mut self, title: Option<String>) {
-        self.1.set_title(title);
+        self.2.set_title(title);
     }
 
     fn reset_state(&mut self) {
         self.0.reset_state();
-        #[cfg(target_os = "macos")]
-        self.1.set_title(None);
+        if let Some(scanner) = &mut self.1 {
+            scanner.clear_line(LineClearMode::All);
+            scanner.set_column(0);
+        }
+        self.2.set_title(None);
     }
 }
 
@@ -257,7 +334,10 @@ pub(super) fn attention_bench_parser(
             closed: Mutex::default(),
         })
     });
-    let output = OutputBuffer::with_title(TerminalTitleListener::new(source));
+    let output = Arc::new(OutputBuffer::with_title(
+        false,
+        TerminalTitleListener::new(source),
+    ));
     move |chunk| output.push(chunk)
 }
 
@@ -307,13 +387,10 @@ pub(super) fn test_attention_parsers(
 impl OutputBuffer {
     #[cfg(test)]
     fn new() -> Self {
-        Self::with_title(
-            #[cfg(target_os = "macos")]
-            TerminalTitleListener::default(),
-        )
+        Self::with_title(false, TerminalTitleListener::default())
     }
 
-    fn with_title(#[cfg(target_os = "macos")] title: TerminalTitleListener) -> Self {
+    fn with_title(run: bool, title: TerminalTitleListener) -> Self {
         let config = Config {
             scrolling_history: 0,
             kitty_keyboard: true,
@@ -323,7 +400,7 @@ impl OutputBuffer {
             Processor::new(),
             TerminalModes(
                 Term::new(config, &TermSize::new(2, 2), VoidListener),
-                #[cfg(target_os = "macos")]
+                run.then(Box::default),
                 title,
             ),
         );
@@ -336,6 +413,9 @@ impl OutputBuffer {
             changed: Notify::new(),
             space: Notify::new(),
             blocking_space: Condvar::new(),
+            run_runtime: run
+                .then(tokio::runtime::Handle::try_current)
+                .and_then(Result::ok),
         }
     }
 
@@ -361,7 +441,7 @@ impl OutputBuffer {
     }
 
     #[cfg(unix)]
-    async fn push_async(&self, bytes: &[u8]) {
+    async fn push_async(self: &Arc<Self>, bytes: &[u8]) {
         loop {
             let space = self.space.notified();
             {
@@ -375,7 +455,7 @@ impl OutputBuffer {
         }
     }
 
-    fn push_blocking(&self, bytes: &[u8], lossless: bool) {
+    fn push_blocking(self: &Arc<Self>, bytes: &[u8], lossless: bool) {
         let mut history = self.history.lock().expect("terminal output poisoned");
         if lossless {
             history = self
@@ -387,25 +467,58 @@ impl OutputBuffer {
     }
 
     #[cfg(test)]
-    fn push(&self, bytes: &[u8]) {
+    fn push(self: &Arc<Self>, bytes: &[u8]) {
         self.push_blocking(bytes, false);
     }
 
-    fn append(&self, mut history: std::sync::MutexGuard<'_, OutputHistory>, bytes: &[u8]) {
+    fn append(
+        self: &Arc<Self>,
+        mut history: std::sync::MutexGuard<'_, OutputHistory>,
+        bytes: &[u8],
+    ) {
         let capacity = if history.attachments.is_empty() {
             REPLAY_BYTES
         } else {
             LIVE_BYTES
         };
         debug_assert!(bytes.len() <= capacity);
+        #[cfg(target_os = "macos")]
+        let capacity = logs::capacity(&history, capacity);
         let excess = (history.bytes.len() + bytes.len()).saturating_sub(capacity);
         history.bytes.drain(..excess);
+        #[cfg(target_os = "macos")]
+        if history.logs.retained() {
+            let current = history.bytes.capacity();
+            let needed = history.bytes.len() + bytes.len();
+            if needed > current {
+                let target = needed.max(current.saturating_mul(2)).min(capacity);
+                let additional = target - history.bytes.len();
+                history.bytes.reserve_exact(additional);
+            }
+        }
         history.bytes.extend(bytes);
+        let mut wake_url = false;
         if let Some((parser, terminal)) = &mut history.emulator {
             parser.advance(terminal, bytes);
+            if let Some(scanner) = &mut terminal.1 {
+                if let Some(url) = scanner.take_delimited() {
+                    terminal.1 = None;
+                    history.run_url = Some(url.into());
+                    history.settle_at = None;
+                    wake_url = true;
+                } else if scanner.needs_settle() {
+                    self.schedule_run_url(&mut history);
+                }
+            }
         }
         history.end += bytes.len() as u64;
-        let wake = history.attachments.len() > 1
+        #[cfg(target_os = "macos")]
+        if history.logs.retained() {
+            let offset = history.offset();
+            history.logs.trim_sizes(offset);
+        }
+        let wake = wake_url
+            || history.attachments.len() > 1
             || history
                 .wake_after
                 .is_some_and(|offset| offset <= history.end);
@@ -418,19 +531,79 @@ impl OutputBuffer {
         }
     }
 
+    fn schedule_run_url(self: &Arc<Self>, history: &mut OutputHistory) {
+        let Some(runtime) = &self.run_runtime else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        if history.settle_at.replace(deadline).is_none() {
+            let weak = Arc::downgrade(self);
+            runtime.spawn(async move {
+                let mut deadline = deadline;
+                loop {
+                    tokio::time::sleep_until(deadline).await;
+                    let Some(output) = weak.upgrade() else {
+                        return;
+                    };
+                    let mut history = output.history.lock().expect("terminal output poisoned");
+                    let Some(current) = history.settle_at else {
+                        return;
+                    };
+                    if deadline < current {
+                        deadline = current;
+                        continue;
+                    }
+                    history.settle_at = None;
+                    if let Some((_, terminal)) = &mut history.emulator {
+                        if let Some(url) = terminal.1.as_mut().and_then(|scanner| scanner.settle())
+                        {
+                            terminal.1 = None;
+                            history.run_url = Some(url.into());
+                            drop(history);
+                            output.changed.notify_waiters();
+                        }
+                    }
+                    return;
+                }
+            });
+        }
+    }
+
     fn finish(&self, code: i32) {
         let mut history = self.history.lock().expect("terminal output poisoned");
         history.exit = Some(code);
+        drop(history.health.take());
         if let Some((mut parser, mut terminal)) = history.emulator.take() {
             parser.stop_sync(&mut terminal);
+            #[cfg(target_os = "macos")]
+            history.logs.finish(*terminal.0.mode());
+            if let Some(url) = terminal.1.as_mut().and_then(|scanner| scanner.settle()) {
+                history.run_url = Some(url.into());
+            }
             history.exited_modes = mode_preamble(*terminal.0.mode());
         }
+        history.settle_at = None;
         drop(history);
         self.changed.notify_waiters();
     }
 
+    fn publish_live(&self, activity: &super::lifecycle::Activity, worker: bool) {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        // A short-lived process can exit before its handle is published.
+        if history.exit.is_none() {
+            history.health = Some(activity.pty_started(worker));
+        }
+    }
+
     fn exit_code(&self) -> Option<i32> {
         self.history.lock().expect("terminal output poisoned").exit
+    }
+
+    fn report_agent_restart(self: &Arc<Self>) {
+        let history = self.history.lock().expect("terminal output poisoned");
+        if history.exit.is_none() {
+            self.append(history, b"\r\n[agent restarted]\r\n");
+        }
     }
 
     fn attach(self: &Arc<Self>, live_from_start: bool) -> AttachHandles {
@@ -438,7 +611,8 @@ impl OutputBuffer {
         let first_live = live_from_start
             && !history.attached_once
             && history.exit.is_none()
-            && history.end == history.bytes.len() as u64;
+            && history.end == history.bytes.len() as u64
+            && history.end <= REPLAY_BYTES as u64;
         history.attached_once = true;
         let cursor = Arc::new(AtomicU64::new(if first_live { 0 } else { history.end }));
         history.attachments.push(cursor.clone());
@@ -453,6 +627,7 @@ impl OutputBuffer {
                     output: self.clone(),
                     cursor,
                     finished: false,
+                    run_url_pending: false,
                 },
                 already_exited: None,
             };
@@ -465,6 +640,7 @@ impl OutputBuffer {
                 output: self.clone(),
                 cursor,
                 finished: false,
+                run_url_pending: false,
             },
             already_exited: history.exit,
         }
@@ -523,6 +699,7 @@ pub struct OutputReceiver {
     output: Arc<OutputBuffer>,
     cursor: Arc<AtomicU64>,
     finished: bool,
+    run_url_pending: bool,
 }
 
 #[derive(Debug)]
@@ -535,6 +712,24 @@ enum OutputRead {
 }
 
 impl OutputReceiver {
+    pub(crate) fn include_run_url(&mut self) {
+        self.run_url_pending = self.output.run_runtime.is_some();
+    }
+
+    pub(crate) fn take_run_url(&mut self) -> Option<Arc<str>> {
+        if !self.run_url_pending {
+            return None;
+        }
+        let history = self
+            .output
+            .history
+            .lock()
+            .expect("terminal output poisoned");
+        let url = history.run_url.clone()?;
+        self.run_url_pending = false;
+        Some(url)
+    }
+
     pub(crate) fn position(&self) -> gitterm_core::remote::protocol::v6::TerminalOutputPosition {
         gitterm_core::remote::protocol::v6::TerminalOutputPosition {
             stream_id: self.output.stream_id.to_string(),
@@ -557,7 +752,13 @@ impl OutputReceiver {
 
     #[cfg(test)]
     pub fn try_recv(&mut self) -> Result<Option<SessionOutput>, OutputLagged> {
-        match Self::read(&self.output, &self.cursor, &mut self.finished, false)? {
+        match Self::read(
+            &self.output,
+            &self.cursor,
+            &mut self.finished,
+            &mut self.run_url_pending,
+            false,
+        )? {
             OutputRead::Ready(output) => Ok(Some(output)),
             OutputRead::Empty | OutputRead::Batch => Ok(None),
         }
@@ -567,13 +768,14 @@ impl OutputReceiver {
         output: &OutputBuffer,
         cursor: &AtomicU64,
         finished: &mut bool,
+        run_url_pending: &mut bool,
         can_batch: bool,
     ) -> Result<OutputRead, OutputLagged> {
         let mut history = output.history.lock().expect("terminal output poisoned");
         let position = cursor.load(Ordering::Relaxed);
         let pending = history.end - position;
         history.wake_after = None;
-        if pending > history.bytes.len() as u64 {
+        if pending > LIVE_BYTES as u64 || pending > history.bytes.len() as u64 {
             return Err(OutputLagged);
         }
         if pending != 0 {
@@ -598,6 +800,10 @@ impl OutputReceiver {
                 history.copy(offset, len).into(),
             )));
         }
+        if let Some(url) = history.run_url.as_ref().filter(|_| *run_url_pending) {
+            *run_url_pending = false;
+            return Ok(OutputRead::Ready(SessionOutput::RunUrl(url.clone())));
+        }
         let exit = history.exit.filter(|_| !*finished);
         *finished |= exit.is_some();
         if history.attachments.len() == 1 && history.exit.is_none() {
@@ -614,7 +820,13 @@ impl OutputReceiver {
             // Register before reading so a writer racing an empty read wakes
             // this future even if it publishes before the await.
             let changed = self.output.changed.notified();
-            match Self::read(&self.output, &self.cursor, &mut self.finished, can_batch)? {
+            match Self::read(
+                &self.output,
+                &self.cursor,
+                &mut self.finished,
+                &mut self.run_url_pending,
+                can_batch,
+            )? {
                 OutputRead::Ready(output) => return Ok(output),
                 OutputRead::Empty => changed.await,
                 OutputRead::Batch => {
@@ -644,9 +856,18 @@ impl Drop for OutputReceiver {
         }
         if history.attachments.is_empty() {
             history.wake_after = None;
-            let excess = history.bytes.len().saturating_sub(REPLAY_BYTES);
+            #[cfg(target_os = "macos")]
+            let capacity = logs::capacity(&history, REPLAY_BYTES);
+            #[cfg(not(target_os = "macos"))]
+            let capacity = REPLAY_BYTES;
+            let excess = history.bytes.len().saturating_sub(capacity);
             history.bytes.drain(..excess);
-            history.bytes.shrink_to(REPLAY_BYTES);
+            history.bytes.shrink_to(capacity);
+            #[cfg(target_os = "macos")]
+            {
+                let offset = history.offset();
+                history.logs.trim_sizes(offset);
+            }
         } else if history.attachments.len() == 1 {
             // The remaining reader might have parked when there were two.
             history.wake_after = Some(history.end + 1);
@@ -661,6 +882,7 @@ pub struct SessionInfo {
     pub kind: String,
     pub command: String,
     pub cwd: String,
+    pub git_root: Option<String>,
     pub running: bool,
     pub exit_code: i32,
     pub created_unix_secs: u64,
@@ -675,6 +897,8 @@ enum PtyReader {
 pub(crate) struct SessionHandle {
     info: SessionInfo,
     managed_launch: Option<AgentSessionLaunch>,
+    instructions: Mutex<Option<tempfile::TempDir>>,
+    folder: Option<tokio::sync::watch::Receiver<Arc<str>>>,
     worker: Option<Arc<WorkerSession>>,
     #[cfg(target_os = "macos")]
     title_source: Option<Arc<TerminalTitleSource>>,
@@ -691,15 +915,22 @@ pub(crate) struct SessionHandle {
     group: Option<i32>,
     #[cfg(unix)]
     nonblocking_fd: Option<i32>,
+    #[cfg(target_os = "macos")]
+    log_kind: logs::LogKind,
+    #[cfg(target_os = "macos")]
+    log_render: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 #[derive(Default)]
 pub struct SessionManager {
+    pub(super) activity: super::lifecycle::Activity,
     #[cfg(target_os = "macos")]
     attention: std::sync::OnceLock<Arc<super::attention_service::AttentionHub>>,
     sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
     pending_terminals: Mutex<HashSet<String>>,
     shutting_down: AtomicBool,
+    #[cfg(target_os = "macos")]
+    log_mirroring: AtomicBool,
     #[cfg(target_os = "macos")]
     workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
     #[cfg(all(test, unix))]
@@ -730,6 +961,7 @@ impl SessionManager {
         let _ = self.workspace_catalog.set(catalog);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_managed_terminal(
         &self,
         workspace_id: String,
@@ -737,6 +969,8 @@ impl SessionManager {
         uid: &str,
         catalog_workspace: bool,
         browser_env: Option<[(String, String); 2]>,
+        placement: Option<TerminalPlacement>,
+        prepare: impl FnOnce(&str, &mut AgentSessionLaunch) -> Result<Option<tempfile::TempDir>, String>,
     ) -> Result<SessionInfo, String> {
         let id = managed_terminal_id(uid)?;
         let cwd = std::path::Path::new(&launch.cwd);
@@ -778,36 +1012,46 @@ impl SessionManager {
                     info.running = false;
                     info.exit_code = code;
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(placement) = placement {
+                    handle.set_log_placement(placement);
+                }
                 return Ok(info);
             }
             if !pending.insert(id.clone()) {
                 return Err("Desktop terminal is still starting; reopen it to attach".into());
             }
         }
-        if let Some([url, token]) = browser_env {
-            for (name, value) in &mut launch.env {
-                if name == "GITTERM_STARTUP_CMD" {
-                    *value = gitterm_browser::browser_mcp::configure_browser_command(value, &url.1);
+        let result = (|| {
+            let instructions = prepare(&workspace_id, &mut launch)?;
+            if let Some([url, token]) = browser_env {
+                for (name, value) in &mut launch.env {
+                    if name == "GITTERM_STARTUP_CMD" {
+                        *value =
+                            gitterm_browser::browser_mcp::configure_browser_command(value, &url.1);
+                    }
                 }
+                launch
+                    .env
+                    .retain(|(name, _)| name != &url.0 && name != &token.0);
+                launch.env.extend([url, token]);
             }
-            launch
-                .env
-                .retain(|(name, _)| name != &url.0 && name != &token.0);
-            launch.env.extend([url, token]);
-        }
-        let result = self.spawn_session(
-            workspace_id,
-            launch.cwd,
-            launch.kind,
-            launch.command,
-            launch.env,
-            launch.cols,
-            launch.rows,
-            None,
-            id.clone(),
-            Some(spec),
-            catalog_workspace,
-        );
+            self.spawn_session(
+                workspace_id,
+                launch.cwd,
+                launch.kind,
+                launch.command,
+                launch.env,
+                launch.cols,
+                launch.rows,
+                None,
+                id.clone(),
+                Some(spec),
+                catalog_workspace,
+                placement,
+                instructions,
+            )
+        })();
         self.pending_terminals
             .lock()
             .expect("terminal reservations poisoned")
@@ -862,6 +1106,8 @@ impl SessionManager {
             id,
             None,
             false,
+            None,
+            None,
         )
     }
 
@@ -869,6 +1115,7 @@ impl SessionManager {
         &self,
         workspace_id: String,
         launch: AgentSessionLaunch,
+        placement: Option<TerminalPlacement>,
     ) -> Result<SessionInfo, String> {
         self.spawn_session(
             workspace_id,
@@ -882,6 +1129,8 @@ impl SessionManager {
             format!("sess-{}", uuid::Uuid::new_v4()),
             None,
             true,
+            placement,
+            None,
         )
     }
 
@@ -892,13 +1141,15 @@ impl SessionManager {
         cwd: String,
         kind: String,
         argv: Vec<String>,
-        env: Vec<(String, String)>,
+        mut env: Vec<(String, String)>,
         cols: u16,
         rows: u16,
         worker_launch: Option<WorkerLaunch>,
         id: String,
         managed_launch: Option<AgentSessionLaunch>,
         _catalog_workspace: bool,
+        _placement: Option<TerminalPlacement>,
+        instructions: Option<tempfile::TempDir>,
     ) -> Result<SessionInfo, String> {
         if worker_launch.is_none() && self.shutting_down.load(Ordering::Acquire) {
             return Err("Terminal host is shutting down".into());
@@ -940,7 +1191,12 @@ impl SessionManager {
             None
         };
 
+        // Run attribution belongs to Claude's children, including when the
+        // agent itself was started inside a chat's Bash tool.
+        let run_marker = gitterm_core::codex_exec::CHAT_RUN_ENV;
+        env.retain(|(name, _)| name != run_marker);
         let mut cmd = CommandBuilder::new(&argv[0]);
+        cmd.env_remove(run_marker);
         cmd.args(&argv[1..]);
         cmd.cwd(&cwd_canonical);
         cmd.env("TERM", "xterm-256color");
@@ -1001,6 +1257,8 @@ impl SessionManager {
                 None
             }
         });
+        let initial_cwd = cwd_canonical.to_string_lossy().into_owned();
+        let (folders, folder) = title_folder::track(&initial_cwd).unzip();
         let worker_progress = worker_launch.as_ref().and_then(|launch| {
             launch.progress.as_ref().map(|inbox| {
                 Arc::new(WorkerProgress {
@@ -1020,11 +1278,13 @@ impl SessionManager {
                     #[cfg(target_os = "macos")]
                     TerminalTitleListener {
                         progress: worker_progress.clone(),
+                        folders: folders.clone(),
                         ..TerminalTitleListener::new(title_source.clone())
                     },
                     #[cfg(not(target_os = "macos"))]
                     TerminalTitleListener {
                         progress: worker_progress.clone(),
+                        folders: folders.clone(),
                         ..TerminalTitleListener::default()
                     },
                 ))),
@@ -1058,15 +1318,23 @@ impl SessionManager {
             workspace_id,
             kind,
             command: argv.join(" "),
-            cwd: cwd_canonical.to_string_lossy().to_string(),
+            git_root: super::server::folder_facts::nearest_git_root(&cwd_canonical)
+                .and_then(|path| path.to_str())
+                .map(str::to_owned),
+            cwd: initial_cwd,
             running: true,
             exit_code: 0,
             created_unix_secs,
         };
 
         let output = Arc::new(OutputBuffer::with_title(
-            #[cfg(target_os = "macos")]
-            TerminalTitleListener::new(title_source.clone().filter(|_| worker.is_none())),
+            info.kind == "run" && worker.is_none(),
+            TerminalTitleListener {
+                folders: folders.filter(|_| worker.is_none()),
+                #[cfg(target_os = "macos")]
+                source: title_source.clone().filter(|_| worker.is_none()),
+                ..TerminalTitleListener::default()
+            },
         ));
         #[cfg(unix)]
         let group = ordinary_child
@@ -1082,6 +1350,8 @@ impl SessionManager {
         let handle = Arc::new(SessionHandle {
             info: info.clone(),
             managed_launch,
+            instructions: Mutex::new(instructions),
+            folder,
             worker: worker.clone(),
             #[cfg(target_os = "macos")]
             title_source,
@@ -1102,7 +1372,27 @@ impl SessionManager {
             group,
             #[cfg(unix)]
             nonblocking_fd,
+            #[cfg(target_os = "macos")]
+            log_kind: if worker.is_some() {
+                logs::LogKind::Worker
+            } else if _catalog_workspace {
+                logs::LogKind::Catalog
+            } else {
+                logs::LogKind::Other
+            },
+            #[cfg(target_os = "macos")]
+            log_render: Default::default(),
         });
+        #[cfg(target_os = "macos")]
+        {
+            let mut history = output.history.lock().expect("terminal output poisoned");
+            history.logs = logs::LogBuffer::new(cols.max(2), rows.max(2));
+            history.set_log_mirroring(self.log_mirroring.load(Ordering::Relaxed));
+            drop(history);
+            if let Some(placement) = _placement {
+                handle.set_log_placement(placement);
+            }
+        }
         // One reader feeds attach replay/live output and the worker emulator.
         // Workers reap independently: a descendant can keep the PTY open.
         let screen = worker.as_ref().map(|worker| worker.screen.clone());
@@ -1251,6 +1541,23 @@ impl SessionManager {
             handle.stop()?;
             return Err("Terminal host is shutting down".into());
         }
+        handle
+            .output
+            .publish_live(&self.activity, handle.worker.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            let mut history = handle
+                .output
+                .history
+                .lock()
+                .expect("terminal output poisoned");
+            let enabled = self.log_mirroring.load(Ordering::Relaxed);
+            let previously_retained = history.logs.retained();
+            history.set_log_mirroring(enabled);
+            if previously_retained && !enabled {
+                history.use_default_capacity();
+            }
+        }
         sessions.insert(id, handle);
         Ok(info)
     }
@@ -1315,12 +1622,15 @@ impl SessionManager {
         Ok(signalled)
     }
 
-    pub(crate) fn shutdown_terminals(&self) {
+    pub(crate) fn shutdown_terminals(&self, restarting_for_update: bool) {
         self.shutting_down.store(true, Ordering::Release);
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
         sessions.retain(|_, session| {
             if session.worker.is_some() {
                 return true;
+            }
+            if restarting_for_update {
+                session.output.report_agent_restart();
             }
             if let Err(error) = session.stop() {
                 eprintln!("[agent] shut down terminal: {error}");
@@ -1354,6 +1664,32 @@ impl SessionManager {
 }
 
 impl SessionHandle {
+    pub(super) fn terminal_folder(
+        &self,
+    ) -> (
+        super::protocol::v6::TerminalFolder,
+        Option<tokio::sync::watch::Receiver<Arc<str>>>,
+    ) {
+        let mut watcher = self.folder.clone();
+        let cwd = watcher.as_mut().map_or_else(
+            || self.info.cwd.clone(),
+            |watcher| watcher.borrow_and_update().to_string(),
+        );
+        (
+            super::protocol::v6::TerminalFolder {
+                cwd,
+                git_root: self.info.git_root.clone(),
+                initial: true,
+            },
+            watcher,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_exited(&self) -> bool {
+        self.output.exit_code().is_some()
+    }
+
     fn reap_ordinary(&self, child: &mut dyn portable_pty::Child) -> i32 {
         #[cfg(unix)]
         if let Some(group) = self.group {
@@ -1477,6 +1813,18 @@ impl SessionHandle {
                     }
                 }
             });
+        }
+        if let Some(instructions) = self
+            .instructions
+            .lock()
+            .expect("instructions poisoned")
+            .take()
+        {
+            if let Some(runtime) = &self.runtime {
+                runtime.spawn_blocking(move || drop(instructions));
+            } else {
+                drop(instructions);
+            }
         }
         self.output.finish(code);
         #[cfg(target_os = "macos")]
@@ -1608,6 +1956,16 @@ impl SessionHandle {
                 pixel_height: 0,
             });
         result.map_err(|err| format!("resize of {} failed: {err}", self.info.session_id))?;
+        #[cfg(target_os = "macos")]
+        {
+            let mut history = self
+                .output
+                .history
+                .lock()
+                .expect("terminal output poisoned");
+            let (start, end) = (history.offset(), history.end);
+            history.logs.resized(start, end, cols.max(2), rows.max(2));
+        }
         if let Some(screen) = &mut screen {
             screen.resize(alacritty_terminal::term::test::TermSize::new(
                 cols.max(2) as usize,
@@ -1633,7 +1991,7 @@ fn register_pty_reader(fd: i32) -> io::Result<PtyReader> {
 #[cfg(unix)]
 async fn read_ready_pty(
     reader: &tokio::io::unix::AsyncFd<File>,
-    output: &OutputBuffer,
+    output: &Arc<OutputBuffer>,
     exited: &mut tokio::task::JoinHandle<i32>,
 ) -> io::Result<Option<i32>> {
     let mut buffer = vec![0; OUTPUT_FRAME_BYTES];
@@ -1683,7 +2041,7 @@ async fn read_ready_pty(
 #[cfg(unix)]
 async fn drain_ready_pty_tail(
     reader: &tokio::io::unix::AsyncFd<File>,
-    output: &OutputBuffer,
+    output: &Arc<OutputBuffer>,
     buffer: &mut [u8],
 ) -> io::Result<()> {
     let mut file = reader.get_ref();
@@ -1809,6 +2167,64 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[tokio::test]
+    async fn run_url_uses_pty_event_without_scanning_panes() {
+        let output = Arc::new(OutputBuffer::with_title(
+            true,
+            TerminalTitleListener::default(),
+        ));
+        let ordinary = Arc::new(OutputBuffer::new());
+        ordinary.push(b"http://localhost:3000\r\n");
+        assert!(ordinary.attach(false).output_rx.take_run_url().is_none());
+
+        let mut live = output.attach(false).output_rx;
+        live.include_run_url();
+        output.push(b"http://discard\r\x1b[2Kprefix \xe2\x98");
+        output.push(b"\x83 \x1b[32mht");
+        output.push(b"tp://localhost:4\x1b[0m");
+        output.push(b"567");
+        let url = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match live.recv().await.unwrap() {
+                    SessionOutput::RunUrl(url) => break url,
+                    SessionOutput::Data(_) => {}
+                    SessionOutput::Exited(_) => panic!("unexpected exit"),
+                }
+            }
+        })
+        .await
+        .expect("undelimited URL settles without more output");
+        assert_eq!(&*url, "http://localhost:4567");
+
+        for _ in 0..2 {
+            let mut viewer = output.attach(false).output_rx;
+            viewer.include_run_url();
+            assert_eq!(viewer.take_run_url().as_deref(), Some(&*url));
+            assert!(viewer.take_run_url().is_none());
+        }
+        let history = output.history.lock().unwrap();
+        assert!(history.emulator.as_ref().unwrap().1 .1.is_none());
+        assert!(history.settle_at.is_none());
+    }
+
+    #[test]
+    fn update_now_interrupts_once() {
+        let output = Arc::new(OutputBuffer::new());
+        let mut attached = output.attach(false).output_rx;
+        output.report_agent_restart();
+        output.finish(0);
+        output.report_agent_restart();
+        assert!(matches!(
+            attached.try_recv(),
+            Ok(Some(SessionOutput::Data(data))) if data.as_ref() == b"\r\n[agent restarted]\r\n"
+        ));
+        assert!(matches!(
+            attached.try_recv(),
+            Ok(Some(SessionOutput::Exited(0)))
+        ));
+        assert!(matches!(attached.try_recv(), Ok(None)));
+    }
+
     #[test]
     fn terminal_output_keeps_order_and_replay_when_a_reader_falls_behind() {
         let output = Arc::new(OutputBuffer::new());
@@ -1889,6 +2305,7 @@ mod tests {
                     match attachment.output_rx.recv().await.unwrap() {
                         SessionOutput::Data(bytes) => data.extend(bytes),
                         SessionOutput::Exited(code) => break code,
+                        SessionOutput::RunUrl(_) => panic!("unexpected run URL"),
                     }
                 }
             })
@@ -2119,10 +2536,20 @@ mod tests {
             rows: 24,
             adopt_codex_session_id: None,
             local_browser: false,
+            ensure_workspace_docs: false,
+            preparation: None,
         };
         let uid = "pty-placeholder";
         let started = manager
-            .start_managed_terminal("ws".into(), launch.clone(), uid, false, None)
+            .start_managed_terminal(
+                "ws".into(),
+                launch.clone(),
+                uid,
+                false,
+                None,
+                None,
+                |_, _| Ok(None),
+            )
             .unwrap();
         let attach = manager.attach(&started.session_id, 80, 24).unwrap();
         drop(attach);
@@ -2136,12 +2563,22 @@ mod tests {
                 uid,
                 false,
                 None,
+                None,
+                |_, _| Ok(None),
             )
             .unwrap();
         assert_eq!(retry.session_id, started.session_id);
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert!(manager
-            .start_managed_terminal("another workspace".into(), launch.clone(), uid, false, None)
+            .start_managed_terminal(
+                "another workspace".into(),
+                launch.clone(),
+                uid,
+                false,
+                None,
+                None,
+                |_, _| Ok(None),
+            )
             .is_err());
         assert!(manager
             .start_managed_terminal(
@@ -2153,6 +2590,8 @@ mod tests {
                 uid,
                 false,
                 None,
+                None,
+                |_, _| Ok(None),
             )
             .is_err());
 
@@ -2189,7 +2628,9 @@ mod tests {
         assert!(output.contains("35 104\r\nfinished"), "{output:?}");
         assert!(
             !manager
-                .start_managed_terminal("ws".into(), launch, uid, false, None)
+                .start_managed_terminal("ws".into(), launch, uid, false, None, None, |_, _| Ok(
+                    None
+                ))
                 .unwrap()
                 .running
         );
@@ -2223,6 +2664,8 @@ mod tests {
             rows: 24,
             adopt_codex_session_id: None,
             local_browser: true,
+            ensure_workspace_docs: false,
+            preparation: None,
         };
         let info = manager
             .start_managed_terminal(
@@ -2234,6 +2677,8 @@ mod tests {
                     (BROWSER_MCP_URL_ENV.into(), browser_url),
                     (BROWSER_MCP_TOKEN_ENV.into(), "fixture-secret".into()),
                 ]),
+                None,
+                |_, _| Ok(None),
             )
             .unwrap();
         assert_eq!(wait_for_exit(&manager, &info.session_id), 0);
@@ -2339,6 +2784,7 @@ mod tests {
                     seen.push_str(&String::from_utf8_lossy(&chunk));
                 }
                 Ok(Some(SessionOutput::Exited(_))) => break,
+                Ok(Some(SessionOutput::RunUrl(_))) => panic!("unexpected run URL"),
                 Ok(None) => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -2424,6 +2870,7 @@ mod tests {
             match live.try_recv() {
                 Ok(Some(SessionOutput::Data(chunk))) => received.extend(chunk),
                 Ok(Some(SessionOutput::Exited(exit))) => code = Some(exit),
+                Ok(Some(SessionOutput::RunUrl(_))) => panic!("unexpected run URL"),
                 Ok(None) => {
                     assert!(Instant::now() < deadline, "attached stream missed the exit");
                     std::thread::sleep(Duration::from_millis(1));

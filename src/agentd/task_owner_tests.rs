@@ -57,6 +57,90 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn archive_finished_rechecks_the_folder_at_action_time() {
+    use super::super::task_presence::tests::fixture_task;
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let workspace = desktop.path().canonicalize().unwrap();
+    let restored = workspace.join("restored");
+    let missing = workspace.join("missing");
+    let document = TaskStoreDocument {
+        tasks: vec![
+            fixture_task(0, &workspace, restored.clone()),
+            fixture_task(1, &workspace, missing),
+        ],
+        ..Default::default()
+    };
+    std::fs::write(
+        workspace.join("tasks.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    let service = service(&workspace, agent.path());
+    let scope = TaskWorkspaceScope {
+        dir: workspace.to_str().unwrap().into(),
+        root: workspace.to_str().unwrap().into(),
+        remote_id: None,
+    };
+    let mut watch = service
+        .watch_tasks(request(WatchTasksRequest {
+            presence: Some(scope.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let missing = tokio::time::timeout(Duration::from_secs(5), watch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .task_presence
+        .unwrap();
+    assert!(missing.replace);
+    assert_eq!(missing.rows.len(), 2);
+    std::fs::create_dir(restored).unwrap();
+
+    let action = HostActionRequest {
+        action: Some(host_action_request::Action::ArchiveFinishedTasks(
+            ArchiveFinishedTasksAction {
+                workspace: Some(scope),
+            },
+        )),
+    };
+    assert_eq!(
+        service
+            .host_action(Request::new(action.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let receipt = service
+        .host_action(request(action))
+        .await
+        .unwrap()
+        .into_inner();
+    let result: serde_json::Value = serde_json::from_str(&receipt.result_json).unwrap();
+    assert_eq!(result["archived"], serde_json::json!(["fixture-1"]));
+    assert_eq!(result["errors"], serde_json::json!([]));
+    let owner = service.task_host().unwrap();
+    let actual = TaskStore::load_read_only(owner.task_store_path()).unwrap();
+    assert_eq!(
+        actual.get("fixture-0").unwrap().lifecycle,
+        TaskLifecycle::Completed
+    );
+    assert_eq!(
+        actual.get("fixture-1").unwrap().lifecycle,
+        TaskLifecycle::Archived
+    );
+    drop(watch);
+    owner.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     let desktop = tempfile::tempdir().unwrap();
@@ -680,6 +764,7 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     let slow = service.host_action(request(HostActionRequest {
         action: Some(host_action_request::Action::PrWatch(PrWatchAction {
+            review_scope: None,
             command_json: serde_json::to_string(
                 &gitterm_core::work::pr_watch::Command::FlushFacts {
                     chat: "slow-chat".into(),
@@ -710,6 +795,7 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
         service
             .host_action(request(HostActionRequest {
                 action: Some(host_action_request::Action::PrWatch(PrWatchAction {
+                    review_scope: None,
                     command_json: serde_json::to_string(
                         &gitterm_core::work::pr_watch::Command::WindowFocused,
                     )
@@ -1053,4 +1139,118 @@ async fn pending_handoff_keeps_chat_link_and_retries_live_workers_without_mistak
     }));
     owner.shutdown().await.unwrap();
     unrelated.kill().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn snapshot_ref_maintenance_runs_in_owner() {
+    use gitterm_core::turn_snapshots::{save, snapshot, turns, SnapshotRoots};
+    use snapshot_maintenance_action::Scope;
+
+    let desktop = tempfile::tempdir().unwrap();
+    let root = desktop.path().canonicalize().unwrap();
+    let checkout = root.join("repo");
+    std::fs::create_dir(&checkout).unwrap();
+    git(&checkout, &["init", "-qb", "main"]);
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+    );
+    std::fs::write(
+        root.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace":0,
+            "workspaces":[{"name":"Fixture","abbrev":"F","color":"blue","dir":checkout,
+                "workspace_uid":"snapshot-fixture", "done_at": "2026-12-26T00:00:00Z",
+                "chats":["done"], "tabs":[{"dir":checkout,"chat_session_id":"closed"}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let svc = service(&root, agent.path());
+    let roots = SnapshotRoots::new(root.join("turn-snapshots"), std::env::temp_dir()).unwrap();
+    let oid = snapshot(&roots, &checkout).await.unwrap().unwrap();
+    for id in ["closed", "done", "keep", "reopened"] {
+        for phase in ["start", "end"] {
+            save(&roots, &checkout, id, 1, phase, &oid).await.unwrap();
+        }
+    }
+    let action = |scope| HostActionRequest {
+        action: Some(host_action_request::Action::SnapshotMaintenance(
+            SnapshotMaintenanceAction { scope: Some(scope) },
+        )),
+    };
+    assert_eq!(
+        svc.host_action(Request::new(action(Scope::ChatId("closed".into()))))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert!(svc
+        .host_action(request(action(Scope::WorkspaceUid("missing".into()))))
+        .await
+        .is_err());
+    svc.host_action(request(action(Scope::ChatId("closed".into()))))
+        .await
+        .unwrap();
+    assert!(turns(&roots, &checkout, "closed").await.unwrap().is_empty());
+
+    let registry = svc.claude_chats();
+    registry
+        .restore_registered(
+            "fixture-reopened-chat".into(),
+            crate::harness::claude::ClaudeSessionConfig {
+                cwd: checkout.clone(),
+                resume: Some("reopened".into()),
+                snapshot_facts_dir: None,
+                model: None,
+                permission_mode: "default".into(),
+                effort: None,
+                wire_log_dir: None,
+                mcp_servers: Vec::new(),
+                chrome: false,
+                guidelines_file: None,
+                guidelines_content: None,
+            },
+            gitterm_core::remote::phone::claude_chats::ChatMetadata {
+                session_uid: "fixture-reopened-tab".into(),
+                workspace: "Fixture".into(),
+                persist: true,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    let _reopened = registry
+        .open_reserved("fixture-reopened-chat", None, false, false)
+        .unwrap();
+    let error = svc
+        .host_action(request(action(Scope::ChatId("reopened".into()))))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("Chat must be closed"));
+    assert_eq!(turns(&roots, &checkout, "reopened").await.unwrap().len(), 1);
+    assert_eq!(turns(&roots, &checkout, "done").await.unwrap().len(), 1);
+    svc.host_action(request(action(Scope::WorkspaceUid(
+        "snapshot-fixture".into(),
+    ))))
+    .await
+    .unwrap();
+    assert!(turns(&roots, &checkout, "done").await.unwrap().is_empty());
+    svc.host_action(request(action(Scope::Sweep(true))))
+        .await
+        .unwrap();
+    assert_eq!(turns(&roots, &checkout, "keep").await.unwrap().len(), 1);
 }

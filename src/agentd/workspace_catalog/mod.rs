@@ -4,15 +4,19 @@
 pub(super) mod admission;
 mod creation;
 mod desktop_edits;
-mod disk;
+pub(super) mod disk;
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use disk::fixture_disk_stamp;
 #[cfg(target_os = "macos")]
 pub mod import;
 #[cfg(target_os = "macos")]
-mod managed_folder;
+pub(super) mod managed_folder;
 pub(super) mod projection;
 mod repo_command;
 #[cfg(target_os = "macos")]
 pub(super) mod repo_join;
+#[cfg(target_os = "macos")]
+mod repo_keys;
 #[cfg(target_os = "macos")]
 pub mod rpc;
 mod selection;
@@ -437,12 +441,16 @@ impl Catalog {
     fn mutate(
         &mut self,
         owner: &StateLock,
-        catalog_id: Option<String>,
-        principal: String,
-        intent: String,
-        expected: u64,
-        mut operation: Mutation,
+        request: MutationRequest,
+        #[cfg(target_os = "macos")] rollback: &mut Option<managed_folder::CreatedFolder>,
     ) -> Result<(Receipt, Option<Delta>, bool)> {
+        let MutationRequest {
+            catalog_id,
+            principal,
+            intent,
+            expected,
+            mut operation,
+        } = request;
         if catalog_id.is_some_and(|id| id != self.snapshot.catalog_id) {
             return Err(CatalogError::Target);
         }
@@ -539,6 +547,15 @@ impl Catalog {
                 ) = desktop_edits::apply(self, edit)?;
                 (None, None, None)
             }
+            Mutation::EditRepo {
+                workspace_uid,
+                edit,
+            } => {
+                self.check_revision(expected)?;
+                (additional_rows, owner_delta) =
+                    desktop_edits::edit_repo(self, workspace_uid, edit.clone())?;
+                (None, Some(workspace_uid.clone()), None)
+            }
             Mutation::MoveTab {
                 workspace_uid,
                 destination_uid,
@@ -597,7 +614,15 @@ impl Catalog {
             _ => {
                 self.check_revision(expected)?;
                 let rows = self.rows()?;
-                let created = creation::apply(owner, rows, &principal, &intent, &operation)?;
+                let created = creation::apply(
+                    owner,
+                    rows,
+                    &principal,
+                    &intent,
+                    &operation,
+                    #[cfg(target_os = "macos")]
+                    rollback,
+                )?;
                 (
                     created.changed.then_some(created.row_index),
                     Some(created.workspace_uid),
@@ -1387,64 +1412,85 @@ impl WriterState {
         deltas: &broadcast::Sender<Arc<Delta>>,
         request: MutationRequest,
     ) -> Result<MutationOutcome> {
-        let MutationRequest {
-            catalog_id,
-            principal,
-            intent,
-            expected,
-            operation,
-        } = request;
         self.finish_pending(lock, deltas)?;
         let mut catalog = self.catalog.as_ref().map_err(Clone::clone)?.clone();
         #[cfg(target_os = "macos")]
-        let park = principal == "local-owner"
+        let park = request.principal == "local-owner"
             && matches!(
-                operation,
+                request.operation,
                 Mutation::ParkWorkspace { .. } | Mutation::CommitOwnerEdit(_)
             );
         #[cfg(target_os = "macos")]
-        let work_park_claim = match &operation {
+        let work_park_claim = match &request.operation {
             Mutation::CommitOwnerEdit(edit) if park => edit.work_park_claim.clone(),
             _ => None,
         };
         #[cfg(target_os = "macos")]
-        let claim = repo_join::Claim::from_edit(&principal, &operation);
-        let (receipt, delta, write) =
-            catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
-        let delta = delta.map(Arc::new);
-        if write {
-            #[cfg(target_os = "macos")]
-            let parked = if park {
-                let before = self.published.borrow();
-                delta
-                    .iter()
-                    .flat_map(|delta| &delta.rows)
-                    .filter_map(|row| {
-                        work_park_folder(
-                            before.as_ref().ok()?.workspace_row(&row.workspace_uid)?,
-                            &row.row,
-                            work_park_claim.as_deref() == Some(row.workspace_uid.as_str()),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let publication = Publication {
-                delta: delta.clone(),
+        let claim = repo_join::Claim::from_edit(&request.principal, &request.operation);
+        #[cfg(target_os = "macos")]
+        let mut rollback = None;
+        let result = (|| {
+            let (receipt, delta, write) = catalog.mutate(
+                lock,
+                request,
                 #[cfg(target_os = "macos")]
-                claim: claim.map(|claim| (claim, receipt.clone())),
-            };
-            let committed = self.commit_publication(lock, deltas, catalog, publication);
-            #[cfg(target_os = "macos")]
-            match &committed {
-                Ok(()) => self.request_work_commits(parked),
-                Err(CatalogError::Uncertain(_)) => self.pending_work_parks = parked,
-                Err(_) => {}
+                &mut rollback,
+            )?;
+            let delta = delta.map(Arc::new);
+            if write {
+                #[cfg(target_os = "macos")]
+                let parked = if park {
+                    let before = self.published.borrow();
+                    delta
+                        .iter()
+                        .flat_map(|delta| &delta.rows)
+                        .filter_map(|row| {
+                            work_park_folder(
+                                before.as_ref().ok()?.workspace_row(&row.workspace_uid)?,
+                                &row.row,
+                                work_park_claim.as_deref() == Some(row.workspace_uid.as_str()),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let publication = Publication {
+                    delta: delta.clone(),
+                    #[cfg(target_os = "macos")]
+                    claim: claim.map(|claim| (claim, receipt.clone())),
+                };
+                let committed = self.commit_publication(lock, deltas, catalog, publication);
+                #[cfg(target_os = "macos")]
+                match &committed {
+                    Ok(()) => self.request_work_commits(parked),
+                    Err(CatalogError::Uncertain(_)) => self.pending_work_parks = parked,
+                    Err(_) => {}
+                }
+                committed?;
             }
-            committed?;
+            Ok((receipt, delta))
+        })();
+        #[cfg(target_os = "macos")]
+        if matches!(&result, Err(error) if !matches!(error, CatalogError::Uncertain(_))) {
+            if let Some(folder) = rollback {
+                // Use only the committed catalog. If its rows cannot be proven,
+                // leave the directory for the owner rather than deleting it.
+                if let Ok(rows) = self
+                    .catalog
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|catalog| catalog.snapshot.phone_rows.as_ref().map_err(Clone::clone))
+                {
+                    if let Err(error) =
+                        folder.rollback(|path| managed_folder::saved_rows_use(rows, path))
+                    {
+                        eprintln!("[catalog] remove unsaved workspace folder: {error}");
+                    }
+                }
+            }
         }
-        Ok((receipt, delta))
+        result
     }
 
     #[cfg(target_os = "macos")]

@@ -14,6 +14,9 @@ mod review_tests;
 #[cfg(test)]
 mod store_tests;
 
+const FOLDER_UNKNOWN: &str =
+    "The agent could not check this chat's folder, so nothing was changed. Try again.";
+
 #[derive(Clone)]
 pub(super) struct LiveTab {
     pub services: ServiceContext,
@@ -711,22 +714,97 @@ impl ChatPane {
         {
             return;
         }
+        if self.is_remote() {
+            self.fresh_chat_resolved(None, cx);
+            return;
+        }
+        let cwd = self.saved.cwd.clone();
+        let workspace = self
+            .live_tab
+            .as_ref()
+            .map(|tab| PathBuf::from(&tab.workspace_dir));
+        let query = match crate::content::client::FolderQuery::for_app(cx) {
+            Ok(query) => query,
+            #[cfg(test)]
+            Err(_)
+                if cx
+                    .try_global::<crate::local_agent::lifecycle::HealthHub>()
+                    .is_none() =>
+            {
+                let fallback = workspace.filter(|path| !cwd.is_dir() && path.is_dir());
+                self.fresh_chat_resolved(fallback, cx);
+                return;
+            }
+            Err(error) => {
+                self.view
+                    .update(cx, |view, cx| view.set_status_error(error, cx));
+                return;
+            }
+        };
+        let uid = self.saved.uid.clone();
+        let session = self.saved.session_id.clone();
+        cx.spawn(async move |chat, cx| {
+            let result = query
+                .read(
+                    std::iter::once(cwd.clone())
+                        .chain(workspace.clone())
+                        .collect(),
+                    None,
+                )
+                .await;
+            _ = chat.update(cx, |chat, cx| {
+                if chat.saved.uid != uid
+                    || chat.saved.session_id != session
+                    || chat.saved.cwd != cwd
+                {
+                    return;
+                }
+                match result {
+                    Ok(rows) if rows.get(&cwd).and_then(|fact| fact.is_directory) == Some(true) => {
+                        chat.fresh_chat_resolved(None, cx);
+                    }
+                    Ok(rows) => {
+                        let is_directory = |path| rows.get(path).and_then(|fact| fact.is_directory);
+                        let known_missing = is_directory(&cwd) == Some(false);
+                        match workspace {
+                            None if known_missing => {}
+                            Some(workspace)
+                                if known_missing && is_directory(&workspace) == Some(true) =>
+                            {
+                                chat.fresh_chat_resolved(Some(workspace), cx);
+                            }
+                            Some(workspace)
+                                if known_missing && is_directory(&workspace) == Some(false) =>
+                            {
+                                chat.resume_failed(
+                                    format!(
+                                        "Chat directory is still missing: {}",
+                                        workspace.display()
+                                    ),
+                                    cx,
+                                );
+                            }
+                            // Unknown is not missing: keep the chat and say so.
+                            _ => chat.view.update(cx, |view, cx| {
+                                view.set_status_error(FOLDER_UNKNOWN.into(), cx)
+                            }),
+                        }
+                    }
+                    Err(error) => chat
+                        .view
+                        .update(cx, |view, cx| view.set_status_error(error, cx)),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn fresh_chat_resolved(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
         self.deferred_history = None;
         // Keep the old provider session untouched; only this pane's binding is reset.
-        if !self.is_remote() && !self.saved.cwd.is_dir() {
-            let Some(tab) = &self.live_tab else {
-                return;
-            };
-            let cwd = PathBuf::from(&tab.workspace_dir);
-            if !cwd.is_dir() {
-                self.resume_failed(
-                    format!("Chat directory is still missing: {}", cwd.display()),
-                    cx,
-                );
-                return;
-            }
+        if let Some(cwd) = cwd {
             self.saved.cwd = cwd;
             if let Some(tab) = &mut self.live_tab {
                 tab.tab.dir = self.saved.cwd.to_string_lossy().into_owned();
@@ -1343,6 +1421,11 @@ mod tests {
             file["workspaces"][0]["dir"] = serde_json::json!(repo);
             file["workspaces"][0]["tabs"] = serde_json::json!([]);
         });
+        cx.update(|_, cx| {
+            cx.set_global(crate::content::client::FixtureFolders(
+                temp.path().canonicalize().unwrap(),
+            ))
+        });
         shell.update_in(cx, |shell, window, cx| {
             shell.new_claude_chat(None, window, cx)
         });
@@ -1406,8 +1489,32 @@ mod tests {
                 chat.conversation_events().len(),
             )
         });
+        // No answer about the folder keeps the chat and tells the user.
+        let folders = |path: &Path, cx: &mut gpui::VisualTestContext| {
+            let folders = crate::content::client::FixtureFolders(path.into());
+            cx.update(|_, cx| cx.set_global(folders));
+        };
+        folders(&temp.path().join("elsewhere"), cx);
+        chat.update(cx, |chat, cx| chat.fresh_chat(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.target().session_uid),
+            old_uid
+        );
+        assert!(cx.debug_bounds("composer-notice").is_some());
+        folders(temp.path(), cx);
+        chat.update(cx, |chat, cx| chat.fresh_chat(cx));
+        // The reset waits for the agent's answer about the chat's folder.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if chat.read_with(cx, |chat, _| chat.target().session_uid != old_uid) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "chat was not reset");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let new_count = chat.update(cx, |chat, cx| {
-            chat.fresh_chat(cx);
             assert_eq!(chat.tab_context(), Some(binding));
             assert_ne!(chat.target().session_uid, old_uid);
             assert!(chat.controller.runtime.is_none());

@@ -440,6 +440,7 @@ where
 }
 
 pub const AGENT_SERVICE: &str = "gitterm.agent.v6.GitTermAgent";
+const ARTIFACTS_SERVICE: &str = "gitterm.agent.v6.Artifacts";
 pub const CATALOG_SERVICE: &str = "gitterm.agent.v6.WorkspaceCatalog";
 const ATTENTION_SERVICE: &str = "gitterm.agent.v6.Attention";
 const REPO_SERVICE: &str = "gitterm.agent.v6.Repo";
@@ -464,6 +465,7 @@ fn is_stream(path: &str) -> Option<bool> {
             | "ListWorkspaces"
             | "ListWorkerSummaries"
             | "ListDir"
+            | "ListDocuments"
             | "GitStatus"
             | "GitDiff"
             | "ListSessions"
@@ -479,6 +481,7 @@ fn is_stream(path: &str) -> Option<bool> {
             | "RevokePhone" => Some(false),
             _ => None,
         },
+        ARTIFACTS_SERVICE if method == "PrepareImage" => Some(false),
         ATTENTION_SERVICE => match method {
             "Watch" => Some(true),
             "SetFront" | "SetNotify" | "Visit" | "Ack" => Some(false),
@@ -486,7 +489,9 @@ fn is_stream(path: &str) -> Option<bool> {
         },
         REPO_SERVICE => match method {
             "WatchCheckout" | "WatchBranches" | "Review" => Some(true),
-            "SetDemand" | "GetDiff" | "AggregateReview" | "ListBranches" => Some(false),
+            "SetDemand" | "GetDiff" | "AggregateReview" | "ReviewContext" | "ListBranches" => {
+                Some(false)
+            }
             _ => None,
         },
         FIND_SERVICE => match method {

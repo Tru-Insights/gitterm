@@ -334,6 +334,8 @@ pub struct TaskMutationFacts {
     /// Current normalized destinations, including not-yet-created paths.
     pub preparation_paths: Vec<PathBuf>,
     pub directories: Vec<PathBuf>,
+    /// The local desktop submits resume to the agent for independent worktree admission.
+    pub defer_resume_directory_admission: bool,
     /// Fresh Path::exists facts, including non-directory rollback leftovers.
     pub existing_paths: Vec<PathBuf>,
     /// Caller UIDs whose task sessions are currently Working (versus idle).

@@ -28,6 +28,9 @@ use crate::agentd::protocol::v6 as pb;
 use crate::agentd::server::GitTermAgentService;
 use crate::agentd::workspace_catalog::{import::ImportPaths, rpc::CatalogService};
 
+#[path = "stage7_idle_budget_tests.rs"]
+mod stage7_idle_budget_tests;
+
 const LOCAL_TOKEN: &str = "synthetic-relay-owner";
 pub(super) const REMOTE_TOKEN: &str = "synthetic-relay-upstream";
 const ROTATED_TOKEN: &str = "synthetic-rotated-upstream";
@@ -51,10 +54,24 @@ struct Local {
 impl Local {
     async fn new(address: std::net::SocketAddr) -> Self {
         let fixture = fixture_with(b"{}", true).await;
+        let catalog = Self::catalog(&fixture, false).await;
+        Self::with_catalog(address, fixture, catalog).await
+    }
+
+    async fn catalog(fixture: &Fixture, seed: bool) -> CatalogService {
         let root = fixture.services.host.root().parent().unwrap();
         let relay_catalog = root.join("relay-catalog");
         std::fs::create_dir(&relay_catalog).unwrap();
-        let catalog = CatalogService::start(
+        if seed {
+            let snapshot = fixture.services.catalog.snapshot().unwrap();
+            crate::agentd::workspace_catalog::initialize(
+                &relay_catalog,
+                snapshot.activation.clone(),
+                snapshot.document.clone(),
+            )
+            .unwrap();
+        }
+        CatalogService::start(
             ImportPaths {
                 source: root.join("desktop"),
                 agent: relay_catalog,
@@ -66,7 +83,14 @@ impl Local {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn with_catalog(
+        address: std::net::SocketAddr,
+        fixture: Fixture,
+        catalog: CatalogService,
+    ) -> Self {
         let remote = RemoteAgentClientConfig {
             remote_id: "fixture".into(),
             name: "Fixture remote".into(),
@@ -109,6 +133,28 @@ impl Local {
         Running<std::net::SocketAddr>,
         Arc<super::rpc::Stage4Services>,
     ) {
+        let (running, services, _) = self.serve_with_agent().await;
+        (running, services)
+    }
+
+    async fn serve_with_agent(
+        &self,
+    ) -> (
+        Running<std::net::SocketAddr>,
+        Arc<super::rpc::Stage4Services>,
+        GitTermAgentService,
+    ) {
+        self.serve_configured(|service| service).await
+    }
+
+    async fn serve_configured(
+        &self,
+        configure: impl FnOnce(GitTermAgentService) -> GitTermAgentService,
+    ) -> (
+        Running<std::net::SocketAddr>,
+        Arc<super::rpc::Stage4Services>,
+        GitTermAgentService,
+    ) {
         let bound = local_owner_server::bind(self.fixture.services.host.root())
             .await
             .unwrap();
@@ -129,12 +175,14 @@ impl Local {
             .unwrap()
             .with_stage4_fixture(services.clone(), Some(self.catalog.clone()))
             .with_attention_fixture(self.catalog.writer());
+        let service = configure(service);
+        let serving = service.clone();
         let task = tokio::spawn(async move {
-            local_owner_server::serve(service, identity, Arc::new(LOCAL_TOKEN.into()), bound)
+            local_owner_server::serve(serving, identity, Arc::new(LOCAL_TOKEN.into()), bound)
                 .await
                 .unwrap()
         });
-        (Running(address, task), services)
+        (Running(address, task), services, service)
     }
 
     async fn open(&self) -> Stage4Session {
@@ -837,6 +885,74 @@ async fn relayed(local: &Local) -> RemoteAgentBackend {
 }
 
 #[tokio::test]
+async fn prepare_image_crosses_relay_at_supported_sizes() {
+    use crate::agentd::server::serve_bound;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let root = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = Local::new(upstream.local_addr().unwrap()).await;
+    let agent =
+        GitTermAgentService::new("Upstream fixture".into()).with_artifacts_fixture(root.path());
+    let _upstream = Running(
+        (),
+        tokio::spawn(async move {
+            serve_bound(
+                agent,
+                Arc::new(REMOTE_TOKEN.into()),
+                Arc::new("fixture-upstream-owner".into()),
+                upstream,
+            )
+            .await
+            .unwrap();
+        }),
+    );
+    let _relay = local
+        .serve_configured(|agent| agent.with_artifacts_fixture(local.fixture.services.host.root()))
+        .await;
+    let backend = relayed(&local).await;
+
+    for (width, height, noisy) in [(1100u16, 1100u16, true), (2800, 2808, false)] {
+        let mut bytes = vec![0; 18 + usize::from(width) * usize::from(height) * 4];
+        bytes[2] = 2;
+        bytes[12..14].copy_from_slice(&width.to_le_bytes());
+        bytes[14..16].copy_from_slice(&height.to_le_bytes());
+        bytes[16..18].copy_from_slice(&[32, 0x28]);
+        if noisy {
+            // Generate an incompressible, translucent PNG larger than tonic's
+            // default decoder limit but within the image payload budget.
+            let mut seed = 1u32;
+            for pixel in bytes[18..].as_chunks_mut::<4>().0 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *pixel = seed.to_le_bytes();
+            }
+        } else {
+            assert!(bytes.len() > 30 * 1024 * 1024 - 20 * 1024);
+        }
+        let response = backend
+            .prepare_image(pb::PrepareImageRequest {
+                request_id: format!("fixture-{width}"),
+                bytes,
+                media_type: "image/png".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.media_type, "image/png");
+        if noisy {
+            assert!(response.data.len() > 4 * 1024 * 1024);
+        }
+        let png = STANDARD.decode(response.data).unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!(
+            image.width().max(image.height()),
+            u32::from(height.min(1568))
+        );
+    }
+}
+
+#[tokio::test]
 async fn relay_owner_only() {
     let upstream = Upstream::start(Duration::from_secs(1)).await;
     let local = Local::new(upstream.0 .0).await;
@@ -931,6 +1047,9 @@ async fn relay_strips_credentials() {
     );
     request
         .metadata_mut()
+        .insert(metadata::CHAT_EXTERNAL_RUNS_HEADER, "1".parse().unwrap());
+    request
+        .metadata_mut()
         .insert("fake-client-header", "discard".parse().unwrap());
     client.handshake(request).await.unwrap();
     let seen = upstream.0 .1.seen.lock().unwrap();
@@ -944,6 +1063,7 @@ async fn relay_strips_credentials() {
         headers[metadata::WORKSPACE_UID_SELECTOR],
         "fixture-workspace"
     );
+    assert_eq!(headers[metadata::CHAT_EXTERNAL_RUNS_HEADER], "1");
     for key in [
         CONNECTION,
         DEVICE,
@@ -1011,6 +1131,7 @@ async fn open_terminals(channel: Channel, proof: &str, count: usize) -> Vec<Open
         let (send, input) = mpsc::channel(2);
         send.send(pb::TerminalInput {
             input: Some(pb::terminal_input::Input::Attach(pb::AttachRequest {
+                placement: None,
                 session_id: "quiet".into(),
                 ..Default::default()
             })),
@@ -1990,7 +2111,10 @@ async fn older_catalog_and_checkout_streams_keep_their_slot_on_transient_failure
     *upstream.catalog_error.lock().unwrap() = Some(Code::Internal);
     *upstream.status_error.lock().unwrap() = Some(Code::ResourceExhausted);
     let mut catalog = pb::workspace_catalog_client::WorkspaceCatalogClient::new(channel.clone())
-        .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+        .watch(stage7(selected(
+            pb::CatalogSnapshotRequest::default(),
+            proof,
+        )))
         .await
         .unwrap()
         .into_inner();
@@ -2163,7 +2287,10 @@ async fn relayed_stream_count_within_cap() {
         for _ in 0..2 {
             streams.push(Box::new(
                 catalog
-                    .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+                    .watch(stage7(selected(
+                        pb::CatalogSnapshotRequest::default(),
+                        proof,
+                    )))
                     .await
                     .unwrap()
                     .into_inner(),

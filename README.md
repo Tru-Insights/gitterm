@@ -36,14 +36,29 @@ For an upgrade from GitTerm V6, run `scripts/install-gpui.sh` with the
 unpacked release bundle. See the [macOS installer guide](gpui/README.md#versioned-package-install-and-rollback)
 for retirement and rollback details.
 
+The installer reports the agent update separately after committing the app.
+Use `--restart-agent` to approve interrupting active work. Use
+`--retry-failed-package` to retry a package that already failed, or
+`--rollback-agent` to ask the update guard to restore the previous compatible
+agent. A failed update or automatic rollback exits nonzero after the app
+installs. If an older agent still has active work, the installer lists that
+work and exits with status 3. Rerun once the work finishes, or rerun with
+`--restart-agent` to end it and apply the update immediately.
+
+Before release, run `scripts/test-agent-update-launchd.sh` on macOS to
+verify that launchd restores the agent after an interrupted update.
+
+Roll out a release on the laptop first. Install the same package on the Mac
+mini only after the laptop reports `done <version>` for that package or
+shows the completed update in Settings. Stop the rollout if the laptop
+reports a failed or rolled-back update. See the [Mac mini deployment steps](docs/AGENT_INSTALL.md#mac-mini-deployment).
+
 ### Features Overview
 
-#### HTTP Log Server (localhost:33030-34029, optional)
-- View all terminal logs in your browser
-- Perfect text selection and copy
-- Live search
-- Auto-updates every 5 seconds
-- Disabled by default; toggle from the app menu/UI when needed
+#### Terminal Logs (optional)
+- Mirroring is off by default. Enable it and choose **Open terminal logs** to view main terminal output in your browser.
+- The agent renders current output on request, with Copy All, Search and Refresh.
+- The link is local to this Mac and changes whenever the agent restarts.
 
 #### File Viewer
 - Click any file to preview
@@ -142,8 +157,8 @@ scripts/bundle.sh
 V6 defaults to `~/.config/gitterm-v6`. Tests or temporary development
 instances can override that with an absolute `GITTERM_V6_CONFIG_DIR`; V5's
 `GITTERM_V5_CONFIG_DIR`, V4's `GITTERM_V4_CONFIG_DIR` and earlier `GITTERM_CONFIG_DIR` are intentionally
-ignored. The log server uses ports 33030-34029, the browser MCP reserves
-34030-35029, the task-control MCP uses 35030-36029, and the remote helper
+ignored. The agent's log server uses an OS-assigned localhost port, the browser MCP
+reserves 34030-35029, the task-control MCP uses 35030-36029, and the remote helper
 defaults to `127.0.0.1:8797`.
 
 ## License

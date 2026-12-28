@@ -1,6 +1,8 @@
 //! Launch an isolated GitTerm agent and connect through the normal Claude RPC.
 use super::OwnedRuntime;
+use crate::preview_launch::Launcher;
 use anyhow::{Context as _, Result, ensure};
+use gitterm_core::remote::protocol::v6::{PreviewClaude, preview_agent_request::Kind};
 use gitterm_core::{
     chat::runtime::RuntimeEvent,
     remote::{
@@ -25,6 +27,7 @@ const REAP: Duration = Duration::from_secs(10);
 pub(super) struct ParentLink {
     stop: Option<oneshot::Sender<()>>,
     thread: std::thread::JoinHandle<()>,
+    pub(super) ended: Option<oneshot::Receiver<()>>,
 }
 
 impl ParentLink {
@@ -40,17 +43,24 @@ impl ParentLink {
     }
 }
 
+enum Launch {
+    App(Launcher),
+    #[cfg(test)]
+    Fixture(PathBuf),
+}
+
 pub(super) async fn launch(
+    launcher: Launcher,
     root: PathBuf,
     cwd: PathBuf,
     uid: String,
     tools: PreviewTools,
 ) -> Result<(OwnedRuntime, mpsc::UnboundedReceiver<RuntimeEvent>)> {
-    launch_with_agent(bundled_agent()?, root, cwd, uid, tools).await
+    launch_with(Launch::App(launcher), root, cwd, uid, tools).await
 }
 
-async fn launch_with_agent(
-    executable: PathBuf,
+async fn launch_with(
+    source: Launch,
     root: PathBuf,
     cwd: PathBuf,
     uid: String,
@@ -61,15 +71,18 @@ async fn launch_with_agent(
         .build()?;
     let (open_tx, open_rx) = oneshot::channel();
     let (stop, closed) = oneshot::channel();
-    let folder = root.clone();
-    let checkout = cwd.clone();
-    let caller = uid.clone();
+    let (finished, ended) = oneshot::channel();
+    let request = ChildRequest {
+        root: root.clone(),
+        cwd: cwd.clone(),
+        uid: uid.clone(),
+        tools,
+    };
     let thread = std::thread::Builder::new()
         .name("preview-agent".into())
         .spawn(move || {
-            deadline.block_on(supervise(
-                executable, folder, checkout, caller, tools, open_tx, closed,
-            ))
+            let _finished = finished;
+            deadline.block_on(open(source, request, open_tx, closed));
         })?;
     let endpoint = open_rx
         .await
@@ -124,56 +137,183 @@ async fn launch_with_agent(
             _preview_agent: Some(Box::new(ParentLink {
                 stop: Some(stop),
                 thread,
+                ended: Some(ended),
             })),
         },
         rx,
     ))
 }
 
-#[cfg(not(test))]
-fn bundled_agent() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("resolve the GitTerm executable")?;
-    let home = dirs::home_dir().context("resolve home for the Preview agent executable")?;
-    let executable = crate::local_agent::attach_binary(&exe, &home);
-    ensure!(
-        executable.is_file(),
-        "Install the GitTerm agent to activate Claude Preview"
-    );
-    Ok(executable)
+pub(crate) enum Compatibility<'a> {
+    Claude {
+        root: &'a Path,
+        cwd: &'a Path,
+        uid: &'a str,
+    },
+    Tasks {
+        scratch: &'a Path,
+    },
 }
 
-#[cfg(test)]
-fn bundled_agent() -> Result<PathBuf> {
-    let executable = std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT")
-        .map(PathBuf::from)
-        .context("Preview agent is disabled for this fixture")?;
-    ensure!(
-        executable.is_absolute() && executable.is_file(),
-        "Invalid fixture agent program"
+pub(crate) fn spawn_compatibility(
+    kind: Compatibility<'_>,
+    #[cfg(test)] fixture: Option<PathBuf>,
+) -> Result<tokio::process::Child> {
+    #[cfg(not(test))]
+    let mut command = Command::new(crate::preview_launch::bundled_binary()?);
+    #[cfg(test)]
+    let mut command = Command::new(
+        fixture
+            .or_else(|| std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT").map(PathBuf::from))
+            .filter(|exe| exe.is_absolute() && exe.is_file())
+            .context("Preview agent is disabled for this fixture")?,
     );
-    Ok(executable)
-}
-
-async fn supervise(
-    executable: PathBuf,
-    root: PathBuf,
-    cwd: PathBuf,
-    uid: String,
-    tools: PreviewTools,
-    opened: oneshot::Sender<Result<PreviewEndpoint>>,
-    mut closed: oneshot::Receiver<()>,
-) {
-    let mut child = match Command::new(executable)
-        .arg("serve")
-        .arg("--preview-claude")
-        .arg(&root)
-        .arg(cwd)
-        .arg(uid)
+    match kind {
+        Compatibility::Claude { root, cwd, uid } => {
+            command
+                .args(["serve", "--preview-claude"])
+                .arg(root)
+                .arg(cwd)
+                .arg(uid);
+        }
+        Compatibility::Tasks { scratch } => {
+            command.env_clear();
+            for name in [
+                "HOME",
+                "PATH",
+                "GITTERM_V6_CONFIG_DIR",
+                "GITTERM_V6_AGENT_CONFIG_DIR",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            command
+                .args(["serve", "--preview-tasks"])
+                .arg(scratch)
+                .env("TMPDIR", scratch)
+                .current_dir(scratch);
+        }
+    }
+    // STAGE9-FLOOR: Preview compatibility spawn (P1 and P2).
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-    {
+        .context("start Preview compatibility agent")
+}
+
+struct ChildRequest {
+    root: PathBuf,
+    cwd: PathBuf,
+    uid: String,
+    tools: PreviewTools,
+}
+
+async fn open(
+    source: Launch,
+    request: ChildRequest,
+    opened: oneshot::Sender<Result<PreviewEndpoint>>,
+    mut closed: oneshot::Receiver<()>,
+) {
+    #[cfg(not(test))]
+    let Launch::App(launcher) = source;
+    #[cfg(test)]
+    let launcher = match source {
+        Launch::App(launcher) => launcher,
+        Launch::Fixture(executable) => {
+            supervise(request, opened, closed, None, Some(executable)).await;
+            return;
+        }
+    };
+    let launch = async {
+        let kind = Kind::Claude(PreviewClaude {
+            cwd: request
+                .cwd
+                .to_str()
+                .context("Claude Preview checkout must be UTF-8")?
+                .to_owned(),
+            uid: request.uid.clone(),
+            tools: serde_json::to_vec(&request.tools)?,
+            search_path: std::env::var_os("PATH").map_or_else(Vec::new, |path| {
+                let absolute = std::env::split_paths(&path).filter_map(|dir| {
+                    std::path::absolute(if dir.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        dir
+                    })
+                    .ok()
+                });
+                std::env::join_paths(absolute)
+                    .unwrap_or_default()
+                    .into_encoded_bytes()
+            }),
+        });
+        launcher.supervise(&request.root, kind).await
+    };
+    let result = tokio::select! {
+        result = launch => result,
+        _ = &mut closed => return,
+    };
+    match result {
+        Ok(Some((endpoint, mut stream))) => {
+            let endpoint = (|| {
+                let endpoint = PreviewEndpoint {
+                    addr: endpoint.address.parse()?,
+                    token_file: endpoint.token_file.into(),
+                    workspace_uid: endpoint.workspace_uid,
+                };
+                validate_endpoint(&request.root, endpoint)
+            })();
+            let ready = endpoint.is_ok();
+            if opened.send(endpoint).is_ok() && ready {
+                let _running = launcher.running(true);
+                tokio::select! {
+                    _ = &mut closed => {}
+                    _ = stream.message() => {}
+                }
+            }
+        }
+        Ok(None) => {
+            supervise(
+                request,
+                opened,
+                closed,
+                Some(launcher),
+                #[cfg(test)]
+                None,
+            )
+            .await
+        }
+        Err(error) => {
+            let _ = opened.send(Err(error));
+        }
+    }
+}
+
+async fn supervise(
+    request: ChildRequest,
+    opened: oneshot::Sender<Result<PreviewEndpoint>>,
+    mut closed: oneshot::Receiver<()>,
+    launcher: Option<Launcher>,
+    #[cfg(test)] fixture: Option<PathBuf>,
+) {
+    let ChildRequest {
+        root,
+        cwd,
+        uid,
+        tools,
+    } = request;
+    let mut child = match spawn_compatibility(
+        Compatibility::Claude {
+            root: &root,
+            cwd: &cwd,
+            uid: &uid,
+        },
+        #[cfg(test)]
+        fixture,
+    ) {
         Ok(child) => child,
         Err(error) => {
             let _ = opened.send(Err(error).context("start Claude Preview agent"));
@@ -207,6 +347,7 @@ async fn supervise(
         .and_then(|endpoint| endpoint);
     let ready = endpoint.is_ok();
     if opened.send(endpoint).is_ok() && ready {
+        let _running = launcher.map(|launcher| launcher.running(false));
         tokio::select! {
             _ = &mut closed => {}
             status = child.wait() => {
@@ -230,6 +371,10 @@ fn check_endpoint(root: &Path, line: &[u8]) -> Result<PreviewEndpoint> {
         PreviewStartup::Ready(endpoint) => endpoint,
         PreviewStartup::Failed { error } => return Err(anyhow::Error::msg(error)),
     };
+    validate_endpoint(root, endpoint)
+}
+
+fn validate_endpoint(root: &Path, endpoint: PreviewEndpoint) -> Result<PreviewEndpoint> {
     let uid = uuid::Uuid::parse_str(&endpoint.workspace_uid)
         .context("invalid Preview workspace identity")?;
     let token_file = root
@@ -292,8 +437,8 @@ printf '%s\n' '{"addr":"127.0.0.1:4000","workspace_uid":"10000000-0000-4000-8000
         ).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let uid = "gpui-100-1";
-        let result = launch_with_agent(
-            program,
+        let result = launch_with(
+            Launch::Fixture(program),
             root.clone(),
             checkout.clone(),
             uid.into(),

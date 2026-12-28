@@ -705,7 +705,8 @@ fn sha256(secret: &str) -> [u8; 32] {
 }
 
 /// Equal digests, compared without an early exit.
-fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+/// Compare fixed-width secret values without stopping at the first mismatch.
+pub fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
     std::hint::black_box(diff) == 0
 }

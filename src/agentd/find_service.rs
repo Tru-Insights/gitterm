@@ -5,6 +5,7 @@
 pub(super) mod fixture;
 pub(super) mod overview;
 pub(super) mod ranking;
+mod recreate;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -536,6 +537,13 @@ fn watch_update(
 
 #[tonic::async_trait]
 impl Find for FindService {
+    async fn recreate_directory(
+        &self,
+        request: Request<pb::FindRecreateDirectoryRequest>,
+    ) -> Result<Response<pb::FindRecreateDirectoryResponse>, Status> {
+        recreate::request(self, request).await
+    }
+
     async fn query(
         &self,
         request: Request<pb::FindQueryRequest>,

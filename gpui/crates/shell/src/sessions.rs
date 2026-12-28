@@ -1,10 +1,13 @@
 //! Runtime identities belong to panes, independently of saved layout IDs.
+mod recreate;
+
 use gitterm_core::session::{self, SavedIdentity, Target};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) enum PaneAction {
     Removed(Target),
     Resume,
+    AgentUpdate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,9 +26,17 @@ pub(crate) fn subscribe(
         pane,
         window,
         |shell, pane, event: &PaneAction, window, cx| {
-            let PaneAction::Removed(target) = event else {
-                shell.resume_terminal_pane(pane, window, cx);
-                return;
+            let target = match event {
+                PaneAction::Removed(target) => target,
+                PaneAction::Resume => {
+                    shell.resume_terminal_pane(pane, window, cx);
+                    return;
+                }
+                PaneAction::AgentUpdate => {
+                    let workspace = pane.read(cx).workspace;
+                    shell.open_settings_sheet(workspace, window, cx);
+                    return;
+                }
             };
             let missing = shell.workspaces.iter().any(|state| {
                 state.store.terminals.is_some()
@@ -822,7 +833,6 @@ impl crate::Shell {
                     source: Source::Folder(dir.clone()),
                     tasks: vec![],
                     focus: Default::default(),
-                    documents: None,
                 }));
             created.push((id, dir.clone()));
             let facts = crate::work_sidebar::WorkspaceFacts {
@@ -837,7 +847,6 @@ impl crate::Shell {
                 open_chats: Default::default(),
                 owned_chats: vec![],
                 chat_owners: Default::default(),
-                running_by_repo: Default::default(),
                 selected_checkout: None,
             };
             let sidebar =
@@ -898,7 +907,6 @@ impl crate::Shell {
                                 source: gitterm_core::work::state::Source::Folder(dir),
                                 tasks: vec![],
                                 focus: focus.clone(),
-                                documents: None,
                             },
                         ),
                     );
@@ -1195,11 +1203,12 @@ impl crate::Shell {
             .collect();
         let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let sheet = cx.new(|cx| {
+            let home = new_work_home(cx);
             let mut sheet = crate::workspace_sheet::WorkspaceSheet::new(
                 mode,
                 NewWorkSheet::default(),
                 existing,
-                dirs::home_dir(),
+                home,
                 window,
                 cx,
             );
@@ -1240,16 +1249,42 @@ impl crate::Shell {
             .filter_map(|task| task.worktree.path.clone())
             .collect::<std::collections::HashSet<_>>()
             .into();
+        let query = crate::content::client::FolderQuery::for_app(cx);
         let job = agent::Job(executor.spawn(async move {
-            let filter = move |folders: Vec<std::path::PathBuf>| {
-                gitterm_core::work::catalog::new_work_recent_repos(
-                    folders.into_iter().filter(|dir| {
-                        !dir.ancestors().any(|ancestor| task_dirs.contains(ancestor))
+            use crate::content::client::Agent;
+            use gitterm_core::work::catalog::new_work_recent_repos;
+            let owner_agent = match backend.as_ref() {
+                Some(backend) => Agent::from_backend(backend.clone())
+                    .await
+                    .ok()
+                    .filter(|agent| {
+                        agent.has(gitterm_core::remote::content::FOLDER_FACTS_CAPABILITY)
                     }),
-                    |dir| dir.join(".git").is_dir(),
-                )
+                None => None,
             };
-            let mut folders = vec![];
+            let filter = move |folders: Vec<std::path::PathBuf>| {
+                let query = query.clone();
+                let owner_agent = owner_agent.clone();
+                let task_dirs = task_dirs.clone();
+                async move {
+                    let candidates: Vec<_> = folders
+                        .into_iter()
+                        .filter(|dir| !dir.ancestors().any(|ancestor| task_dirs.contains(ancestor)))
+                        .collect();
+                    let rows = if let Some(agent) = owner_agent {
+                        agent.folder_facts(candidates.clone(), None, None).await
+                    } else if let Ok(query) = query {
+                        query.read(candidates.clone(), None).await
+                    } else {
+                        return Vec::new();
+                    }
+                    .unwrap_or_default();
+                    new_work_recent_repos(candidates, |dir| {
+                        rows.get(dir).is_some_and(|row| row.git_directory)
+                    })
+                }
+            };
+            let mut folders = Vec::new();
             if let Some(backend) = backend {
                 let max = crate::folder_picker::MAX_RECENT_FOLDERS;
                 let mut result = agent::recent_folders(&backend, max, filter.clone()).await;
@@ -1261,21 +1296,17 @@ impl crate::Shell {
                 }
                 folders = result.unwrap_or_default();
             }
-            tokio::task::spawn_blocking(move || {
-                let catalog = filter(catalog);
-                for folder in catalog {
-                    if !folders.contains(&folder) {
-                        folders.push(folder);
-                    }
+            for repo in filter(catalog).await {
+                if !folders.contains(&repo) {
+                    folders.push(repo);
                 }
-                folders
-            })
-            .await
+            }
+            folders
         }));
         sheet.update(cx, |sheet, cx| {
             sheet.recent_task = Some(cx.spawn(async move |sheet, cx| {
                 let mut job = job;
-                if let Ok(Ok(recent)) = (&mut job.0).await {
+                if let Ok(recent) = (&mut job.0).await {
                     _ = sheet.update(cx, |sheet, cx| sheet.update_recent(recent, cx));
                 }
             }));
@@ -1299,7 +1330,7 @@ impl crate::Shell {
                     .try_global::<crate::workspace_config::LiveWorkspaces>()
                     .is_some() =>
             {
-                if let Some(home) = dirs::home_dir() {
+                if let Some(home) = new_work_home(cx) {
                     self.change_live_workspace(
                         crate::workspace_config::LiveWorkspaceAction::Create {
                             name: name.clone(),
@@ -2359,15 +2390,61 @@ impl crate::Shell {
                     .then_some(())?;
                 owner.iced_workspace(target)?.workspace_uid.clone()
             });
+        let folder_client = crate::content::client::FolderQuery::for_app(cx);
+        #[cfg(test)]
+        let fixture = matches!(
+            &folder_client,
+            Ok(crate::content::client::FolderQuery::Fixture(_))
+        );
+        #[cfg(not(test))]
+        let fixture = false;
         let save = cx.background_executor().spawn(async move {
-            crate::workspace_config::save_live_workspace_for(
+            use gitterm_core::remote::protocol::v6::{
+                WorkspaceFolderCreate, WorkspaceFolderFinish, workspace_folder_request::Operation,
+            };
+            let legacy = if !fixture
+                && !store.uses_agent_catalog()
+                && let crate::workspace_config::LiveWorkspaceAction::Create { name, home, .. } =
+                    &action
+            {
+                let parent = home
+                    .join("Work")
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "Workspace parent must be UTF-8")?;
+                let client = folder_client?;
+                let folder = client
+                    .workspace_folder(Operation::Create(WorkspaceFolderCreate {
+                        parent,
+                        name: name.clone(),
+                    }))
+                    .await?;
+                Some((client, folder))
+            } else {
+                None
+            };
+            let saved = crate::workspace_config::save_live_workspace_for(
                 &store,
                 action,
                 selected,
                 binding,
                 keep_running,
                 work_park_claim,
-            )
+                legacy
+                    .as_ref()
+                    .map(|(_, folder)| std::path::PathBuf::from(&folder.directory)),
+            );
+            if let Some((client, folder)) = legacy
+                && let Err(error) = client
+                    .workspace_folder(Operation::Finish(WorkspaceFolderFinish {
+                        creation_id: folder.creation_id,
+                        rollback: saved.is_err(),
+                    }))
+                    .await
+            {
+                eprintln!("Finish workspace folder: {error}");
+            }
+            saved
         });
         cx.spawn_in(window, async move |shell, cx| {
             let saved = save.await;
@@ -3243,20 +3320,14 @@ impl crate::Shell {
                 "Resume as Chat requires a Claude chat whose recorded directory exists"
             );
         }
-        if !entry.cwd.exists() {
-            anyhow::ensure!(
-                mode == ResumeMode::RecreateDirectory,
-                "Recorded directory {} is gone; use Recreate directory & resume",
-                entry.cwd.display()
-            );
-            std::fs::create_dir_all(&entry.cwd).map_err(|error| {
-                anyhow::anyhow!(
-                    "Cannot recreate {} to resume {}: {error}",
-                    entry.cwd.display(),
-                    id.id
-                )
-            })?;
+        if mode == ResumeMode::RecreateDirectory {
+            return self.recreate_indexed_directory(id, entry, into, window, cx);
         }
+        anyhow::ensure!(
+            !entry.dead_cwd,
+            "Recorded directory {} is gone; use Recreate directory & resume",
+            entry.cwd.display()
+        );
         let catalog = self
             .owner
             .read(cx)
@@ -3617,6 +3688,15 @@ impl crate::Shell {
             });
         }
     }
+}
+
+fn new_work_home(cx: &gpui::App) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(fixture) = cx.try_global::<crate::content::client::FixtureFolders>() {
+        return Some(fixture.0.join("home"));
+    }
+    let _ = cx;
+    dirs::home_dir()
 }
 
 #[cfg(test)]

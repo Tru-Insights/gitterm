@@ -41,7 +41,13 @@ reject_host_apis gitterm_compile_acp_host_imports \
     'no `run_hosted_session_harness` in `harness::acp`' \
     'no `run_session_harness` in `harness::acp`' \
     'no `run_worker_session_harness` in `harness::acp`'
+reject_host_apis gitterm_compile_desktop_log_server 'could not find `log_server` in `gitterm_core`'
+reject_host_apis gitterm_compile_stage8_host_imports \
+    'no `launch_command` in `editor`' 'no `launch_quiet_command` in `editor`' \
+    'no `maintain` in `turn_snapshots`' 'no `maintain_cancellable` in `turn_snapshots`' \
+    'no `maintain_projected_cancellable` in `turn_snapshots`'
 scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host,gitterm-core/acp-host,gitterm-core/claude-native-host -- \
     --cfg gitterm_compile_host_imports --cfg gitterm_compile_pr_host_import \
     --cfg gitterm_compile_task_constructor --cfg gitterm_compile_worker_constructor \
-    --cfg gitterm_compile_writable_store --cfg gitterm_compile_acp_host_imports
+    --cfg gitterm_compile_writable_store --cfg gitterm_compile_acp_host_imports \
+    --cfg gitterm_compile_stage8_host_imports

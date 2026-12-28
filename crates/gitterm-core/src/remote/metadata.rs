@@ -5,10 +5,14 @@ pub const LOCAL_DESKTOP_PID: &str = "gitterm-local-desktop-pid";
 pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
 pub const PHONE_CAPABILITIES: &str = "x-gitterm-phone-capabilities";
+pub const CHAT_EXTERNAL_RUNS_HEADER: &str = "x-gitterm-chat-external-runs";
 pub const STAGE7_CAPABILITY: &str = "gitterm-stage7";
+pub const STAGE8_CAPABILITY: &str = "gitterm-stage8";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
 pub const STORES_HEADER: &str = "gitterm-stage4-stores";
 pub const CONNECTION: &str = "gitterm-connection";
+/// The terminal-log HTTP listener validates its own authority on loopback.
+pub const HOST: &str = "host";
 
 /// gRPC protocol headers and agent metadata safe to send to a shared bearer.
 pub const FORWARD: &[&str] = &[
@@ -20,7 +24,9 @@ pub const FORWARD: &[&str] = &[
     "user-agent",
     WORKSPACE_CAPABILITY,
     WORKSPACE_UID_SELECTOR,
+    CHAT_EXTERNAL_RUNS_HEADER,
     STAGE7_CAPABILITY,
+    STAGE8_CAPABILITY,
 ];
 
 pub const STRIP: &[&str] = &[
@@ -31,6 +37,7 @@ pub const STRIP: &[&str] = &[
     STAGE4_CAPABILITY,
     STORES_HEADER,
     CONNECTION,
+    HOST,
 ];
 
 pub const RELAY_STREAM_WINDOW: u32 = 1024 * 1024;

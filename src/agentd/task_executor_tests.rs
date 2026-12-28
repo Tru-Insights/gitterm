@@ -18,6 +18,11 @@ fn closed_app_results_wait_for_claude_question_answer() {
     run_fixture("closed_app_results_wait_for_claude_question_answer", true);
 }
 
+#[test]
+fn health_counters_match_enumeration() {
+    run_fixture("health_counters_match_enumeration", true);
+}
+
 fn run_fixture(test: &str, question: bool) {
     if let Some(root) = std::env::var_os("GITTERM_EXECUTOR_FIXTURE") {
         unsafe {
@@ -28,7 +33,11 @@ fn run_fixture(test: &str, question: bool) {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(rehearse(Path::new(&root), question));
+            .block_on(rehearse(
+                Path::new(&root),
+                question,
+                test == "health_counters_match_enumeration",
+            ));
         return;
     }
     // Environment changes stay in the child, never racing the parallel suite.
@@ -82,7 +91,7 @@ async fn wait(mut ready: impl FnMut() -> bool) {
 fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
-async fn rehearse(root: &Path, question: bool) {
+async fn rehearse(root: &Path, question: bool, check_health: bool) {
     use super::super::claude_chats::ChatActivity;
 
     let desktop = root.join("desktop");
@@ -144,18 +153,22 @@ async fn rehearse(root: &Path, question: bool) {
         until: now + 7200,
     });
     limits.save(&PlanLimitsFile::path_in(&desktop)).unwrap();
-    let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
-    let local = LocalHost::new(&chats, &agent, "fixture".into()).unwrap();
-    chats.add_watcher(local.clone());
+    let service = super::super::server::GitTermAgentService::new("fixture".into())
+        .with_health(&agent)
+        .with_local_host(&agent, "fixture".into())
+        .unwrap();
+    let chats = service.claude_chats();
+    let (sessions, local) = service.rehearsal_owners();
     #[cfg(target_os = "macos")]
     local.install_catalog_fixture(&desktop, &agent);
-    let owner = AgentTaskHost::start(
-        &desktop,
-        &agent,
-        Arc::new(SessionManager::default()),
-        &local,
-    )
-    .unwrap();
+    let owner = AgentTaskHost::start(&desktop, &agent, sessions.clone(), &local).unwrap();
+    let verify = || async {
+        if check_health {
+            verify_health(&chats, &sessions, &owner).await;
+        }
+    };
+    let mut transitions = check_health.then(|| HealthTransitions::new(&repo));
+    verify().await;
     let start = serde_json::from_value(json!({"cwd":repo,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__delegate_task","mcp__gitterm_tasks__consult_request"],"permission_mode":"default","chrome":false})).unwrap();
     let attachment = local.start(start, None, true).unwrap();
     let chat = chats.get(&attachment.opened.chat_id).unwrap();
@@ -181,6 +194,7 @@ async fn rehearse(root: &Path, question: bool) {
         assert_eq!(exec.running_worker_count(Provider::Codex), 1);
         exec.workers.worker_id(session).unwrap().to_string()
     };
+    verify().await;
     assert_eq!(
         owner.task_activity().await,
         2,
@@ -199,6 +213,7 @@ async fn rehearse(root: &Path, question: bool) {
     .unwrap();
     wait(|| repo.join("consulted.json").exists()).await;
     assert_eq!(read(repo.join("consulted.json"))["queued"], true);
+    verify().await;
     assert!(!root.join("consult-ran").exists());
     assert_eq!(
         owner.task_activity().await,
@@ -217,12 +232,20 @@ async fn rehearse(root: &Path, question: bool) {
         root.join("parent-held").exists() && chat.info().unwrap().activity == expected_activity
     })
     .await;
+    verify().await;
+    if let Some(transitions) = &mut transitions {
+        transitions.play(&chats, &sessions, &owner).await;
+    }
     let expected_path = root.join("shell-tasks.json");
     std::fs::copy(agent.join("tasks.json"), &expected_path).unwrap();
     // The fake worker, not this test, posts the done handoff through its MCP URL.
     std::fs::write(root.join("allow-done"), "done").unwrap();
     wait(|| root.join("consult-ran").exists()).await;
     assert_eq!(owner.executor.lock().await.active_run_count(), 1);
+    verify().await;
+    if let Some(transitions) = &mut transitions {
+        transitions.play(&chats, &sessions, &owner).await;
+    }
     assert!(
         owner.task_activity().await >= 2,
         "active run plus its non-terminal delegation"
@@ -265,6 +288,7 @@ async fn rehearse(root: &Path, question: bool) {
         })
         .unwrap();
         wait(|| root.join("question-answer").exists() && !chat.awaits_answer(QUESTION_ID)).await;
+        verify().await;
         let answer = read(root.join("question-answer"));
         assert_eq!(
             answer["response"]["response"]["updatedInput"]["answers"][QUESTION],
@@ -309,6 +333,7 @@ async fn rehearse(root: &Path, question: bool) {
         }
     }
     assert_eq!(owner.task_activity().await, 0);
+    verify().await;
     let log = read(agent.join("deliveries.json"));
     let receipts = log.as_array().unwrap();
     assert_eq!(receipts.len(), 1, "both results share one durable delivery");
@@ -386,6 +411,7 @@ async fn rehearse(root: &Path, question: bool) {
         read(repo.join("consulted.json"))["delegation_id"]
             .as_str()
             .unwrap(),
+        check_health.then_some((&chats, &sessions)),
     )
     .await;
     let after_actions = TaskStore::load(agent.join("tasks.json")).unwrap();
@@ -394,10 +420,165 @@ async fn rehearse(root: &Path, question: bool) {
         serde_json::to_value(saved).unwrap()
     );
     chat.send(crate::harness::HarnessCommand::Shutdown).unwrap();
+    if let Some(transitions) = transitions {
+        wait(|| chats.get(chat.chat_id()).is_none()).await;
+        verify().await;
+        let live = transitions
+            .start_terminal(&sessions, "/bin/sleep", "60")
+            .unwrap();
+        verify().await;
+        let terminal = sessions.session(&live.session_id).unwrap();
+        sessions.shutdown_terminals(false);
+        wait(|| terminal.has_exited()).await;
+        verify().await;
+    }
     owner.shutdown().await.unwrap();
+    verify().await;
 }
 
-async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
+struct HealthTransitions<'a> {
+    repo: &'a Path,
+    seed: u64,
+}
+
+impl<'a> HealthTransitions<'a> {
+    fn new(repo: &'a Path) -> Self {
+        let seed = std::env::var("GITTERM_HEALTH_TEST_SEED")
+            .map(|seed| seed.parse().expect("numeric health test seed"))
+            .unwrap_or(0x7192_490b);
+        eprintln!("health transition seed: {seed}");
+        Self { repo, seed }
+    }
+
+    fn start_terminal(
+        &self,
+        sessions: &SessionManager,
+        command: &str,
+        arg: &str,
+    ) -> Result<super::super::sessions::SessionInfo, String> {
+        sessions.start_session(
+            "fixture".into(),
+            self.repo.to_string_lossy().into_owned(),
+            "bottom-terminal".into(),
+            vec![command.into(), arg.into()],
+            vec![],
+            80,
+            24,
+        )
+    }
+
+    async fn play(
+        &mut self,
+        chats: &super::super::claude_chats::ClaudeChatRegistry,
+        sessions: &SessionManager,
+        owner: &AgentTaskHost,
+    ) {
+        // Shuffle independent steps around the active worker, consult and chat.
+        let mut steps = [0, 0, 1, 1, 2, 2];
+        for i in (1..steps.len()).rev() {
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            steps.swap(i, self.seed as usize % (i + 1));
+        }
+        for step in steps {
+            match step {
+                0 => {
+                    assert!(self
+                        .start_terminal(sessions, "/missing-fixture-program", "")
+                        .is_err());
+                }
+                1 => {
+                    let crash = sessions
+                        .start_session(
+                            "fixture".into(),
+                            self.repo.to_string_lossy().into_owned(),
+                            "bottom-terminal".into(),
+                            vec!["/bin/sh".into(), "-c".into(), "read line; exit 23".into()],
+                            vec![],
+                            80,
+                            24,
+                        )
+                        .unwrap();
+                    verify_health(chats, sessions, owner).await;
+                    let handle = sessions.session(&crash.session_id).unwrap();
+                    handle.write_input(b"fixture\n").unwrap();
+                    wait(|| {
+                        sessions.list_sessions("fixture").iter().any(|row| {
+                            row.session_id == crash.session_id
+                                && !row.running
+                                && row.exit_code == 23
+                        })
+                    })
+                    .await;
+                }
+                _ => {
+                    let live = self.start_terminal(sessions, "/bin/sleep", "60").unwrap();
+                    verify_health(chats, sessions, owner).await;
+                    let terminal = sessions.session(&live.session_id).unwrap();
+                    sessions.stop_session(&live.session_id).unwrap();
+                    wait(|| terminal.has_exited()).await;
+                }
+            }
+            verify_health(chats, sessions, owner).await;
+        }
+    }
+}
+
+async fn verify_health(
+    chats: &super::super::claude_chats::ClaudeChatRegistry,
+    sessions: &SessionManager,
+    owner: &AgentTaskHost,
+) {
+    use super::super::{claude_chats::ChatActivity, protocol::v6::AgentActivity};
+    let exec = owner.executor.lock().await;
+    let terminals = sessions.list_sessions("");
+    let chats = chats.list_with_acp();
+    let count = |activity| {
+        chats
+            .iter()
+            .filter(|chat| chat.activity == activity)
+            .count() as u64
+    };
+    assert_eq!(
+        sessions.activity.current(),
+        AgentActivity {
+            chats_busy: count(ChatActivity::TurnRunning),
+            chats_awaiting_input: count(ChatActivity::AwaitingInput),
+            workers: terminals
+                .iter()
+                .filter(|session| session.running && session.kind == "worker")
+                .count() as u64,
+            runs: exec.active_run_count() as u64,
+            delegations_open: exec
+                .host
+                .store()
+                .as_ref()
+                .unwrap()
+                .delegations()
+                .iter()
+                .filter(|entry| entry.status.is_active())
+                .count() as u64,
+            terminals: terminals.iter().filter(|session| session.running).count() as u64,
+            preview_agents: 0,
+        }
+    );
+}
+
+async fn exercise_actions(
+    owner: &AgentTaskHost,
+    repo: &Path,
+    consult: &str,
+    health: Option<(
+        &super::super::claude_chats::ClaudeChatRegistry,
+        &SessionManager,
+    )>,
+) {
+    let verify = || async {
+        if let Some((chats, sessions)) = health {
+            verify_health(chats, sessions, owner).await;
+        }
+    };
     use super::super::protocol::v6::{host_action_request::Action, *};
     use gitterm_core::task_mcp::CreateTaskRequest;
     let uid = "10000000-0000-4000-8000-000000000001";
@@ -451,6 +632,7 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
             .record_lifecycle_signal(id, TaskLifecycle::Queued, None, &now)
             .unwrap();
     }
+    verify().await;
     owner
         .action(HostActionRequest {
             action: Some(Action::CancelTaskQueue(CancelTaskQueueAction {
@@ -468,6 +650,7 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
             DelegationStatus::Cancelled
         );
     }
+    verify().await;
     let cleanup = || HostActionRequest {
         action: Some(Action::CleanupTaskWorktree(CleanupTaskWorktreeAction {
             task_id: id.into(),
@@ -482,6 +665,7 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
         })),
     };
     let started = owner.action(launch()).await.unwrap();
+    verify().await;
     let session = started["session_id"].as_str().unwrap();
     assert!(owner
         .action(cleanup())
@@ -506,6 +690,7 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
         })
         .await
         .unwrap();
+    verify().await;
     let started = owner.action(launch()).await.unwrap();
     owner
         .action(HostActionRequest {
@@ -513,6 +698,7 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
         })
         .await
         .unwrap();
+    verify().await;
     let exec = owner.executor.lock().await;
     assert!(exec
         .workers

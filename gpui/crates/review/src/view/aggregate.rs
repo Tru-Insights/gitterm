@@ -250,9 +250,7 @@ impl AggregateView {
                     changed = true;
                 }
                 Effect::OpenFile(full) => {
-                    if !full.is_file() {
-                        self.error = Some(format!("open: {} is not a file", full.display()));
-                    } else if let Some(open) = self.host.open_file.clone() {
+                    if let Some(open) = self.host.open_file.clone() {
                         open(full, cx);
                     }
                     changed = true;

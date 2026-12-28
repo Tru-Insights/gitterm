@@ -18,7 +18,7 @@ fn input() -> Input {
     ]
     .into_iter()
     .map(|(name, command, run_state)| Repo {
-        key: key(name),
+        key: Some(key(name)),
         name: name.into(),
         command: Some(command.into()),
         run_state,
@@ -79,6 +79,7 @@ fn fixture_controls_match_iced_labels_glyphs_and_order() {
             "▶ cargo run",
             "▶ make serve",
             "Mirror:off",
+            "Open terminal logs",
         ]
     );
     assert_eq!(controls[1].glyph, Some(">_"));
@@ -163,10 +164,10 @@ fn optional_controls_and_selected_run_url_only() {
     input.repos[0].command = None;
     input.mirroring = true;
     input.repos.push(Repo {
-        key: RepoKey::RemoteAgent {
+        key: Some(RepoKey::RemoteAgent {
             remote_id: "remote".into(),
             root: "/repo".into(),
-        },
+        }),
         name: "remote".into(),
         command: Some("must not run".into()),
         run_state: RunState::Run,
@@ -179,7 +180,8 @@ fn optional_controls_and_selected_run_url_only() {
             | Action::QuickPicker
             | Action::Emit(Outcome::Run { .. } | Outcome::OpenUrl { .. })
     )));
-    assert_eq!(controls.last().unwrap().label, "Mirror:on");
+    assert_eq!(controls[controls.len() - 2].label, "Mirror:on");
+    assert_eq!(controls.last().unwrap().label, "Open terminal logs");
 }
 
 struct Harness(Entity<BottomPanel>);
@@ -536,4 +538,31 @@ fn host_escape_routes_quick_picker_before_plans_and_search(cx: &mut TestAppConte
             }
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn open_terminal_logs_control_requires_mirroring(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (view, cx, outcomes) = fixture(cx, input());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let health = cx.update(|_, cx| {
+        let health = crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx);
+        health.stopped(cx);
+        health
+    });
+    click("bottom-control-16", cx);
+    assert!(outcomes.borrow().is_empty());
+    view.update(cx, |panel, cx| {
+        let mut input = panel.input.clone();
+        input.mirroring = true;
+        panel.set_input(input, cx);
+    });
+    click("bottom-control-16", cx);
+    assert!(outcomes.borrow().is_empty());
+    cx.update(|_, cx| health.ready("fixture".into(), 0, cx));
+    click("bottom-control-16", cx);
+    assert_eq!(*outcomes.borrow(), [Outcome::OpenTerminalLogs]);
 }

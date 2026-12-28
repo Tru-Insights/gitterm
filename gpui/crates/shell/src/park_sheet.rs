@@ -349,7 +349,7 @@ fn stops_line(terminals: usize, chats: usize) -> String {
 
 /// List metadata is supplied in Iced order: live parked workspaces first, then
 /// stopped entries newest first (legacy entries retain file order).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParkedRow {
     pub id: park::Key,
     pub workspace: Option<crate::WorkspaceId>,
@@ -503,14 +503,12 @@ impl ParkSheet {
         }
         cx.notify();
     }
-    #[cfg(test)]
     pub(crate) fn ready_groups(&self) -> Option<&[ReadyGroup]> {
         match &self.content {
             Content::Ready(groups) => Some(groups),
             _ => None,
         }
     }
-    #[cfg(test)]
     pub(crate) fn parked_rows(&self) -> Option<&[ParkedRow]> {
         match &self.content {
             Content::Parked(rows) => Some(rows),
@@ -518,10 +516,21 @@ impl ParkSheet {
         }
     }
     pub fn set_rows(&mut self, rows: Vec<ParkedRow>, cx: &mut Context<Self>) {
-        if let Content::Parked(current) = &mut self.content {
+        if let Content::Parked(current) = &mut self.content
+            && *current != rows
+        {
             *current = rows;
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    pub(crate) fn set_ready(&mut self, groups: Vec<ReadyGroup>, cx: &mut Context<Self>) {
+        if let Content::Ready(current) = &mut self.content
+            && *current != groups
+        {
+            *current = groups;
+            cx.notify();
+        }
     }
     fn emit(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
         if self.completed {

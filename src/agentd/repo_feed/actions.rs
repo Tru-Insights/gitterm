@@ -33,6 +33,12 @@ pub(in crate::agentd) struct WorktreeJob {
     reply: Reply,
 }
 
+impl WorktreeJob {
+    pub(in crate::agentd) fn refuse_for_update(self) {
+        let _ = self.reply.send(Err(Status::unavailable("Agent updating")));
+    }
+}
+
 type Reply = oneshot::Sender<Result<RepoWorktreeReceipt, Status>>;
 type WorktreeResult = Result<Option<Adoption>, Status>;
 pub(in crate::agentd) struct Adoption {
@@ -49,6 +55,7 @@ struct PendingWorktree {
     scope: Scope,
     force: bool,
     reply: Reply,
+    _work: crate::agentd::lifecycle::TaskWork,
 }
 
 #[derive(Default)]
@@ -100,7 +107,12 @@ pub(super) async fn submit(
 }
 
 impl WorktreeActions {
-    pub(in crate::agentd) fn start(&mut self, exec: &AgentExecutor, request: WorktreeJob) {
+    pub(in crate::agentd) fn start(
+        &mut self,
+        exec: &AgentExecutor,
+        request: WorktreeJob,
+        work: crate::agentd::lifecycle::TaskWork,
+    ) {
         let key = (request.device.clone(), request.request_id.clone());
         if let Some(receipt) = self.receipts.get(&key) {
             let _ = request.reply.send(Ok(receipt.clone()));
@@ -167,6 +179,7 @@ impl WorktreeActions {
                 scope,
                 force,
                 reply,
+                _work: work,
             },
         );
     }

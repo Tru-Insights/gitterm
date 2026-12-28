@@ -1,78 +1,37 @@
-//! Local service maintenance, separate from P2's reconnecting app link.
-use gitterm_core::remote::client::RunningClaudeChatState;
+//! The local agent's lifecycle state and the Settings and startup views of it.
+use std::{sync::Arc, time::Duration};
+
+use gitterm_core::remote::lifecycle::UPDATE_ACTIVITY_CHANGED_MESSAGE;
 use gpui::{
-    App, BorrowAppContext as _, Context, Global, ParentElement as _, Styled as _, div, px, rgb,
+    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
 };
-use gpui_component::{Disableable as _, Sizable as _, button::Button};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
+use gpui_component::{
+    Sizable as _, WindowExt,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogEntrance,
 };
+use tokio::sync::{OnceCell, mpsc, watch};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Status {
-    pub version: Option<String>,
-    pub running: bool,
-    pub address: String,
-    pub chats: usize,
-    pub busy: usize,
-    pub workers: u64,
-    pub offer: Option<&'static str>,
-    pub detail: String,
-    attempted: bool,
-    start_attempted: bool,
-    stopped: bool,
+#[path = "agent_lifecycle/connection.rs"]
+mod connection;
+#[path = "agent_lifecycle/row.rs"]
+mod row;
+#[cfg(test)]
+#[path = "agent_lifecycle/tests.rs"]
+mod tests;
+pub(crate) use connection::OwnerTransport;
+#[cfg(test)]
+pub(crate) use connection::audit_update;
+#[cfg(test)]
+pub(crate) async fn agent_without_folder_facts(
+    root: &std::path::Path,
+) -> impl Future<Output = ()> + use<> {
+    let fixture = connection::agent_without_folder_facts(root).await;
+    async move { fixture.stop().await }
 }
-impl Status {
-    fn is_busy(&self) -> bool {
-        self.busy > 0 || self.workers > 0
-    }
+use row::{Action, Row};
 
-    pub(crate) fn summary(&self) -> String {
-        format!(
-            "GitTerm agent · {} · version {} · {} · {} chats hosted",
-            if self.running {
-                "running"
-            } else {
-                "not running"
-            },
-            self.version.as_deref().unwrap_or("unknown"),
-            self.address,
-            self.chats
-        )
-    }
-}
-#[derive(Default)]
-pub(crate) struct State {
-    pub status: Status,
-    requested: bool,
-    checking: bool,
-}
-impl Global for State {}
-
-trait Platform {
-    fn probe(&self) -> Result<Status, String>;
-    fn bundled_version(&self) -> Result<String, String>;
-    fn install(&self) -> Result<(), String>;
-    fn start_installed(&self) -> Result<(), String>;
-}
-struct System {
-    home: PathBuf,
-    binary: PathBuf,
-}
-impl System {
-    fn new() -> Result<Self, String> {
-        let home = dirs::home_dir().ok_or("Agent home is unavailable")?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        Ok(Self {
-            home,
-            binary: exe
-                .parent()
-                .ok_or("App bundle path is unavailable")?
-                .join("gitterm-v6-agent"),
-        })
-    }
-}
 /// Bridge for synchronous unary RPC callers that already run in a background job.
 pub(crate) fn run_background_rpc<T>(
     future: impl std::future::Future<Output = T>,
@@ -84,651 +43,527 @@ pub(crate) fn run_background_rpc<T>(
         .map_err(|error| format!("Start agent request runtime: {error}"))
 }
 
-impl Platform for System {
-    fn probe(&self) -> Result<Status, String> {
-        let agent = super::agent_under(&self.home)?;
-        let address = agent.endpoint.clone();
-        if !self.home.join(".config/gitterm-v6-agent/token").exists() {
-            return Ok(Status {
-                address,
-                offer: Some("Install and start agent"),
-                detail: "The agent is not installed on this Mac.".into(),
-                ..Default::default()
-            });
-        }
-        let backend = crate::local_agent::local_backend(agent)?;
-        let result = run_background_rpc(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let (handshake, workers) = backend.handshake_with_task_activity().await?;
-                if handshake.protocol_version != gitterm_core::remote::client::PROTOCOL_VERSION
-                    || !handshake.capabilities.iter().any(|capability| {
-                        capability == gitterm_core::harness::remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY
-                    })
-                {
-                    return Ok(Status {
-                        address: address.clone(),
-                        detail: "This Mac's agent needs an update for Claude chats.".into(),
-                        offer: Some("Update the GitTerm agent"),
-                        ..Default::default()
-                    });
-                }
-                // An authenticated listing verifies health and includes chats without an app link.
-                let chats = backend.list_claude_chats().await?;
-                Ok::<_, gitterm_core::remote::client::RemoteAgentClientError>(Status {
-                    version: Some(handshake.agent_version),
-                    running: true,
-                    address: address.clone(),
-                    chats: chats.len(),
-                    workers,
-                    busy: chats.iter().filter(|chat| chat.state != RunningClaudeChatState::Idle).count(),
-                    ..Default::default()
-                })
-            })
-            .await
-        })?;
-        match result {
-            Ok(Ok(status)) => Ok(status),
-            Err(_) => Ok(stopped_status(
-                address,
-                "The local agent did not answer in time.",
-            )),
-            Ok(Err(error)) if error.is_transport_unavailable() => {
-                Ok(stopped_status(address, &error.to_string()))
-            }
-            Ok(Err(error)) => {
-                let label = if error.is_unauthenticated() {
-                    "This Mac's agent rejected its credential"
-                } else {
-                    "Claude agent connection failed"
-                };
-                Ok(Status {
-                    address,
-                    detail: format!("{label}. {error}"),
-                    offer: Some("Retry connection"),
-                    ..Default::default()
-                })
-            }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Startup,
+    Live,
+    Safe,
+    Preview,
+}
+
+/// Readiness for content actions, independent of the health row's activity counters.
+#[derive(Clone)]
+pub(crate) struct ActionAvailability {
+    pub(crate) reason: Option<Arc<str>>,
+    pub(crate) generation: u64,
+}
+
+impl ActionAvailability {
+    pub(crate) fn new(reason: Option<&str>) -> Self {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            reason: reason.map(Arc::from),
+            generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
-    fn bundled_version(&self) -> Result<String, String> {
-        let output = std::process::Command::new(&self.binary)
-            .arg("--version")
-            .output()
-            .map_err(|e| format!("Read bundled agent version: {e}"))?;
-        if !output.status.success() {
-            return Err("Bundled agent version check failed".into());
-        }
-        let version = String::from_utf8(output.stdout)
-            .map_err(|_| "Invalid bundled agent version")?
-            .trim()
-            .to_string();
-        version_key(&version).ok_or("Invalid bundled agent version")?;
-        Ok(version)
-    }
-    fn install(&self) -> Result<(), String> {
-        install_binary(&self.binary, &self.home)
-    }
-    fn start_installed(&self) -> Result<(), String> {
-        start_installed(&self.home)
-    }
-}
-fn install_binary(binary: &Path, home: &Path) -> Result<(), String> {
-    let output = std::process::Command::new(binary)
-        .arg("install")
-        .env("HOME", home)
-        .output()
-        .map_err(|e| format!("Install GitTerm agent: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        // Installer diagnostics contain paths/launchctl errors, never token contents.
-        Err(format!(
-            "Install GitTerm agent failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
-fn stopped_status(address: String, detail: &str) -> Status {
-    Status {
-        address,
-        detail: format!("Agent unavailable on this Mac. {detail}"),
-        offer: Some("Start agent"),
-        stopped: true,
-        ..Default::default()
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn start_installed(home: &Path) -> Result<(), String> {
-    const LABEL: &str = "com.cree8.gitterm.v6.agent";
-    let domain = format!("gui/{}", unsafe { libc::getuid() });
-    let service = format!("{domain}/{LABEL}");
-    let launchctl = |args: &[&str]| {
-        std::process::Command::new("/bin/launchctl")
-            .args(args)
-            .output()
-            .map_err(|error| format!("Run launchctl: {error}"))
-    };
-    if !launchctl(&["print", &service])?.status.success() {
-        let plist = home
-            .join("Library/LaunchAgents")
-            .join(format!("{LABEL}.plist"));
-        let plist = plist
-            .to_str()
-            .ok_or("Local agent launchd path must be UTF-8")?;
-        let started = launchctl(&["bootstrap", &domain, plist])?;
-        if !started.status.success() && !launchctl(&["print", &service])?.status.success() {
-            return Err(format!(
-                "Start agent launchd job: {}",
-                String::from_utf8_lossy(&started.stderr).trim()
-            ));
-        }
-    }
-    let started = launchctl(&["kickstart", &service])?;
-    if started.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Start agent launchd job: {}",
-            String::from_utf8_lossy(&started.stderr).trim()
-        ))
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn start_installed(_home: &Path) -> Result<(), String> {
-    Err("Start the configured GitTerm agent with the host service supervisor.".into())
-}
-
-// Bundle versions use package+source_epoch.hash; equal source revisions never restart.
-fn version_key(version: &str) -> Option<(u64, u64, u64, u64)> {
-    let (release, build) = version.split_once('+').unwrap_or((version, "0"));
-    let mut parts = release.split('.');
-    let key = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        build.split('.').next()?.parse().ok()?,
-    );
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(key)
-}
-fn older_than(status: &Status, bundled: &str) -> bool {
-    status.running
-        && status
-            .version
-            .as_deref()
-            .and_then(version_key)
-            .zip(version_key(bundled))
-            .is_some_and(|(installed, bundled)| installed < bundled)
-}
-fn check(
-    live: bool,
-    approved: bool,
-    automatic: bool,
-    may_start: bool,
-    platform: &dyn Platform,
-) -> Status {
-    if !live {
-        return Status {
-            detail: "Preview never installs or updates the agent.".into(),
-            ..Default::default()
-        };
-    }
-    let mut status = match platform.probe() {
-        Ok(status) => status,
-        Err(error) => Status {
-            detail: error,
-            offer: Some("Repair the GitTerm agent"),
-            ..Default::default()
-        },
-    };
-    if status.stopped {
-        if approved || may_start {
-            status.start_attempted = true;
-            match platform.start_installed() {
-                Ok(()) => status.detail = "Starting agent on this Mac".into(),
-                Err(error) => status.detail = format!("Agent unavailable on this Mac. {error}"),
+    pub(crate) fn publish(tx: &watch::Sender<Self>, reason: Option<&str>) {
+        tx.send_if_modified(|previous| {
+            if previous.reason.as_deref() == reason {
+                return false;
             }
-        }
-        return status;
-    }
-    if status.offer == Some("Retry connection") {
-        return status;
-    }
-    let bundled = match platform.bundled_version() {
-        Ok(version) => version,
-        Err(error) => {
-            status.detail = error;
-            status.offer = None;
-            return status;
-        }
-    };
-    let older = older_than(&status, &bundled);
-    if older {
-        status.offer = Some("Update the GitTerm agent (restart chats and workers)");
-        status.detail = format!(
-            "Bundled version {bundled} is available. {} chats and {} workers are busy.",
-            status.busy, status.workers
-        );
-    }
-    if (approved && status.offer.is_some()) || (automatic && older && !status.is_busy()) {
-        // Recheck immediately before an automatic restart; a stale idle snapshot is insufficient.
-        if !approved {
-            match platform.probe() {
-                Ok(fresh) if !older_than(&fresh, &bundled) => return fresh,
-                Ok(fresh) if !fresh.is_busy() => {}
-                Ok(fresh) => {
-                    return Status {
-                        offer: status.offer,
-                        detail: format!(
-                            "Update available. {} chats and {} workers are busy; waiting until idle.",
-                            fresh.busy, fresh.workers
-                        ),
-                        ..fresh
-                    };
-                }
-                Err(error) => {
-                    status.detail = error;
-                    return status;
-                }
-            }
-        }
-        status.attempted = true;
-        match platform.install() {
-            Ok(()) => {
-                status.running = false;
-                status.offer = None;
-                status.detail = "Agent installed; waiting for launchd to start it…".into();
-            }
-            Err(error) => {
-                status.detail = error;
-            }
-        }
-    }
-    status
-}
-
-pub(crate) fn request(cx: &mut App) {
-    if !crate::chat::policy::is_live(cx) || crate::safe_mode::active(cx) {
-        return;
-    }
-    if let Some(state) = cx.try_global::<State>()
-        && let Some(action) = state.status.offer
-        && !state.checking
-    {
-        cx.update_global::<State, _>(|state, _| {
-            state.requested = true;
-            state.status.offer = None;
-            state.status.detail = match action {
-                "Retry connection" => "Reconnecting to agent on this Mac…",
-                "Start agent" => "Starting agent on this Mac…",
-                "Install and start agent" => "Installing the GitTerm agent…",
-                _ => "Updating the GitTerm agent…",
-            }
-            .into();
+            *previous = Self::new(reason);
+            true
         });
     }
 }
 
-/// Isolated Live launches and test hosts must never maintain the user's real service.
-pub(crate) fn manages_root(root: &Path, home: Option<&Path>) -> bool {
-    home.is_some_and(|home| root == home.join(".config/gitterm-v6"))
+pub(crate) fn action_watch(
+    cx: &mut App,
+) -> Option<(Entity<AgentHealth>, watch::Receiver<ActionAvailability>)> {
+    cx.try_global::<HealthHub>()?;
+    let health = cx.update_global::<HealthHub, _>(HealthHub::health);
+    let states = health.read(cx).availability.subscribe();
+    Some((health, states))
 }
 
-pub(crate) fn start(cx: &mut Context<crate::task_host::TaskHostOwner>) -> gpui::Task<()> {
-    cx.set_global(State::default());
-    cx.spawn(async move |owner, cx| {
-        let mut automatic = true;
-        let mut may_start = true;
-        loop {
-            let Ok(Some(approved)) = owner.update(cx, |owner, cx| {
-                if !owner.is_live() || owner.is_shut_down() || crate::safe_mode::active(cx) {
-                    return None;
-                }
-                let approved = cx.global::<State>().requested;
-                if approved {
-                    cx.update_global::<State, _>(|state, _| {
-                        state.checking = true;
-                        state.requested = false;
-                    });
-                }
-                Some(approved)
-            }) else {
-                break;
-            };
-            let status = cx
-                .background_executor()
-                .spawn(async move {
-                    match System::new() {
-                        Ok(system) => check(true, approved, automatic, may_start, &system),
-                        Err(error) => Status {
-                            detail: error,
-                            ..Default::default()
-                        },
-                    }
-                })
-                .await;
-            if status.attempted {
-                automatic = false;
+pub(crate) fn action_reason(cx: &App) -> Option<Arc<str>> {
+    action_availability(cx)?.reason
+}
+
+pub(crate) fn action_availability(cx: &App) -> Option<ActionAvailability> {
+    let health = cx.try_global::<HealthHub>()?.shared.as_ref()?.upgrade()?;
+    Some(health.read(cx).availability.borrow().clone())
+}
+
+pub(crate) struct HealthHub {
+    runtime: tokio::runtime::Handle,
+    mode: Mode,
+    package: Arc<OnceCell<Option<connection::Bundle>>>,
+    owner: Arc<OwnerTransport>,
+    preview: crate::preview_launch::Launcher,
+    shared: Option<WeakEntity<AgentHealth>>,
+    // Live needs its subscription with Settings closed, including Safe Mode.
+    live: Option<Entity<AgentHealth>>,
+}
+impl Global for HealthHub {}
+
+impl HealthHub {
+    pub(crate) fn new(runtime: tokio::runtime::Handle) -> Self {
+        let owner = Arc::default();
+        Self {
+            runtime: runtime.clone(),
+            mode: Mode::Startup,
+            package: Arc::default(),
+            preview: crate::preview_launch::Launcher::new(Arc::clone(&owner), Some(runtime)),
+            owner,
+            shared: None,
+            live: None,
+        }
+    }
+
+    pub(crate) fn owner_transport(&self) -> (tokio::runtime::Handle, Arc<OwnerTransport>) {
+        (self.runtime.clone(), self.owner.clone())
+    }
+
+    pub(crate) fn preview_launcher(&self) -> crate::preview_launch::Launcher {
+        self.preview.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(runtime: tokio::runtime::Handle, root: std::path::PathBuf) -> Self {
+        let owner = Arc::new(OwnerTransport::fixture(root));
+        Self {
+            preview: crate::preview_launch::Launcher::new(owner.clone(), Some(runtime.clone())),
+            owner,
+            mode: Mode::Preview,
+            ..Self::new(runtime)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_preview_package(mut self, package: std::path::PathBuf) -> Self {
+        self.preview = self.preview.with_fixture_package(package);
+        self
+    }
+
+    pub(crate) fn mount(mode: Mode, cx: &mut App) {
+        if cx.try_global::<Self>().is_none() {
+            return;
+        }
+        cx.update_global::<Self, _>(|hub, cx| {
+            hub.mode = mode;
+            if let Some(health) = hub.shared.as_ref().and_then(WeakEntity::upgrade) {
+                health.read(cx).mode.send_replace(mode);
             }
-            if status.running {
-                may_start = true;
-            } else if status.start_attempted {
-                may_start = false;
-            }
-            if owner
-                .update(cx, |_, cx| {
-                    let state = cx.global::<State>();
-                    if state.status != status || state.checking {
-                        cx.update_global::<State, _>(|state, _| {
-                            state.status = status;
-                            state.checking = false;
-                        });
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-            // Foreground timers never register a GPUI waker on a Tokio sender.
-            for _ in 0..20 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                if owner
-                    .update(cx, |_, cx| cx.global::<State>().requested)
-                    .unwrap_or(false)
+            hub.live = matches!(mode, Mode::Live | Mode::Safe).then(|| hub.health(cx));
+        });
+    }
+
+    fn health(&mut self, cx: &mut App) -> Entity<AgentHealth> {
+        if let Some(health) = self.shared.as_ref().and_then(WeakEntity::upgrade) {
+            return health;
+        }
+        let health = cx.new(|cx| {
+            AgentHealth::new(
+                self.runtime.clone(),
+                self.mode,
+                self.package.clone(),
+                self.owner.clone(),
+                cx,
+            )
+        });
+        self.shared = Some(health.downgrade());
+        health
+    }
+}
+
+pub(crate) struct AgentHealth {
+    row: Row,
+    availability: watch::Sender<ActionAvailability>,
+    mode: watch::Sender<Mode>,
+    commands: mpsc::Sender<connection::Command>,
+    worker: tokio::task::JoinHandle<()>,
+    _updates: gpui::Task<()>,
+}
+
+impl AgentHealth {
+    fn new(
+        runtime: tokio::runtime::Handle,
+        mode: Mode,
+        package: Arc<OnceCell<Option<connection::Bundle>>>,
+        owner: Arc<OwnerTransport>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (mode, modes) = watch::channel(mode);
+        let (commands, requests) = mpsc::channel(1);
+        let row = Row::connecting();
+        let availability = watch::channel(ActionAvailability::new(row.action_reason())).0;
+        let (publish, mut rows) = watch::channel(row.clone());
+        let worker = runtime.spawn(connection::run(package, owner, modes, requests, publish));
+        let updates = cx.spawn(async move |entity, cx| {
+            while rows.changed().await.is_ok() {
+                let row = rows.borrow_and_update().clone();
+                if entity
+                    .update(cx, |entity, cx| {
+                        if entity.row != row {
+                            if entity.row.content_actions != row.content_actions
+                                || entity.row.action_reason() != row.action_reason()
+                            {
+                                entity
+                                    .availability
+                                    .send_replace(ActionAvailability::new(row.action_reason()));
+                            }
+                            entity.row = row;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
                 {
                     break;
                 }
             }
+        });
+        Self {
+            row,
+            availability,
+            mode,
+            commands,
+            worker,
+            _updates: updates,
         }
-    })
+    }
 }
 
-pub(crate) fn panel(cx: &App, settings: bool) -> Option<gpui::Div> {
-    if !crate::chat::policy::is_live(cx) || crate::safe_mode::active(cx) {
-        return None;
+impl Drop for AgentHealth {
+    fn drop(&mut self) {
+        self.worker.abort();
     }
-    let state = cx.try_global::<State>()?;
-    if !settings && state.status.offer.is_none() && state.status.detail.is_empty() {
-        return None;
+}
+
+pub(crate) struct HealthPanel {
+    health: Entity<AgentHealth>,
+    displayed: Row,
+    counter_timer: Option<gpui::Task<()>>,
+    _subscription: gpui::Subscription,
+    preview: Option<crate::preview_launch::Status>,
+    _preview_updates: Option<gpui::Task<()>>,
+}
+
+pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<HealthPanel>> {
+    cx.try_global::<HealthHub>()?;
+    let health = cx.update_global::<HealthHub, _>(HealthHub::health);
+    Some(cx.new(|cx: &mut Context<HealthPanel>| {
+        let displayed = health.read(cx).row.clone();
+        let subscription = cx.observe(&health, move |panel, _, cx| {
+            panel.health_changed(settings, cx);
+        });
+        let preview = cx.global::<HealthHub>();
+        let mut status = (preview.mode == Mode::Preview).then(|| preview.preview.subscribe());
+        let preview = status.as_mut().map(|status| *status.borrow_and_update());
+        let preview_updates = status.map(|mut status| {
+            cx.spawn(async move |panel, cx| {
+                while status.changed().await.is_ok() {
+                    let next = *status.borrow_and_update();
+                    if panel
+                        .update(cx, |panel, cx| {
+                            if panel
+                                .preview
+                                .is_none_or(|current| current.message() != next.message())
+                            {
+                                panel.preview = Some(next);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        HealthPanel {
+            health,
+            displayed,
+            counter_timer: None,
+            _subscription: subscription,
+            preview,
+            _preview_updates: preview_updates,
+        }
+    }))
+}
+
+impl HealthPanel {
+    fn health_changed(&mut self, settings: bool, cx: &mut Context<Self>) {
+        let row = &self.health.read(cx).row;
+        if self.displayed.same_display(row) {
+            self.displayed = row.clone();
+            self.counter_timer.take();
+            return;
+        }
+        if settings && self.displayed.only_counters_changed(row) {
+            if self.counter_timer.is_none() {
+                let timer = cx.background_executor().timer(Duration::from_secs(1));
+                self.counter_timer = Some(cx.spawn(async move |panel, cx| {
+                    timer.await;
+                    _ = panel.update(cx, |panel, cx| panel.health_changed(false, cx));
+                }));
+            }
+            return;
+        }
+        self.displayed = row.clone();
+        self.counter_timer.take();
+        cx.notify();
     }
+}
+
+pub(crate) struct Banner {
+    row: Option<Row>,
+    health: WeakEntity<AgentHealth>,
+    _subscription: gpui::Subscription,
+}
+
+impl Banner {
+    pub(crate) fn mount(cx: &mut App) -> Option<Entity<Self>> {
+        let health = cx.try_global::<HealthHub>()?.live.clone()?;
+        Some(cx.new(|cx: &mut Context<Self>| {
+            let row = health.read(cx).row.banner();
+            let subscription = cx.observe(&health, |banner, health, cx| {
+                let next = health.read(cx).row.banner();
+                if banner.row != next {
+                    banner.row = next;
+                    cx.notify();
+                }
+            });
+            Self {
+                row,
+                health: health.downgrade(),
+                _subscription: subscription,
+            }
+        }))
+    }
+}
+
+impl Render for Banner {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let Some(row) = self.row.as_ref() else {
+            return gpui::Empty.into_any_element();
+        };
+        render_row(row, &self.health, cx).into_any_element()
+    }
+}
+
+impl Render for HealthPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let palette = crate::theme::Palette::current(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(self.preview.map(|status| {
+                div()
+                    .px(px(8.))
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(status.message())
+            }))
+            .child(render_row(&self.displayed, &self.health.downgrade(), cx))
+    }
+}
+
+fn render_row(row: &Row, health: &WeakEntity<AgentHealth>, cx: &App) -> gpui::Div {
     let palette = crate::theme::Palette::current(cx);
-    let mut panel = div()
+    div()
         .flex()
         .flex_col()
         .gap(px(4.))
         .px(px(8.))
         .py(px(6.))
         .text_size(px(11.))
-        .text_color(rgb(palette.subtext0));
-    if settings {
-        panel = panel.child(state.status.summary());
+        .text_color(rgb(palette.subtext0))
+        .child(row.message.clone())
+        .children(row.detail.clone())
+        .children((!row.actions.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(row.actions.iter().cloned().map(|action| {
+                    let label = action.label();
+                    let health = health.clone();
+                    Button::new(label)
+                        .small()
+                        .label(label)
+                        .debug_selector(move || label.into())
+                        .on_click(move |_, window, cx| match &action {
+                            Action::Copy(_, text) => {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
+                            }
+                            Action::Log(_, url) => cx.open_url(url),
+                            Action::Run(_, connection::Command::UpdateNow(id)) => {
+                                request_update_now(&health, id, None, window, cx);
+                            }
+                            Action::Run(_, request) => {
+                                if let Some(health) = health.upgrade() {
+                                    let _ = health.read(cx).commands.try_send(request.clone());
+                                }
+                            }
+                        })
+                }))
+        }))
+}
+
+fn request_update_now(
+    health: &WeakEntity<AgentHealth>,
+    id: &str,
+    confirmed: Option<row::UpdateOffer>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let entity = health.upgrade();
+    let current = entity
+        .as_ref()
+        .and_then(|health| health.read(cx).row.update_offer(id));
+    let approved = match (confirmed, current) {
+        (Some(shown), Some(current)) if shown.covers(current) => shown,
+        (Some(_), _) => {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert.entrance(DialogEntrance::None).description(
+                    div()
+                        .debug_selector(|| "update-activity-changed".into())
+                        .child(UPDATE_ACTIVITY_CHANGED_MESSAGE),
+                )
+            });
+            return;
+        }
+        (None, Some(offer)) if offer.requires_confirmation() => {
+            confirm_update_now(health.clone(), id.into(), offer, window, cx);
+            return;
+        }
+        (None, Some(offer)) => offer,
+        (None, None) => return,
+    };
+    if let Some(entity) = entity {
+        let _ = entity
+            .read(cx)
+            .commands
+            .try_send(connection::Command::ConfirmUpdateNow(id.into(), approved));
     }
-    if !state.status.detail.is_empty() {
-        panel = panel.child(state.status.detail.clone());
-    }
-    if let Some(label) = state.status.offer {
-        panel = panel.child(
-            Button::new(if settings {
-                "settings-agent-install"
-            } else {
-                "agent-install"
-            })
-            .small()
-            .disabled(state.checking)
-            .label(label)
-            .on_click(|_, _, cx| request(cx)),
-        );
-    }
-    Some(panel)
+}
+
+fn confirm_update_now(
+    health: WeakEntity<AgentHealth>,
+    id: String,
+    offer: row::UpdateOffer,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let health = health.clone();
+        let id = id.clone();
+        dialog
+            .entrance(DialogEntrance::None)
+            .title("Update the GitTerm agent?")
+            .w(px(420.))
+            .centered()
+            .close_button(false)
+            .child(div().text_size(px(13.)).child(offer.question()))
+            .footer(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("cancel-update-now")
+                            .debug_selector(|| "cancel-update-now".into())
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("confirm-update-now")
+                            .debug_selector(|| "confirm-update-now".into())
+                            .danger()
+                            .label("Update now")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                request_update_now(&health, &id, Some(offer), window, cx);
+                            }),
+                    ),
+            )
+    });
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        cell::{Cell, RefCell},
-        collections::VecDeque,
-    };
-    struct Fake {
-        snapshots: RefCell<VecDeque<Status>>,
-        probes: Cell<usize>,
-        installs: Cell<usize>,
-        starts: Cell<usize>,
-    }
-    impl Fake {
-        fn new(snapshots: Vec<Status>) -> Self {
-            Self {
-                snapshots: RefCell::new(snapshots.into()),
-                probes: Cell::new(0),
-                installs: Cell::new(0),
-                starts: Cell::new(0),
+pub(crate) struct HealthFixture(Entity<AgentHealth>);
+
+#[cfg(test)]
+impl HealthFixture {
+    pub(crate) fn install(runtime: &tokio::runtime::Runtime, cx: &mut App) -> Self {
+        let fixture = cx.new(|_| {
+            let (mode, _) = watch::channel(Mode::Live);
+            let (commands, _) = mpsc::channel(1);
+            AgentHealth {
+                row: Row::connecting(),
+                availability: watch::channel(ActionAvailability::new(
+                    Row::connecting().action_reason(),
+                ))
+                .0,
+                mode,
+                commands,
+                worker: runtime.spawn(async {}),
+                _updates: gpui::Task::ready(()),
             }
-        }
-    }
-    impl Platform for Fake {
-        fn probe(&self) -> Result<Status, String> {
-            self.probes.set(self.probes.get() + 1);
-            Ok(self
-                .snapshots
-                .borrow_mut()
-                .pop_front()
-                .expect("unexpected probe"))
-        }
-        fn bundled_version(&self) -> Result<String, String> {
-            Ok("6.0.0+200.abcdef".into())
-        }
-        fn install(&self) -> Result<(), String> {
-            self.installs.set(self.installs.get() + 1);
-            Ok(())
-        }
-        fn start_installed(&self) -> Result<(), String> {
-            self.starts.set(self.starts.get() + 1);
-            Ok(())
-        }
-    }
-    fn running(busy: usize) -> Status {
-        Status {
-            version: Some("6.0.0".into()),
-            running: true,
-            address: "http://127.0.0.1:8797".into(),
-            chats: 3,
-            busy,
-            ..Default::default()
-        }
-    }
-    #[test]
-    fn stopped_agent_starts_once_until_the_next_outage_or_explicit_request() {
-        let stopped =
-            || stopped_status("http://127.0.0.1:4321".into(), "fixture connection refused");
-        let fake = Fake::new(vec![stopped(), stopped(), stopped()]);
-        let first = check(true, false, false, true, &fake);
-        assert!(first.start_attempted);
-        assert!(first.detail.contains("Starting agent"));
-        let second = check(true, false, false, !first.start_attempted, &fake);
-        assert!(!second.start_attempted);
-        assert!(second.detail.contains("Agent unavailable"));
-        assert!(check(true, true, false, false, &fake).start_attempted);
-        assert_eq!(fake.starts.get(), 2);
-        assert_eq!(fake.installs.get(), 0);
+        });
+        let mut hub = HealthHub::new(runtime.handle().clone());
+        hub.shared = Some(fixture.downgrade());
+        hub.live = Some(fixture.clone());
+        cx.set_global(hub);
+        Self(fixture)
     }
 
-    #[test]
-    fn isolated_live_instances_do_not_manage_the_user_service() {
-        assert!(manages_root(
-            Path::new("/fixture/.config/gitterm-v6"),
-            Some(Path::new("/fixture"))
-        ));
-        assert!(!manages_root(
-            Path::new("/fixture/test-config"),
-            Some(Path::new("/fixture"))
-        ));
-        assert!(!manages_root(
-            Path::new("/fixture/.config/gitterm-v6"),
-            None
-        ));
+    fn change(&self, row: Row, cx: &mut App) {
+        self.0.update(cx, |health, cx| {
+            ActionAvailability::publish(&health.availability, row.action_reason());
+            health.row = row;
+            cx.notify();
+        });
     }
-    #[gpui::test]
-    fn preview_hides_status_and_ignores_install_clicks(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            cx.set_global(State {
-                status: Status {
-                    offer: Some("Install the GitTerm agent"),
+
+    pub(crate) fn ready(&self, version: String, terminals: u64, cx: &mut App) {
+        use gitterm_core::remote::protocol::v6 as pb;
+        let mut ready = row::Environment {
+            root: Default::default(),
+            installation: None,
+            app: None,
+            build: None,
+        }
+        .health(
+            Mode::Live,
+            &pb::AgentHealth {
+                state: pb::LifecycleState::Ready.into(),
+                agent_version: version,
+                activity: Some(pb::AgentActivity {
+                    terminals,
                     ..Default::default()
-                },
+                }),
                 ..Default::default()
-            });
-            request(cx);
-            assert!(!cx.global::<State>().requested);
-            assert!(panel(cx, true).is_none());
-            assert!(panel(cx, false).is_none());
-        });
-    }
-    #[gpui::test]
-    fn live_settings_and_startup_offer_share_status_and_install_action(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let temp = tempfile::tempdir().unwrap();
-        let services = gitterm_core::preview::service::ServiceContext::production(
-            temp.path(),
-            "agent-lifecycle-test",
-        )
-        .unwrap();
-        cx.update(|cx| {
-            crate::chat::policy::install_live(services, cx).unwrap();
-            cx.set_global(State {
-                status: Status {
-                    offer: Some("Install the GitTerm agent"),
-                    ..running(0)
-                },
-                ..Default::default()
-            });
-            assert!(panel(cx, true).is_some());
-            assert!(panel(cx, false).is_some());
-            request(cx);
-            assert!(cx.global::<State>().requested);
-            assert!(cx.global::<State>().status.offer.is_none());
-        });
-    }
-    #[test]
-    fn missing_agent_offers_install_and_needs_a_click() {
-        let missing = Status {
-            offer: Some("Install the GitTerm agent"),
-            ..Default::default()
-        };
-        let fake = Fake::new(vec![missing.clone(), missing]);
-        let status = check(true, false, true, false, &fake);
-        assert_eq!(status.offer, Some("Install the GitTerm agent"));
-        assert_eq!(fake.installs.get(), 0);
-        assert!(check(true, true, true, false, &fake).attempted);
-        assert_eq!(fake.installs.get(), 1);
-    }
-    #[test]
-    fn automatic_update_requires_two_idle_health_checks() {
-        let fake = Fake::new(vec![running(0), running(0)]);
-        assert!(check(true, false, true, false, &fake).attempted);
-        assert_eq!(fake.probes.get(), 2);
-        assert_eq!(fake.installs.get(), 1);
-        let fake = Fake::new(vec![running(0), running(1)]);
-        assert!(!check(true, false, true, false, &fake).attempted);
-        assert_eq!(fake.installs.get(), 0);
-    }
-    #[test]
-    fn task_activity_blocks_both_automatic_checks_but_not_approval() {
-        let busy = Status {
-            workers: 3,
-            ..running(0)
-        };
-        let fake = Fake::new(vec![busy.clone()]);
-        let status = check(true, false, true, false, &fake);
-        assert!(!status.attempted);
-        assert!(status.detail.contains("0 chats and 3 workers are busy"));
-        assert_eq!(fake.installs.get(), 0);
-
-        let fake = Fake::new(vec![running(0), busy.clone()]);
-        let status = check(true, false, true, false, &fake);
-        assert!(!status.attempted);
-        assert!(status.detail.contains("0 chats and 3 workers are busy"));
-        assert_eq!(fake.installs.get(), 0);
-
-        let fake = Fake::new(vec![running(0), running(0)]);
-        assert!(check(true, false, true, false, &fake).attempted);
-        assert_eq!(fake.installs.get(), 1);
-
-        let fake = Fake::new(vec![busy]);
-        assert!(check(true, true, true, false, &fake).attempted);
-        assert_eq!(fake.probes.get(), 1);
-        assert_eq!(fake.installs.get(), 1);
-    }
-    #[test]
-    fn agent_replaced_between_checks_is_never_downgraded() {
-        let fake = Fake::new(vec![
-            running(0),
-            Status {
-                version: Some("6.1.0".into()),
-                ..running(0)
             },
-        ]);
-        assert!(!check(true, false, true, false, &fake).attempted);
-        assert_eq!(fake.installs.get(), 0);
-    }
-    #[test]
-    fn busy_and_awaiting_input_chats_offer_update_until_idle_or_approved() {
-        let fake = Fake::new(vec![running(1), running(1)]);
-        assert!(
-            check(true, false, true, false, &fake)
-                .offer
-                .unwrap()
-                .contains("Update")
         );
-        assert_eq!(fake.installs.get(), 0);
-        check(true, true, true, false, &fake);
-        assert_eq!(fake.installs.get(), 1);
+        ready.content_actions = row::ContentActions::Available(1);
+        self.change(ready, cx);
     }
-    #[test]
-    fn preview_never_probes_installs_or_updates_even_with_approval() {
-        let fake = Fake::new(vec![]);
-        let status = check(false, true, true, false, &fake);
-        assert!(status.offer.is_none());
-        assert_eq!(fake.probes.get(), 0);
-        assert_eq!(fake.installs.get(), 0);
-    }
-    #[test]
-    fn current_or_newer_agents_are_never_downgraded_and_retry_is_explicit() {
-        for version in [
-            "6.0.0+200.abcdef",
-            "6.0.0+201.newer",
-            "6.1.0",
-            "unrecognized",
-        ] {
-            let fake = Fake::new(vec![Status {
-                version: Some(version.into()),
-                ..running(0)
-            }]);
-            check(true, false, true, false, &fake);
-            assert_eq!(fake.installs.get(), 0, "{version}");
-        }
-        let fake = Fake::new(vec![running(0)]);
-        assert!(!check(true, false, false, false, &fake).attempted);
-    }
-    #[test]
-    fn settings_status_contains_version_running_address_and_chat_count() {
-        let summary = running(0).summary();
-        for text in [
-            "running",
-            "version 6.0.0",
-            "127.0.0.1:8797",
-            "3 chats hosted",
-        ] {
-            assert!(summary.contains(text), "{summary}");
-        }
+
+    pub(crate) fn stopped(&self, cx: &mut App) {
+        let installation = crate::os_activation::Installation::new("/fixture".into());
+        self.change(
+            row::Environment {
+                root: installation.root(),
+                installation: Some(installation),
+                app: None,
+                build: None,
+            }
+            .stopped(Mode::Live, crate::os_activation::Job::Stopped),
+            cx,
+        );
     }
 }

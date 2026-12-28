@@ -6,15 +6,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gitterm_core::agent_config::{AgentConfig, SECTIONS};
+use gitterm_core::agent_config::{AgentConfig, AgentConfigItem, ConfigScope, SECTIONS};
 use gpui::{App, EventEmitter, Window, div, prelude::*, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
 
 /// The agent's home config directory (`~/.claude`). The app sets it with its
 /// imported catalog; sample views and tests without one never read the
 /// user's agent configuration.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct AgentHome(pub PathBuf);
+#[cfg(test)]
 impl gpui::Global for AgentHome {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +27,11 @@ pub enum AgentOutcome {
 
 pub struct AgentSidebar {
     dir: PathBuf,
+    #[cfg(test)]
     home: Option<PathBuf>,
+    checkout: Option<String>,
+    load: Option<gpui::Task<()>>,
+    notice: Option<String>,
     config: AgentConfig,
     /// Iced starts every section folded.
     expanded: HashSet<&'static str>,
@@ -36,7 +42,11 @@ impl AgentSidebar {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            #[cfg(test)]
             home: None,
+            checkout: None,
+            load: None,
+            notice: None,
             config: AgentConfig::default(),
             expanded: HashSet::new(),
             selected: None,
@@ -50,6 +60,7 @@ impl AgentSidebar {
     }
 
     /// Iced re-reads on entering the Agent view and on returning to Work.
+    #[cfg(test)]
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.home = cx.try_global::<AgentHome>().map(|home| home.0.clone());
         self.config = self
@@ -58,6 +69,83 @@ impl AgentSidebar {
             .map(|home| AgentConfig::load(home, &self.dir))
             .unwrap_or_default();
         cx.notify();
+    }
+
+    fn reload_from_agent(
+        &mut self,
+        target: Result<crate::content::client::Target, String>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::content::client::{self, OwnerAgent};
+        let agent = OwnerAgent::for_app(cx);
+        let runtime = cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .map(|health| health.owner_transport().0);
+        #[cfg(test)]
+        if runtime.is_none() {
+            self.reload(cx);
+            return;
+        }
+        self.load = Some(cx.spawn(async move |pane, cx| {
+            let result = async {
+                let agent = agent?;
+                let target = target?;
+                let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+                client::run(&runtime, async move {
+                    let catalog = agent
+                        .connect()
+                        .await?
+                        .provider_config(target.workspace_uid, target.root_id.clone())
+                        .await?;
+                    let mut config = AgentConfig::default();
+                    for entry in catalog.entries {
+                        let section = match entry.section.as_str() {
+                            "skills" => &mut config.skills,
+                            "plugins" => &mut config.plugins,
+                            "mcp_servers" => &mut config.mcp_servers,
+                            "hooks" => &mut config.hooks,
+                            "settings" => &mut config.settings,
+                            _ => continue,
+                        };
+                        section.push(AgentConfigItem {
+                            name: entry.name,
+                            file_path: entry.file_path.into(),
+                            scope: if entry.project {
+                                ConfigScope::Project
+                            } else {
+                                ConfigScope::User
+                            },
+                        });
+                    }
+                    Ok((target.root_id, config))
+                })
+                .await
+            }
+            .await;
+            _ = pane.update(cx, |pane, cx| {
+                match result {
+                    Ok((checkout, config)) => {
+                        if pane.config == config
+                            && pane.checkout.as_ref() == Some(&checkout)
+                            && pane.notice.is_none()
+                        {
+                            return;
+                        }
+                        pane.checkout = Some(checkout);
+                        pane.selected = None;
+                        pane.notice = None;
+                        pane.config = config;
+                    }
+                    Err(error) => {
+                        if pane.notice.as_ref() == Some(&error) {
+                            return;
+                        }
+                        pane.notice = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Work's "skills · MCPs · hooks" link, hidden when all are zero.
@@ -71,19 +159,27 @@ impl AgentSidebar {
 
     /// The root the viewer reads `path` under, only for a file this pane lists.
     pub fn file_root(&self, path: &Path) -> Option<PathBuf> {
+        self.lists(path)
+            .then(|| {
+                #[cfg(test)]
+                if self.checkout.is_none() {
+                    return [self.home.as_deref(), Some(self.dir.as_path())]
+                        .into_iter()
+                        .flatten()
+                        .filter(|root| path.starts_with(root))
+                        .max_by_key(|root| root.components().count())
+                        .map(Path::to_path_buf);
+                }
+                path.parent().map(Path::to_path_buf)
+            })
+            .flatten()
+    }
+
+    fn lists(&self, path: &Path) -> bool {
         SECTIONS
             .iter()
             .flat_map(|(_, key)| self.config.section(key))
             .any(|item| item.file_path == path)
-            .then(|| {
-                [self.home.as_deref(), Some(self.dir.as_path())]
-                    .into_iter()
-                    .flatten()
-                    .filter(|root| path.starts_with(root))
-                    .max_by_key(|root| root.components().count())
-                    .map(Path::to_path_buf)
-            })
-            .flatten()
     }
 
     fn toggle(&mut self, key: &'static str, cx: &mut Context<Self>) {
@@ -267,6 +363,11 @@ impl Render for AgentSidebar {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentOutcome::BackToWork))),
                 ),
             )
+            .children(
+                self.notice
+                    .as_ref()
+                    .map(|notice| div().p_2().child(notice.clone())),
+            )
             .child(body)
     }
 }
@@ -284,17 +385,20 @@ impl crate::Shell {
         if self.agent_sidebars.contains_key(&workspace) {
             return;
         }
+        let target = crate::content::client::local_target(self.owner.read(cx), workspace, &dir);
         let pane = cx.new(|cx| {
             let mut pane = AgentSidebar::new(dir);
-            pane.reload(cx);
+            pane.reload_from_agent(target, cx);
             pane
         });
-        self.agent_subscriptions.insert(
-            workspace,
-            cx.subscribe_in(&pane, window, move |shell, _, outcome, _, cx| {
-                shell.agent_outcome(workspace, outcome, cx)
-            }),
-        );
+        let events = cx.subscribe_in(&pane, window, move |shell, _, outcome, _, cx| {
+            shell.agent_outcome(workspace, outcome, cx)
+        });
+        let summary = cx.observe(&pane, move |shell, _, cx| {
+            shell.sync_agent_line(workspace, cx)
+        });
+        self.agent_subscriptions
+            .insert(workspace, (events, summary));
         self.agent_sidebars.insert(workspace, pane);
         self.sync_agent_line(workspace, cx);
     }
@@ -333,11 +437,16 @@ impl crate::Shell {
     ) {
         let dir = self.active_repo_dir(workspace, cx);
         if let Some(pane) = self.agent_sidebars.get(&workspace) {
+            let target = crate::content::client::local_target(
+                self.owner.read(cx),
+                workspace,
+                dir.as_deref().unwrap_or(&pane.read(cx).dir),
+            );
             pane.update(cx, |pane, cx| {
                 if let Some(dir) = dir {
                     pane.set_dir(dir);
                 }
-                pane.reload(cx)
+                pane.reload_from_agent(target, cx)
             });
         }
         self.sync_agent_line(workspace, cx);
@@ -371,6 +480,19 @@ impl crate::Shell {
                 .owner
                 .update(cx, |owner, cx| owner.open_file(workspace, path.clone(), cx)),
         }
+    }
+
+    pub(crate) fn agent_file_checkout(
+        &self,
+        workspace: crate::WorkspaceId,
+        path: &Path,
+        cx: &App,
+    ) -> Option<String> {
+        let pane = self.agent_sidebars.get(&workspace)?.read(cx);
+        if !pane.lists(path) {
+            return None;
+        }
+        pane.checkout.clone()
     }
 
     /// The viewer root for a file the workspace's Agent pane lists.

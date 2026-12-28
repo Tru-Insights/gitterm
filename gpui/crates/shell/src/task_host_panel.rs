@@ -3,6 +3,12 @@
 use super::*;
 use gitterm_core::task_commands::TaskPublish;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct ArchiveFinishedReceipt {
+    pub(crate) archived: Vec<String>,
+    pub(crate) errors: Vec<String>,
+}
+
 impl TaskHostOwner {
     pub(crate) fn panel_facts(&self, cx: &App) -> TaskMutationFacts {
         let settings = crate::workspace_config::load_iced_settings_from(&self.iced_config);
@@ -69,6 +75,29 @@ impl TaskHostOwner {
             gitterm_core::remote::client::HostAction::ReleaseWorkerFolder(action),
             cx,
         )
+    }
+
+    pub(crate) fn archive_finished(
+        &self,
+        workspace: gitterm_core::remote::client::TaskWorkspaceScope,
+        cx: &Context<Self>,
+    ) -> Result<Task<Result<ArchiveFinishedReceipt, String>>, String> {
+        use gitterm_core::remote::client::{ArchiveFinishedTasksAction, HostAction};
+        let link = self.mirror_link()?;
+        Ok(cx.background_spawn(async move {
+            let action = HostAction::ArchiveFinishedTasks(ArchiveFinishedTasksAction {
+                workspace: Some(workspace),
+            });
+            let reply = link.host_action(action).map_err(|error| {
+                if error.contains("HostAction requires an action") {
+                    "Update the GitTerm agent to archive finished tasks".to_owned()
+                } else {
+                    error
+                }
+            })?;
+            serde_json::from_value(reply)
+                .map_err(|error| format!("Decode archived task IDs: {error}"))
+        }))
     }
 
     /// Only the UI calls this: control callers keep their issued-caller gate.

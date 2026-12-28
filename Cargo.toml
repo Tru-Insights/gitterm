@@ -51,7 +51,7 @@ chrono = "0.4"
 libc = "0.2"
 base64 = "0.22"
 futures-util = "0.3"
-hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp"] }
+hyper = { version = "0.14", features = ["client", "http1", "http2", "runtime", "server"] }
 # Phone pairing (TRU-151): random codes/tokens and their SHA-256 digests.
 # Already in the tree through rustls, so it adds no crates.
 ring = "0.17"
@@ -62,12 +62,15 @@ rmcp = { version = "2.2", features = ["server", "transport-streamable-http-serve
 # Finds and quits an installed Iced desktop (src/iced_retirement.rs and the
 # agent's desktop install route).
 [target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "=8.2.2", default-features = false, features = ["macos_fsevent"] }
 # Use the same HTTP connector and Tokio adapter as tonic for relay health events.
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 objc2 = "0.5"
 # The agent installation's Keychain binding (src/agentd/device_identity.rs).
 # Already in the tree through gitterm-mobile, so it adds no crates.
 security-framework = "3"
+# Owner-only temporary files and directories for Stage 8 artifacts.
+tempfile = "3"
 
 [features]
 find-test-fixture = []
@@ -76,6 +79,10 @@ stt = ["gitterm-core/stt"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]
+# Instrument the shared registry even when tests call it through core directly.
+gitterm-core = { path = "crates/gitterm-core", features = ["test-chat-enumeration"] }
+# Decode the same PNG fixture as the desktop to check the sips handoff.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Keep the root workspace on its reviewed Codex trust parser. As a dev
 # constraint, this does not override the GPUI workspace’s reviewed lock.
 toml = "=0.8.2"

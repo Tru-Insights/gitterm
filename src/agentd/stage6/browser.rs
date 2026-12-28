@@ -20,6 +20,23 @@ const HANDOFF: &str = "b";
 const DIRECTORIES: [&str; 2] = ["browser-profile", "recordings"];
 const CONFIG: &str = "browser.json";
 
+pub(super) fn check_update_stores(root: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    state_handoff::read_optional::<gitterm_browser::browser_engine::BrowserEngineConfig>(
+        &root.join(CONFIG),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    for name in DIRECTORIES {
+        let path = root.join(name);
+        if path.try_exists()? {
+            std::fs::read_dir(&path)
+                .with_context(|| format!("open moved browser store {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::agentd) fn activate(
     lock: &StateLock,
     source: &DesktopSource,

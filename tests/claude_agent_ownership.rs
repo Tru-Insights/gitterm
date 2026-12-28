@@ -45,12 +45,10 @@ async fn open(
     mpsc::UnboundedSender<ClaudeChatClientMessage>,
     Streaming<ClaudeChatServerMessage>,
 ) {
-    let (send, receive) = mpsc::unbounded_channel();
-    send.send(ClaudeChatClientMessage {
-        message: Some(Message::Attach(ClaudeChatAttach {
-            chat_id: String::new(),
-            after_seq: None,
-            runtime_generation: None,
+    attach(
+        client,
+        token,
+        ClaudeChatAttach {
             start_json: json!({
                 "workspace_uid": workspace,
                 "session_uid": SESSION,
@@ -62,7 +60,24 @@ async fn open(
                 "gitterm_tools": true,
             })
             .to_string(),
-        })),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn attach(
+    client: &mut GitTermAgentClient<Channel>,
+    token: &str,
+    attach: ClaudeChatAttach,
+) -> (
+    ClaudeChatOpened,
+    mpsc::UnboundedSender<ClaudeChatClientMessage>,
+    Streaming<ClaudeChatServerMessage>,
+) {
+    let (send, receive) = mpsc::unbounded_channel();
+    send.send(ClaudeChatClientMessage {
+        message: Some(Message::Attach(attach)),
     })
     .unwrap();
     let mut stream = tokio::time::timeout(
@@ -121,7 +136,10 @@ async fn create_fixture_workspace(
     let owner = fs::read_to_string(store.join(OWNER_TOKEN_FILE)).unwrap();
     let mut catalog = WorkspaceCatalogClient::new(channel);
     let snapshot = catalog
-        .snapshot(authenticate(CatalogSnapshotRequest {}, owner.trim()))
+        .snapshot(authenticate(
+            CatalogSnapshotRequest::default(),
+            owner.trim(),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -426,6 +444,22 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
         .await
         .unwrap()
         .is_empty());
+    drop((commands, stream));
+
+    // A second desktop uses its own connection and the shared host token.
+    let second_channel = Channel::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_lazy();
+    let (attached, commands, mut stream) = attach(
+        &mut GitTermAgentClient::new(second_channel),
+        &token,
+        ClaudeChatAttach {
+            chat_id: retry.chat_id.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(attached.chat_id, retry.chat_id);
     commands
         .send(ClaudeChatClientMessage {
             message: Some(Message::CommandJson(

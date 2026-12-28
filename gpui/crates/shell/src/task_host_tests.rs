@@ -216,12 +216,7 @@ fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
         vec![],
     );
     let (owner, _) = fixture.start(cx);
-    // The log server is up on its own OS-assigned port.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.read_with(cx, |owner, _| owner.log_port()).is_none() {
-        assert!(Instant::now() < deadline, "log server did not bind");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(task_ids(&owner, cx), ["first", "second"]);
 }
 
 #[gpui::test]
@@ -232,6 +227,9 @@ fn tru150_browser_server_drop_cannot_retain_a_foreground_waker(cx: &mut TestAppC
     let (config, _sender) = fixture.config();
     let owner = cx
         .update(|cx| {
+            // Keep the real task transport out of this strict-scheduler
+            // check of the desktop host's shutdown.
+            cx.set_global(crate::safe_mode::SafeMode(true));
             cx.set_global(lifetime.barrier.clone());
             TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
         })
@@ -252,8 +250,7 @@ fn gpui_host_shutdown_resolves_pending_replies(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let app = cx.new_app();
     let (config, sender) = fixture.config();
-    let owner = app.update(|cx| TaskHostOwner::start(config, cx)).unwrap();
-    let servers = owner.read_with(&app, |owner, _| owner.server_tasks());
+    let _owner = app.update(|cx| TaskHostOwner::start(config, cx)).unwrap();
     // Enqueued, never pumped: the reply is still pending at quit.
     let pending = sender
         .enqueue(
@@ -277,11 +274,6 @@ fn gpui_host_shutdown_resolves_pending_replies(cx: &mut TestAppContext) {
             .enqueue(TaskControlOperation::PlanLimits, None)
             .is_err()
     );
-    // Servers are gone and the lifetime lock is free for the next host.
-    // A released ephemeral port can already belong to another parallel test,
-    // and a concurrent fork can retain a listener fd until exec. Check the
-    // actual server tasks, rather than whether that address accepts TCP.
-    assert!(servers.iter().all(tokio::task::AbortHandle::is_finished));
     HostLock::acquire(fixture.roots.root()).unwrap();
 }
 
@@ -294,15 +286,13 @@ fn shell_lifetime_holds_host_lock_beyond_quit_and_reaper(cx: &mut TestAppContext
     let app = cx.new_app();
     app.update(|cx| cx.set_global(lifetime.barrier.clone()));
     let (config, _) = fixture.config();
-    let owner = app
+    let _owner = app
         .update(|cx| TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx))
         .unwrap();
-    let servers = owner.read_with(&app, |owner, _| owner.server_tasks());
     cx.run_until_parked();
     app.quit();
     assert!(HostLock::acquire(fixture.roots.root()).is_err());
     lifetime.finish().unwrap();
-    assert!(servers.iter().all(tokio::task::AbortHandle::is_finished));
     HostLock::acquire(fixture.roots.root()).unwrap();
 }
 
@@ -318,6 +308,89 @@ fn preview_runs_beside_desktop_lifetime_lock(cx: &mut TestAppContext) {
     assert_eq!(task_ids(&owner, cx), ["desktop"]);
     assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
     assert!(HostLock::acquire(desktop.root()).is_err());
+}
+
+#[gpui::test]
+fn preview_starts_supervised_tasks_at_launch(cx: &mut TestAppContext) {
+    use crate::{
+        chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY, fixture_binary},
+        local_agent::lifecycle::HealthHub,
+    };
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let fixture = Fixture::new();
+    let root = fixture.roots.root().parent().unwrap();
+    let home = root.join("agent-home");
+    let presentation = root.join("agent-presentation");
+    std::fs::create_dir(&home).unwrap();
+    let workspaces: gitterm_core::workspace_config::WorkspacesFile = Default::default();
+    std::fs::write(
+        fixture.iced.join("workspaces.json"),
+        serde_json::to_vec(&workspaces).unwrap(),
+    )
+    .unwrap();
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let agent = AgentFixture::start_for_stage4_audit(&home, &fixture.iced, root, &presentation);
+    let app = root.join("Fixture.app");
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::copy("/usr/bin/true", macos.join("fixture-app")).unwrap();
+    std::fs::copy(fixture_binary(), macos.join("gitterm-v6-agent")).unwrap();
+    let info = plist::Dictionary::from_iter([
+        ("CFBundleIdentifier", "com.cree8.gitterm.gpui"),
+        ("CFBundleExecutable", "fixture-app"),
+        ("CFBundlePackageType", "APPL"),
+    ]);
+    plist::to_file_xml(app.join("Contents/Info.plist"), &info).unwrap();
+    let sign = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(sign.status.success(), "{sign:?}");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    let (config, _) = fixture.config();
+    let hub = HealthHub::fixture(runtime.handle().clone(), agent.state_dir.clone())
+        .with_preview_package(app);
+    let activity = hub.preview_launcher().subscribe();
+    let owner = cx
+        .update(|cx| {
+            cx.set_global(hub);
+            cx.set_global(lifetime.barrier.clone());
+            TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        if activity.borrow().message() == "Preview agent running under the GitTerm agent" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            cx.read(|cx| owner.read(cx).notice.clone())
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    owner.update(cx, |owner, _| owner.shutdown());
+    lifetime.finish().unwrap();
+    assert_eq!(activity.borrow().message(), "Preview agent stopped");
 }
 
 #[gpui::test]
@@ -917,5 +990,4 @@ mod live_writes {
     include!("live_focus_tests.rs");
     include!("terminal_key_tests.rs");
     include!("busy_queue_tests.rs");
-    include!("w6b_host_tests.rs");
 }

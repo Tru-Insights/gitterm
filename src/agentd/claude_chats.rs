@@ -33,7 +33,10 @@ impl ChatProcess for ClaudeSession {
         }
     }
 }
-pub struct ClaudeChatRegistry(Arc<Registry>);
+pub struct ClaudeChatRegistry(
+    Arc<Registry>,
+    #[cfg(target_os = "macos")] Option<Arc<super::codex_runs::CodexRuns>>,
+);
 impl std::ops::Deref for ClaudeChatRegistry {
     type Target = Arc<Registry>;
     fn deref(&self) -> &Self::Target {
@@ -42,6 +45,9 @@ impl std::ops::Deref for ClaudeChatRegistry {
 }
 impl ClaudeChatRegistry {
     pub fn new(limits: ChatLimits) -> Arc<Self> {
+        #[cfg(target_os = "macos")]
+        return Self::with_codex_runs(limits, crate::harness::claude::resolve_claude_program);
+        #[cfg(not(target_os = "macos"))]
         Self::with_parts(
             limits,
             Arc::new(|config| {
@@ -51,8 +57,41 @@ impl ClaudeChatRegistry {
             Arc::new(std::time::SystemTime::now),
         )
     }
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_codex_runs(
+        limits: ChatLimits,
+        resolve: impl Fn() -> Result<std::path::PathBuf, String> + Clone + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let runs = Arc::new(super::codex_runs::CodexRuns::default());
+        let watchers = runs.clone();
+        let spawner: ChatSpawner = Arc::new(move |config| {
+            let (session, events) = watchers.spawn(config, resolve.clone());
+            (Box::new(session) as Box<dyn ChatProcess>, events)
+        });
+        Arc::new(Self(
+            Registry::with_parts(limits, spawner, Arc::new(std::time::SystemTime::now)),
+            Some(runs),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn watch_codex_sessions(&self, home: &std::path::Path) {
+        if let Some(runs) = &self.1 {
+            runs.use_session_watch(home);
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn codex_scans(&self) -> u64 {
+        self.1.as_ref().unwrap().scans()
+    }
+
     pub fn with_parts(limits: ChatLimits, spawner: ChatSpawner, clock: ChatClock) -> Arc<Self> {
-        Arc::new(Self(Registry::with_parts(limits, spawner, clock)))
+        Arc::new(Self(
+            Registry::with_parts(limits, spawner, clock),
+            #[cfg(target_os = "macos")]
+            None,
+        ))
     }
 }
 

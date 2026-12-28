@@ -14,6 +14,8 @@ pub const AGENT_TOKEN_SERVICE: &str = "gitterm-v6-agent";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub phone_allow_auto_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

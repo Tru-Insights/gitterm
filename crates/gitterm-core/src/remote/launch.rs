@@ -156,7 +156,7 @@ pub fn remote_session_attach_command(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentSessionLaunch {
     pub kind: String,
     pub cwd: String,
@@ -166,8 +166,11 @@ pub struct AgentSessionLaunch {
     pub rows: u16,
     pub adopt_codex_session_id: Option<String>,
     pub local_browser: bool,
+    pub ensure_workspace_docs: bool,
+    pub preparation: Option<super::protocol::v6::TerminalPreparation>,
 }
 
+pub const TERMINAL_PREPARATION_CAPABILITY: &str = "terminal_preparation_v1";
 pub const MANAGED_TERMINAL_CAPABILITY: &str = "managed_terminal_uid";
 pub const ADOPT_CODEX_CAPABILITY: &str = "adopt_saved_codex";
 pub const ICED_RUNNING_NOTICE: &str = "Close the old GitTerm (Iced) to continue this chat here";
@@ -233,44 +236,14 @@ pub fn agent_session_launch(
         rows: 32,
         adopt_codex_session_id: None,
         local_browser: false,
+        ensure_workspace_docs: false,
+        preparation: remote_browser_dir.filter(|dir| *dir != root).map(|_| {
+            super::protocol::v6::TerminalPreparation {
+                fallback_cwd: Some(root.to_owned()),
+                shell: None,
+            }
+        }),
     }
-}
-
-/// Iced separates the local PTY launch directory from its tracked display cwd.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalPaths {
-    pub cwd: PathBuf,
-    pub current_dir: PathBuf,
-}
-
-pub fn restored_terminal_paths(
-    remote_agent: bool,
-    tab: &crate::workspace_config::WorkspaceTabConfig,
-    home: Option<PathBuf>,
-) -> TerminalPaths {
-    let tab_dir = PathBuf::from(&tab.dir);
-    if remote_agent {
-        return TerminalPaths {
-            cwd: home.unwrap_or_else(|| PathBuf::from(".")),
-            current_dir: tab_dir,
-        };
-    }
-    let cwd = tab
-        .repo_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| {
-            git2::Repository::discover(&tab_dir)
-                .ok()
-                .and_then(|repo| repo.workdir().map(PathBuf::from))
-        })
-        .unwrap_or_else(|| tab_dir.clone());
-    let current_dir = if tab_dir.is_dir() {
-        tab_dir
-    } else {
-        cwd.clone()
-    };
-    TerminalPaths { cwd, current_dir }
 }
 
 pub fn tab_title(session: &RemoteSessionDefinition, startup_command: Option<&str>) -> String {
@@ -405,6 +378,8 @@ mod tests {
                 rows: 32,
                 adopt_codex_session_id: None,
                 local_browser: false,
+                ensure_workspace_docs: false,
+                preparation: None,
             }
         );
         let claude = agent_session_launch(
@@ -451,56 +426,12 @@ mod tests {
             PathBuf::from("/local/home")
         );
         assert_eq!(
+            attach_cwd(true, Path::new("/remote/root"), None),
+            PathBuf::from(".")
+        );
+        assert_eq!(
             attach_cwd(false, Path::new("/local/project"), None),
             PathBuf::from("/local/project")
-        );
-    }
-
-    #[test]
-    fn golive19_restore_paths_keep_iced_launch_and_display_directories() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let repo = root.join("placeholder repo");
-        git2::Repository::init(&repo).unwrap();
-        let nested = repo.join("nested folder");
-        std::fs::create_dir(&nested).unwrap();
-        let mut tab: crate::workspace_config::WorkspaceTabConfig =
-            serde_json::from_value(serde_json::json!({"dir":nested})).unwrap();
-        assert_eq!(
-            restored_terminal_paths(false, &tab, None),
-            TerminalPaths {
-                cwd: repo.clone(),
-                current_dir: nested.clone()
-            }
-        );
-        let explicit = root.join("explicit cwd");
-        std::fs::create_dir(&explicit).unwrap();
-        tab.repo_dir = Some(explicit.to_string_lossy().into_owned());
-        assert_eq!(
-            restored_terminal_paths(false, &tab, None),
-            TerminalPaths {
-                cwd: explicit.clone(),
-                current_dir: nested
-            }
-        );
-        tab.dir = "/srv/remote-only path".into();
-        assert_eq!(
-            restored_terminal_paths(false, &tab, None),
-            TerminalPaths {
-                cwd: explicit.clone(),
-                current_dir: explicit
-            }
-        );
-        assert_eq!(
-            restored_terminal_paths(true, &tab, Some(root.clone())),
-            TerminalPaths {
-                cwd: root,
-                current_dir: "/srv/remote-only path".into()
-            }
-        );
-        assert_eq!(
-            restored_terminal_paths(true, &tab, None).cwd,
-            PathBuf::from(".")
         );
     }
 

@@ -11,7 +11,6 @@ pub(crate) use acp::host_attention as acp_host_attention;
 pub(crate) use acp::live_acp_catalog;
 mod checkout;
 mod controls;
-mod external;
 #[cfg(test)]
 mod fence;
 #[cfg(test)]
@@ -21,7 +20,7 @@ mod managed;
 mod navigation;
 pub(crate) mod policy;
 #[cfg(unix)]
-mod preview_agent;
+pub(crate) mod preview_agent;
 mod provider;
 pub(crate) mod remote;
 pub(crate) mod resume;
@@ -531,6 +530,8 @@ pub(crate) struct ChatPane {
     discarding_unconfirmed_launch: bool,
     #[cfg(unix)]
     preview_start: Option<gpui::Task<()>>,
+    #[cfg(unix)]
+    preview_root: Option<Arc<gitterm_core::preview::Preview>>,
     durable_open_save: Option<gpui::Task<()>>,
     guidelines_status: Option<std::sync::mpsc::Receiver<bool>>,
     live_claim: Option<Arc<provider::ConversationClaim>>,
@@ -546,6 +547,10 @@ pub(crate) struct ChatPane {
     _history_load: Option<gpui::Task<()>>,
     saved: SavedChat,
     acp_visible: tokio::sync::watch::Sender<bool>,
+    external_runs_visible: bool,
+    pending_external_runs:
+        std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
+    hidden_external_runs_exit: Option<i64>,
     #[cfg(test)]
     acp_attention_owner: Option<gpui::EntityId>,
     acp_read_only: Option<String>,
@@ -560,7 +565,6 @@ pub(crate) struct ChatPane {
     /// The cards' ids and states when the checkout's HEAD was last read.
     head_read_for: Vec<(String, String)>,
     _head_load: Option<gpui::Task<()>>,
-    _external_watch: Option<gpui::Task<()>>,
     _release: gpui::Subscription,
     _roster_subscription: gpui::Subscription,
     _delegation_subscription: gpui::Subscription,
@@ -581,7 +585,40 @@ impl ChatPane {
         });
     }
 
-    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_chat_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.is_live_acp() {
+            self.set_acp_visible(visible);
+        }
+        if self.external_runs_visible == visible {
+            return;
+        }
+        self.external_runs_visible = visible;
+        let runs = visible.then(|| {
+            let mut runs: Vec<_> = std::mem::take(&mut self.pending_external_runs)
+                .into_values()
+                .collect();
+            runs.sort_by(|a, b| (a.started_at_ms, &a.key).cmp(&(b.started_at_ms, &b.key)));
+            (self.hidden_external_runs_exit.take(), runs)
+        });
+        self.view.update(cx, |view, cx| {
+            view.set_external_runs_visible(visible, cx);
+            if let Some((exit, runs)) = runs {
+                if let Some(at_ms) = exit {
+                    view.finish_external_runs(at_ms, cx);
+                }
+                view.set_external_runs(runs, cx);
+            }
+        });
+    }
+
+    pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if self.controller.runtime.is_none()
+            && self.preview_start.is_none()
+            && let Some(preview) = self.preview_root.clone()
+        {
+            self.connect_preview_agent(preview, cx);
+        }
         self.view
             .update(cx, |view, cx| view.focus_composer(window, cx));
     }
@@ -768,6 +805,8 @@ impl ChatPane {
             discarding_unconfirmed_launch: false,
             #[cfg(unix)]
             preview_start: None,
+            #[cfg(unix)]
+            preview_root: None,
             durable_open_save: None,
             #[cfg(test)]
             notification_attention: Default::default(),
@@ -785,6 +824,9 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            external_runs_visible: false,
+            pending_external_runs: Default::default(),
+            hidden_external_runs_exit: None,
             #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
@@ -796,7 +838,6 @@ impl ChatPane {
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
-            _external_watch: None,
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
@@ -823,6 +864,7 @@ impl ChatPane {
     ) {
         #[cfg(unix)]
         {
+            self.preview_root = Some(preview.clone());
             let root = preview.root().to_path_buf();
             let cwd = self.saved.cwd.clone();
             let uid = self.controller.target.session_uid.clone();
@@ -830,6 +872,7 @@ impl ChatPane {
                 view.set_read_only(Some("Starting Claude Preview agent".into()), cx);
             });
             let launch = cx.background_executor().spawn(preview_agent::launch(
+                crate::preview_launch::Launcher::current(cx),
                 root,
                 cwd,
                 uid,
@@ -843,9 +886,24 @@ impl ChatPane {
                         return;
                     }
                     match result {
-                        Ok((runtime, events)) => {
+                        Ok((mut runtime, events)) => {
+                            let ended = runtime._preview_agent.as_mut().and_then(|agent| agent.ended.take());
                             pane.controller.remote = true;
                             pane.attach_runtime(runtime, events, cx);
+                            let source = pane.controller.source.clone();
+                            if let Some(ended) = ended {
+                                cx.spawn(async move |pane, cx| {
+                                    let _ = ended.await;
+                                    let _ = pane.update(cx, |pane, cx| {
+                                        if pane.controller.source == source && pane.controller.runtime.is_some() {
+                                            pane.shutdown_runtime(cx);
+                                            pane.view.update(cx, |view, cx| {
+                                                view.set_read_only(Some("Claude Preview agent stopped. Reopen this chat to start it again.".into()), cx);
+                                            });
+                                        }
+                                    });
+                                }).detach();
+                            }
                         }
                         Err(error) => pane.view.update(cx, |view, cx| {
                             view.set_status_error(
@@ -906,52 +964,116 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Subscription {
-        let config = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .map(|source| source.config.clone());
         cx.subscribe_in(
             view,
             window,
             move |pane, view, outcome: &gitterm_gpui_chat::review::ReviewOutcome, window, cx| {
-                use gitterm_gpui_chat::review::{ReviewContext, ReviewOutcome};
+                use gitterm_gpui_chat::review::ReviewOutcome;
                 match outcome {
                     ReviewOutcome::Submit { kind, scope, note } => {
                         pane.submit_review(*kind, scope.clone(), note.clone(), view, window, cx);
                     }
                     ReviewOutcome::ContextRequested => {
-                        let cwd = pane.saved.cwd.clone();
-                        let config = config.clone();
-                        let load = cx.background_executor().spawn(async move {
-                            let context = gitterm_core::review_request::review_context(&cwd, None);
-                            ReviewContext {
-                                base: context.base,
-                                base_source: context.base_source,
-                                ahead: context.ahead,
-                                head: context.head,
-                                dirty: context.dirty,
-                                error: context.error,
-                                config: config
-                                    .map(|config| {
-                                        crate::workspace_config::load_iced_settings_from(&config)
-                                            .review
-                                    })
-                                    .unwrap_or_default(),
-                            }
-                        });
-                        let view = view.downgrade();
-                        // Reopening replaces the task, so an earlier context
-                        // cannot reset a newer opening's draft.
-                        pane._review_context_load =
-                            Some(cx.spawn_in(window, async move |_, cx| {
-                                let context = load.await;
-                                let _ = view.update_in(cx, |view, window, cx| {
-                                    view.set_review_context(context, window, cx)
-                                });
-                            }));
+                        pane.request_review_context(view, window, cx);
                     }
                 }
             },
         )
+    }
+
+    fn request_review_context(
+        &mut self,
+        view: &Entity<ChatView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::remote::{protocol::v6::RepoReviewContextRequest, repo};
+        use gitterm_gpui_chat::review::ReviewContext;
+
+        let checkout = self.saved.cwd.clone();
+        let tab = self.tab_context;
+        let config = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .map(|live| live.settings().review.clone());
+        let preview_source = if config.is_none() && !self.controller.live {
+            cx.try_global::<crate::work_sidebar::IcedWorkSource>()
+                .map(|source| source.config.clone())
+        } else {
+            None
+        };
+        let launch = (|| {
+            let (workspace, _) = tab.ok_or("Review context needs an admitted workspace")?;
+            let owner = cx
+                .try_global::<crate::work_sidebar::IcedWorkSource>()
+                .and_then(|work| work.owner.upgrade())
+                .ok_or("Review context needs the owning agent")?;
+            let owner = owner.read(cx);
+            let executor = owner.repo_executor().ok_or("Review agent is unavailable")?;
+            let scope = owner.repo_scope(workspace, cx)?;
+            Ok::<_, String>((executor, scope))
+        })();
+        let view = view.downgrade();
+        // Reopening replaces the waiting task before the new response is applied.
+        self._review_context_load = Some(cx.spawn_in(window, async move |pane, cx| {
+            let result = match launch {
+                Ok((executor, scope)) => {
+                    let path = checkout.to_string_lossy().into_owned();
+                    executor
+                        .spawn(async move {
+                            let mut client = scope.client().await.map_err(repo::message)?;
+                            let mut request = scope
+                                .request(RepoReviewContextRequest {
+                                    workspace_uid: scope.workspace_uid.clone(),
+                                    checkout: path,
+                                })
+                                .map_err(repo::message)?;
+                            request.set_timeout(std::time::Duration::from_secs(10));
+                            let response = client
+                                .review_context(request)
+                                .await
+                                .map_err(repo::message)?;
+                            Ok(response.into_inner())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
+                }
+                Err(error) => Err(error),
+            };
+            let config = match (config, preview_source) {
+                (Some(config), _) => config,
+                (None, Some(source)) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::workspace_config::load_iced_settings_from(&source).review
+                        })
+                        .await
+                }
+                (None, None) => Default::default(),
+            };
+            let context = match result {
+                Ok(row) => ReviewContext {
+                    base: row.base,
+                    base_source: row.base_source,
+                    ahead: row.ahead,
+                    head: row.head,
+                    dirty: row.dirty,
+                    error: row.error,
+                    config,
+                },
+                Err(error) => ReviewContext {
+                    error: Some(error),
+                    config,
+                    ..Default::default()
+                },
+            };
+            let _ = pane.update_in(cx, |pane, window, cx| {
+                if pane.saved.cwd == checkout && pane.tab_context == tab {
+                    let _ =
+                        view.update(cx, |view, cx| view.set_review_context(context, window, cx));
+                }
+            });
+        }));
     }
     fn intent_callback(weak: gpui::WeakEntity<Self>) -> gitterm_gpui_chat::IntentCallback {
         Rc::new(move |intent, cx| {
@@ -1058,21 +1180,36 @@ impl ChatPane {
                 };
                 let view = self.view.clone();
                 let status = error.clone();
-                let missing_cwd = self.remote.is_none()
-                    && self.saved.session_id.is_some()
-                    && !self.saved.cwd.is_dir();
-                if missing_cwd {
-                    self.resume_error = Some(error.clone());
-                    cx.notify();
-                }
-                cx.defer(move |cx| {
-                    view.update(cx, |view, cx| {
-                        if missing_cwd {
-                            view.set_read_only(Some(status.clone()), cx);
+                cx.defer(move |cx| view.update(cx, |view, cx| view.set_status_error(status, cx)));
+                if self.remote.is_none()
+                    && let Some(session_id) = self.saved.session_id.clone()
+                    && let Ok(query) = crate::content::client::FolderQuery::for_app(cx)
+                {
+                    let cwd = self.saved.cwd.clone();
+                    let error = error.clone();
+                    cx.spawn(async move |chat, cx| {
+                        let missing = query
+                            .read(vec![cwd.clone()], None)
+                            .await
+                            .ok()
+                            .and_then(|mut rows| rows.remove(&cwd))
+                            .is_some_and(|fact| fact.is_directory == Some(false));
+                        if missing {
+                            _ = chat.update(cx, |chat, cx| {
+                                if chat.saved.cwd == cwd
+                                    && chat.saved.session_id.as_ref() == Some(&session_id)
+                                    && chat.controller.runtime.is_none()
+                                {
+                                    chat.resume_error = Some(error.clone());
+                                    chat.view
+                                        .update(cx, |view, cx| view.set_read_only(Some(error), cx));
+                                    cx.notify();
+                                }
+                            });
                         }
-                        view.set_status_error(status, cx)
                     })
-                });
+                    .detach();
+                }
                 return Receipt::rejected(error);
             }
         }
@@ -1175,6 +1312,8 @@ impl ChatPane {
             discarding_unconfirmed_launch: false,
             #[cfg(unix)]
             preview_start: None,
+            #[cfg(unix)]
+            preview_root: None,
             durable_open_save: None,
             #[cfg(test)]
             notification_attention: Default::default(),
@@ -1192,6 +1331,9 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            external_runs_visible: false,
+            pending_external_runs: Default::default(),
+            hidden_external_runs_exit: None,
             #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
@@ -1203,7 +1345,6 @@ impl ChatPane {
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
-            _external_watch: None,
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
@@ -1706,6 +1847,16 @@ impl ChatPane {
         {
             return;
         }
+        if let RuntimeEvent::Harness(HarnessEvent::ExternalRuns(runs)) = event {
+            if self.external_runs_visible {
+                self.view
+                    .update(cx, |view, cx| view.set_external_runs(runs, cx));
+            } else {
+                self.pending_external_runs
+                    .extend(runs.into_iter().map(|run| (run.key.clone(), run)));
+            }
+            return;
+        }
         if let RuntimeEvent::Harness(HarnessEvent::CheckoutContext(context)) = event {
             if self.checkout_context.as_ref() != Some(&context) {
                 self.checkout_context = Some(context);
@@ -1871,6 +2022,16 @@ impl ChatPane {
             cx.emit(TurnEnded);
         }
         if exited {
+            let at_ms = chrono::Utc::now().timestamp_millis();
+            if self.external_runs_visible {
+                self.view
+                    .update(cx, |view, cx| view.finish_external_runs(at_ms, cx));
+            } else {
+                self.hidden_external_runs_exit.get_or_insert(at_ms);
+                for run in self.pending_external_runs.values_mut() {
+                    run.finish(at_ms);
+                }
+            }
             if std::mem::take(&mut self.discarding_unconfirmed_launch) {
                 self.resume_error = None;
                 self.rejected_agent_open = false;
@@ -1953,7 +2114,6 @@ impl ChatPane {
         #[cfg(not(unix))]
         let waiting_for_preview = false;
         self.controller.runtime = Some(runtime);
-        self.watch_external_runs(cx);
         self.controller.just_spawned = self.controller.live;
         if self.controller.remote
             || (self.controller.live
@@ -2230,12 +2390,18 @@ impl From<Session> for OwnedRuntime {
 pub(crate) struct RuntimeShutdown {
     sender: std::sync::mpsc::Sender<ShutdownCommand>,
     maintenance: gitterm_core::shutdown::Operations,
+    maintenance_cancel: tokio::sync::watch::Sender<bool>,
+    snapshot_actions:
+        Arc<std::sync::Mutex<Vec<gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction>>>,
 }
 type ShutdownJob = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
-type SnapshotJob = Box<
-    dyn FnOnce(gitterm_core::turn_snapshots::MaintenanceControl) -> std::result::Result<(), String>
-        + Send,
->;
+struct SnapshotControl {
+    closed: tokio::sync::watch::Receiver<bool>,
+    #[cfg(test)]
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+type SnapshotJob = Box<dyn FnOnce(SnapshotControl) -> std::result::Result<(), String> + Send>;
+
 enum ShutdownCommand {
     SnapshotMaintenance(SnapshotJob),
     Session(OwnedRuntime),
@@ -2263,6 +2429,7 @@ impl RuntimeShutdown {
         let (sender, receiver) = std::sync::mpsc::channel();
         let maintenance = gitterm_core::shutdown::Operations::default();
         let periodic = maintenance.clone();
+        let (maintenance_cancel, maintenance_closed) = tokio::sync::watch::channel(false);
         let started = start(Box::new(move || {
             let executor = match tokio::runtime::Builder::new_current_thread().build() {
                 Ok(executor) => executor,
@@ -2278,8 +2445,11 @@ impl RuntimeShutdown {
                         if periodic.started() {
                             continue;
                         }
+                        #[cfg(test)]
                         let cancelled = periodic.clone();
-                        let control = gitterm_core::turn_snapshots::MaintenanceControl {
+                        let control = SnapshotControl {
+                            closed: maintenance_closed.clone(),
+                            #[cfg(test)]
                             cancelled: Arc::new(move || cancelled.started()),
                         };
                         let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -2360,9 +2530,12 @@ impl RuntimeShutdown {
         Arc::new(Self {
             sender,
             maintenance,
+            maintenance_cancel,
+            snapshot_actions: Default::default(),
         })
     }
     pub(crate) fn begin_quit(&self) {
+        self.maintenance_cancel.send_replace(true);
         self.maintenance.begin(crate::lifetime::DRAIN_TIMEOUT);
     }
     fn enqueue(&self, mut session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
@@ -2413,9 +2586,7 @@ impl Drop for RuntimeShutdown {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_live_acp() {
-            self.set_acp_visible(true);
-        }
+        self.set_chat_visible(true, cx);
         if self.is_live_acp() && self.history_loading && self.controller.runtime.is_none() {
             let pane = cx.entity().downgrade();
             cx.defer(move |cx| {

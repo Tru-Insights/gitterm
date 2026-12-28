@@ -50,6 +50,14 @@ impl ProbeSpec {
     /// Descriptive only. No production API spawns this command. The executable
     /// must be explicit; it is never located via the inherited PATH.
     pub fn claude_status(preview: &Preview, executable: &Path) -> io::Result<Self> {
+        Self::claude_status_with_path(preview, executable, "/usr/bin:/bin".into())
+    }
+
+    pub fn claude_status_with_path(
+        preview: &Preview,
+        executable: &Path,
+        search_path: OsString,
+    ) -> io::Result<Self> {
         if !executable.is_absolute()
             || executable
                 .components()
@@ -76,7 +84,7 @@ impl ProbeSpec {
             ("TMPDIR".into(), temp.clone().into_os_string()),
             ("TMP".into(), temp.clone().into_os_string()),
             ("TEMP".into(), temp.into_os_string()),
-            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PATH".into(), search_path),
             (
                 "CLAUDE_CONFIG_DIR".into(),
                 roots.provider.clone().into_os_string(),

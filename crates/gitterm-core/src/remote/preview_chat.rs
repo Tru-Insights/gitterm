@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
+pub const PREVIEW_AGENT_CAPABILITY: &str = "preview_agent_v1";
+
 pub const MAX_BOOTSTRAP_LINE: usize = 8_192;
 
 #[derive(Deserialize, Serialize)]

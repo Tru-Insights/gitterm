@@ -32,6 +32,25 @@ const L: &[&str] = &["plan-limits.json"];
 const GROUP: &str = "rfl";
 const MEMBERS: [(&str, &[&str]); 3] = [("r", R), ("f", F), ("l", L)];
 
+pub(super) fn check_update_stores(root: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    for name in MEMBERS.into_iter().flat_map(|(_, files)| files) {
+        let path = root.join(name);
+        if *name == "pr-deliveries.json" {
+            state_handoff::read_optional::<Vec<Value>>(&path)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        } else if name.ends_with(".json") {
+            state_handoff::read_optional::<serde_json::Map<String, Value>>(&path)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        } else if path.try_exists()? {
+            std::fs::read_dir(&path)
+                .with_context(|| format!("open moved store {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Stamp {
     identity: (u64, u64),

@@ -124,7 +124,6 @@ fn fixture_at(owned: bool, first_branch: &str, workspace: u64) -> WorkSidebar {
         },
         tasks: vec![],
         focus: Focus::Latest,
-        documents: None,
     }));
     let effects = state.reduce(Intent::Open {
         workspace,
@@ -169,7 +168,7 @@ fn fixture_at(owned: bool, first_branch: &str, workspace: u64) -> WorkSidebar {
         now,
         visible: true,
     });
-    WorkSidebar::new(
+    let mut sidebar = WorkSidebar::new(
         WorkspaceFacts {
             id: workspace,
             name: "Parity".into(),
@@ -197,11 +196,12 @@ fn fixture_at(owned: bool, first_branch: &str, workspace: u64) -> WorkSidebar {
                 vec![]
             },
             chat_owners: HashMap::new(),
-            running_by_repo: HashMap::from([("/repos/api".into(), 2)]),
             selected_checkout: None,
         },
         Rc::new(RefCell::new(state)),
-    )
+    );
+    sidebar.documents_running.insert("/repos/api".into(), 2);
+    sidebar
 }
 
 fn control(sidebar: &WorkSidebar, row_label: &str, control_label: &str) -> Action {
@@ -439,52 +439,32 @@ fn w27_document_copies_suffix_tracks_fold_without_opening_a_document(
     cx: &mut gpui::TestAppContext,
 ) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    use gitterm_core::work::documents::{
-        CopySource, Document, DocumentCopy, ScanRequest, ScanResult,
-    };
+    use gitterm_core::work::documents::{CopySource, Document, DocumentCopy, ScanResult};
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let root = tempfile::tempdir().unwrap();
-    let fixture = fixture(false);
-    {
-        let mut state = fixture.state.borrow_mut();
-        state.reduce(Intent::SetInputs(Inputs {
-            workspace: 7,
-            source: Source::Folder("/work".into()),
-            tasks: vec![],
-            focus: Focus::Latest,
-            documents: Some(ScanRequest::default()),
-        }));
-        let stamp = state
-            .reduce(Intent::ScanDocuments(7))
-            .into_iter()
-            .find_map(|e| match e {
-                Effect::ScanDocuments { stamp, .. } => Some(stamp),
-                _ => None,
-            })
-            .unwrap();
-        state.reduce(Intent::DocumentsFinished {
-            stamp,
-            result: Ok(ScanResult {
-                documents: vec![Document {
-                    key: "doc".into(),
-                    title: "Decision".into(),
-                    rel: "docs/DECISIONS.md".into(),
-                    differ: true,
-                    copies: ["new.md", "old.md"]
-                        .into_iter()
-                        .map(|name| DocumentCopy {
-                            path: root.path().join(name),
-                            source: CopySource::WorkDocs,
-                            modified: SystemTime::now(),
-                        })
-                        .collect(),
-                }],
-                truncated: false,
-            }),
-            now: Instant::now(),
-        });
-    }
+    let mut fixture = fixture(false);
+    fixture.apply_work(crate::work_client::Update::Documents(
+        Some(ScanResult {
+            documents: vec![Document {
+                key: "doc".into(),
+                title: "Decision".into(),
+                rel: "docs/DECISIONS.md".into(),
+                differ: true,
+                copies: ["new.md", "old.md"]
+                    .into_iter()
+                    .map(|name| DocumentCopy {
+                        path: root.path().join(name),
+                        source: CopySource::WorkDocs,
+                        modified: SystemTime::now(),
+                    })
+                    .collect(),
+            }],
+            truncated: false,
+        }),
+        None,
+        None,
+    ));
     let before = tree_snapshot(root.path());
     let (sidebar, cx) = cx.add_window_view(|_, _| fixture);
     let events = subscribe_outcomes(&sidebar, cx);
@@ -508,6 +488,25 @@ fn w27_document_copies_suffix_tracks_fold_without_opening_a_document(
         "folds cannot launch a process or open a document"
     );
     assert_eq!(tree_snapshot(root.path()), before);
+}
+
+#[test]
+fn work_documents_notice_is_visible_before_the_summary_loads() {
+    let mut fixture = fixture(false);
+    fixture.state = Rc::new(RefCell::new(State::default()));
+    let message = "Watch Work documents: fixture error";
+    assert!(fixture.apply_work(crate::work_client::Update::Documents(
+        None,
+        None,
+        Some(message.into()),
+    )));
+    let rows = fixture.rows();
+    let heading = rows
+        .iter()
+        .position(|row| row.label == "Documents")
+        .unwrap();
+    assert!(rows[heading].heading);
+    assert_eq!(rows[heading + 1].label, message);
 }
 
 #[gpui::test]
@@ -1710,6 +1709,46 @@ impl IcedFixture {
         )
         .unwrap()
     }
+
+    fn documents_update(&self) -> crate::work_client::Update {
+        use gitterm_core::work::documents::{CopySource, Document, DocumentCopy, ScanResult};
+
+        let home = PathBuf::from(self.workspace.home_dir());
+        let repo = CopySource::Repo {
+            repo: "api".into(),
+            worktree: None,
+        };
+        let documents = [
+            (&home, "docs/note.md", "Work note", CopySource::WorkDocs),
+            (&self.repo, ".plans/plan.md", "Repo plan", repo.clone()),
+            (&self.repo, "docs/DECISIONS.md", "Decisions", repo),
+        ]
+        .into_iter()
+        .map(|(root, rel, title, source)| {
+            let path = root.join(rel);
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            Document {
+                key: path.to_string_lossy().into_owned(),
+                title: title.into(),
+                rel: rel.into(),
+                copies: vec![DocumentCopy {
+                    path,
+                    source,
+                    modified,
+                }],
+                differ: false,
+            }
+        })
+        .collect();
+        crate::work_client::Update::Documents(
+            Some(ScanResult {
+                documents,
+                truncated: false,
+            }),
+            None,
+            None,
+        )
+    }
 }
 
 pub(super) fn tree_snapshot(
@@ -1864,6 +1903,8 @@ fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mt
     data.apply(&mut state.borrow_mut());
     let mut sidebar = WorkSidebar::new(data.facts, state);
     sidebar.tasks = data.tasks;
+    assert!(!sidebar.rows().iter().any(|r| r.label == "Documents"));
+    assert!(sidebar.apply_work(fixture.documents_update()));
     assert_eq!(
         sidebar
             .rows()
@@ -2337,7 +2378,7 @@ pub(crate) fn h8_install(sidebar: &mut WorkSidebar, data: crate::data::IcedWorkD
 }
 
 #[test]
-fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_checks() {
+fn realistic_catalog_partial_index_publishes_repos_chats_before_branch_checks() {
     use gitterm_core::{chat_facts::CheckoutTouch, tasks::*};
     let fixture = IcedFixture::new();
     let home = fixture.root.path().join("harness-home");
@@ -2480,6 +2521,8 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
                     ..Default::default()
                 },
             ));
+            assert!(!sidebar.rows().iter().any(|row| row.label == "Documents"));
+            assert!(sidebar.apply_work(fixture.documents_update()));
             let rows = sidebar.rows();
             let headings: Vec<_> = rows
                 .iter()
@@ -2633,11 +2676,16 @@ fn repo_fixture_counts_branch_only_repos_and_iced_subtitles() {
         })
         .collect();
     sidebar.workspace.auto_added.clear();
-    sidebar.workspace.running_by_repo = [
+    let running = [
         (PathBuf::from("/repos/home"), 1),
         (PathBuf::from("/repos/gitterm"), 1),
     ]
     .into();
+    assert!(sidebar.apply_work(crate::work_client::Update::Documents(
+        None,
+        Some(running),
+        None,
+    )));
     let mut pane = Pane::default();
     pane.last_full_refresh = Some(Instant::now());
     pane.summary.repos = [("gitterm", 382), ("design", 17), ("Work", 22)]
@@ -2782,6 +2830,8 @@ fn partial_index_reads_saved_codex_children_and_acknowledged_repo_joins_without_
         Some(&data),
         &facts,
         Some(&entries),
+        false,
+        None,
         |_| {},
     )
     .unwrap();

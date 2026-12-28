@@ -127,6 +127,7 @@ pub struct TerminalView {
     bell_callback: Option<BellCallback>,
 
     title_callback: Option<TitleCallback>,
+    run_url_callback: Option<TitleCallback>,
     cwd_callback: Option<CwdCallback>,
 
     clipboard_store_callback: Option<ClipboardStoreCallback>,
@@ -254,6 +255,7 @@ impl TerminalView {
             input_callback: None,
             bell_callback: None,
             title_callback: None,
+            run_url_callback: None,
             cwd_callback: None,
             clipboard_store_callback: None,
             exit_callback: None,
@@ -641,6 +643,14 @@ impl TerminalView {
         }));
     }
 
+    pub fn with_run_url_callback(
+        mut self,
+        callback: impl Fn(&mut Window, &mut Context<TerminalView>, &str) + 'static,
+    ) -> Self {
+        self.run_url_callback = Some(Box::new(callback));
+        self
+    }
+
     pub fn with_title_callback(
         mut self,
         callback: impl Fn(&mut Window, &mut Context<TerminalView>, &str) + 'static,
@@ -978,6 +988,9 @@ impl TerminalView {
     /// Deliver pending UI effects even when an embedding tab is hidden.
     pub fn process_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events = self.backend.take_events();
+        if let Some(location) = events.launch_location {
+            cx.emit(location);
+        }
         if let Some(startup) = events.restored_startup {
             cx.emit(startup);
         }
@@ -990,6 +1003,11 @@ impl TerminalView {
             && let Some(callback) = &self.cwd_callback
         {
             callback(window, cx, &cwd);
+        }
+        if let Some(url) = events.run_url
+            && let Some(callback) = &self.run_url_callback
+        {
+            callback(window, cx, &url);
         }
         if let Some(title) = events.title
             && let Some(callback) = &self.title_callback
@@ -1433,3 +1451,5 @@ mod gate;
 mod tool_gate;
 
 impl gpui::EventEmitter<gitterm_core::task_host::RestoredStartup> for TerminalView {}
+
+impl gpui::EventEmitter<crate::events::LaunchLocation> for TerminalView {}

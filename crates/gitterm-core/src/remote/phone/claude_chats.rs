@@ -179,6 +179,9 @@ impl EventBuffer {
 /// The process behind a chat. `ClaudeSession` in the agent; a fake in
 /// tests.
 pub trait ChatProcess: Send + Sync {
+    fn has_started(&self) -> bool {
+        true
+    }
     fn start(&self) {}
     fn set_launch_allowed(&self, _allowed: bool, _without_tools: bool) {}
     fn set_snapshots(&self, _snapshots: crate::harness::claude::ClaudeSnapshots) {}
@@ -268,6 +271,10 @@ struct LazyProcess {
     launch: Mutex<Option<LazyLaunch>>,
 }
 impl ChatProcess for LazyProcess {
+    fn has_started(&self) -> bool {
+        self.inner.lock().expect("lazy process poisoned").is_some()
+    }
+
     fn start(&self) {
         self.requested
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -549,7 +556,11 @@ enum TurnAdmission {
     Delivery(CommandCorrelation),
 }
 
+type ActivityObserver = Arc<dyn Fn(ChatActivity, ChatActivity) + Send + Sync>;
+
 struct ChatState {
+    activity_observer: Option<ActivityObserver>,
+    published_activity: ChatActivity,
     claude_session_id: Option<String>,
     head_seq: u64,
     checkout: Option<crate::chat::types::CheckoutContext>,
@@ -677,6 +688,25 @@ struct PlanExit {
 }
 
 impl ChatState {
+    fn publish_activity(&mut self) {
+        if let Some(observe) = &self.activity_observer {
+            let next = if self.exited {
+                ChatActivity::Idle
+            } else {
+                self.activity()
+            };
+            if next != self.published_activity {
+                observe(self.published_activity, next);
+                self.published_activity = next;
+            }
+        }
+    }
+
+    fn set_admission(&mut self, admission: Option<TurnAdmission>) {
+        self.admission = admission;
+        self.publish_activity();
+    }
+
     fn activity(&self) -> ChatActivity {
         if !self.standing.requests.is_empty() {
             ChatActivity::AwaitingInput
@@ -761,6 +791,53 @@ impl ChatState {
     }
 }
 
+type RunUpdate = Arc<HarnessEvent>;
+
+struct ExternalRuns {
+    running: HashMap<String, crate::chat::external::RunView>,
+    finished: VecDeque<crate::chat::external::RunView>,
+    updates: broadcast::Sender<RunUpdate>,
+}
+
+impl Default for ExternalRuns {
+    fn default() -> Self {
+        Self {
+            running: HashMap::new(),
+            finished: VecDeque::new(),
+            updates: broadcast::channel(64).0,
+        }
+    }
+}
+
+impl ExternalRuns {
+    fn remember(&mut self, run: &crate::chat::external::RunView) {
+        use crate::chat::external::RunState;
+        match run.state {
+            RunState::Running => {
+                self.running.insert(run.key.clone(), run.clone());
+            }
+            RunState::Finished => {
+                self.running.remove(&run.key);
+                self.finished.push_back(run.clone());
+                if self.finished.len() > 50 {
+                    self.finished.pop_front();
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Vec<crate::chat::external::RunView> {
+        let mut runs: Vec<_> = self
+            .running
+            .values()
+            .chain(&self.finished)
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| (a.started_at_ms, &a.key).cmp(&(b.started_at_ms, &b.key)));
+        runs
+    }
+}
+
 /// One agent-owned chat.
 pub struct Chat {
     chat_id: String,
@@ -779,6 +856,7 @@ pub struct Chat {
     watcher: Watcher,
     acp: bool,
     runtime_generation: Option<String>,
+    external_runs: Mutex<Option<ExternalRuns>>,
     #[cfg(feature = "acp-host")]
     journal: OnceLock<acp_journal::Journal>,
 }
@@ -807,6 +885,8 @@ impl Chat {
             created: now,
             process: Box::new(HostProcess),
             state: Mutex::new(ChatState {
+                activity_observer: None,
+                published_activity: ChatActivity::Idle,
                 claude_session_id: session_id,
                 head_seq: 0,
                 checkout: None,
@@ -834,6 +914,7 @@ impl Chat {
             watcher: Arc::default(),
             acp: false,
             runtime_generation: None,
+            external_runs: Mutex::default(),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
         })
@@ -852,6 +933,7 @@ impl Chat {
         state.standing.turn = None;
         state.standing.requests.clear();
         state.answers.clear();
+        state.publish_activity();
     }
 
     pub fn chat_id(&self) -> &str {
@@ -1106,7 +1188,7 @@ impl Chat {
                 self.chat_id
             ),
             HarnessCommand::SendUserMessage(prompt) => {
-                self.lock().admission = Some(TurnAdmission::User);
+                self.lock().set_admission(Some(TurnAdmission::User));
                 self.ingest(&HarnessEvent::UserMessageEcho {
                     id: prompt.id.clone(),
                     text: prompt.text.clone(),
@@ -1123,7 +1205,7 @@ impl Chat {
             self.process.send(command)
         };
         if result.is_err() {
-            self.lock().admission = None;
+            self.lock().set_admission(None);
         }
         result
     }
@@ -1250,7 +1332,7 @@ impl Chat {
             let correlation = CommandCorrelation(state.next_answer);
             state.next_answer += 1;
             if activity == ChatActivity::Idle {
-                state.admission = Some(TurnAdmission::Delivery(correlation));
+                state.set_admission(Some(TurnAdmission::Delivery(correlation)));
             }
             state.receipts.insert(correlation, reply);
             drop(state);
@@ -1314,7 +1396,7 @@ impl Chat {
             if matches!(outcome, DeliveryOutcome::Rejected(_))
                 && state.admission == Some(TurnAdmission::Delivery(correlation))
             {
-                state.admission = None;
+                state.set_admission(None);
             }
             let _ = reply.send(outcome);
         }
@@ -1405,6 +1487,26 @@ impl Chat {
         self.state.lock().expect("claude chat state poisoned")
     }
 
+    pub fn watch_external_runs(&self) -> (HarnessEvent, broadcast::Receiver<RunUpdate>) {
+        let mut state = self.external_runs.lock().unwrap();
+        let state = state.get_or_insert_with(ExternalRuns::default);
+        (
+            HarnessEvent::ExternalRuns(state.snapshot()),
+            state.updates.subscribe(),
+        )
+    }
+
+    fn update_external_runs(&self, runs: Vec<crate::chat::external::RunView>) {
+        let mut state = self.external_runs.lock().unwrap();
+        let state = state.get_or_insert_with(ExternalRuns::default);
+        for run in &runs {
+            state.remember(run);
+        }
+        let _ = state
+            .updates
+            .send(Arc::new(HarnessEvent::ExternalRuns(runs)));
+    }
+
     /// Number, buffer and fan out one event from the process.
     pub fn ingest(&self, event: &HarnessEvent) {
         self.ingest_with_checkout(event, None);
@@ -1473,6 +1575,7 @@ impl Chat {
                 && matches!(event, HarnessEvent::RuntimeRequest { kind: RuntimeRequestKind::Permission { tool_name, .. }, .. } if tool_name == "ExitPlanMode"),
         };
         state.track(&self.chat_id, event, &seq_event);
+        state.publish_activity();
         state
             .buffer
             .push_with_eviction(seq_event.clone(), |_evicted| {
@@ -1517,6 +1620,11 @@ impl Chat {
                 || state.standing.ready.is_some()
                 || state.claude_session_id.is_some());
         (available && !state.exited && !state.stopping).then(|| state.activity())
+    }
+
+    pub fn has_live_process(&self) -> bool {
+        let exited = self.lock().exited;
+        !exited && self.process.has_started()
     }
 
     pub fn info(&self) -> Option<ChatInfo> {
@@ -1756,6 +1864,9 @@ type Watcher = Arc<Mutex<Option<Arc<dyn ChatEventWatcher>>>>;
 
 /// Every chat the agent is running.
 pub struct ClaudeChatRegistry {
+    #[cfg(any(test, feature = "test-chat-enumeration"))]
+    enumerations: std::sync::atomic::AtomicUsize,
+    activity_observer: OnceLock<ActivityObserver>,
     chats: Mutex<HashMap<String, Arc<Chat>>>,
     transcript_paths: Mutex<HashMap<String, std::path::PathBuf>>,
     limits: ChatLimits,
@@ -1767,6 +1878,9 @@ pub struct ClaudeChatRegistry {
 impl ClaudeChatRegistry {
     pub fn with_parts(limits: ChatLimits, spawner: ChatSpawner, clock: ChatClock) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(any(test, feature = "test-chat-enumeration"))]
+            enumerations: Default::default(),
+            activity_observer: OnceLock::new(),
             chats: Mutex::new(HashMap::new()),
             transcript_paths: Default::default(),
             limits,
@@ -1774,6 +1888,20 @@ impl ClaudeChatRegistry {
             clock,
             watcher: Arc::default(),
         })
+    }
+
+    /// Install before registering any runtimes. The callback runs under the
+    /// chat state lock and must not call back into a chat or its registry.
+    pub fn observe_activity(
+        &self,
+        observe: impl Fn(ChatActivity, ChatActivity) + Send + Sync + 'static,
+    ) {
+        let chats = self.lock();
+        assert!(
+            chats.is_empty(),
+            "install chat activity observer before registering chats"
+        );
+        assert!(self.activity_observer.set(Arc::new(observe)).is_ok());
     }
 
     /// Install once before accepting phone traffic. Existing and future chats share it.
@@ -2133,6 +2261,8 @@ impl ClaudeChatRegistry {
             created: now,
             process,
             state: Mutex::new(ChatState {
+                activity_observer: self.activity_observer.get().cloned(),
+                published_activity: ChatActivity::Idle,
                 claude_session_id,
                 head_seq: 0,
                 checkout: None,
@@ -2164,6 +2294,7 @@ impl ClaudeChatRegistry {
             runtime_generation: acp_watcher
                 .is_some()
                 .then(|| uuid::Uuid::new_v4().to_string()),
+            external_runs: Mutex::default(),
             watcher: acp_watcher.unwrap_or_else(|| self.watcher.clone()),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
@@ -2252,6 +2383,9 @@ impl ClaudeChatRegistry {
     }
 
     fn list_chats(&self, include_acp: bool) -> Vec<ChatInfo> {
+        #[cfg(any(test, feature = "test-chat-enumeration"))]
+        self.enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chats: Vec<Arc<Chat>> = self.lock().values().cloned().collect();
         let mut infos: Vec<ChatInfo> = chats
             .iter()
@@ -2264,6 +2398,11 @@ impl ClaudeChatRegistry {
                 .then_with(|| a.chat_id.cmp(&b.chat_id))
         });
         infos
+    }
+
+    #[cfg(any(test, feature = "test-chat-enumeration"))]
+    pub fn enumeration_count(&self) -> usize {
+        self.enumerations.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Ask every chat that has been idle with nobody attached for the idle
@@ -2354,6 +2493,12 @@ async fn pump(
     let mut identity_failed = false;
     while let Some(event) = events.recv().await {
         let event = match event {
+            RuntimeEvent::Harness(HarnessEvent::ExternalRuns(runs)) => {
+                if !identity_failed {
+                    chat.update_external_runs(runs);
+                }
+                continue;
+            }
             RuntimeEvent::Harness(event) => event,
             RuntimeEvent::CommandOutcome {
                 correlation,
@@ -2500,6 +2645,39 @@ pub(super) fn test_event_channel() -> (TestEvents, mpsc::UnboundedReceiver<Runti
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn external_run_snapshot_orders_starts_and_keeps_the_last_fifty_finished() {
+        use crate::chat::external::{RunState, RunView};
+
+        let run = |i| -> RunView {
+            serde_json::from_value(serde_json::json!({
+                "key": format!("fixture-{i}"), "pid": i, "started_at_ms": i,
+                "state": "running", "add_dirs": [], "subagents": []
+            }))
+            .unwrap()
+        };
+        let chat = Chat::external("fixture".into(), "/fixture/repo".into(), None);
+        chat.update_external_runs(vec![run(60), run(0)]);
+        for i in (1..=55).rev() {
+            let mut run = run(i);
+            run.finish(120 - i64::from(i));
+            chat.update_external_runs(vec![run]);
+        }
+        let (HarnessEvent::ExternalRuns(runs), _) = chat.watch_external_runs() else {
+            panic!("expected a run snapshot");
+        };
+        assert_eq!(
+            runs.iter().map(|run| run.started_at_ms).collect::<Vec<_>>(),
+            (0..=50).chain([60]).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|run| run.state == RunState::Finished)
+                .count(),
+            50
+        );
+    }
 
     #[test]
     fn replacing_history_keeps_process_settings_but_clears_turn_authority() {

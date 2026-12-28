@@ -32,6 +32,7 @@ impl Launchctl for SystemLaunchctl {
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 pub(super) fn run(
     launchctl: &dyn Launchctl,
     #[cfg(target_os = "macos")] probe: impl FnOnce() -> std::result::Result<(), String>,
@@ -53,12 +54,72 @@ pub(super) fn run(
     Ok(())
 }
 
-fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+fn install_with_package(
+    home: &Path,
+    binary: Vec<u8>,
+    uid: u32,
+    launchctl: &dyn Launchctl,
+    package: Option<&Path>,
+    job_loaded: impl FnOnce(&str) -> Result<bool>,
+) -> Result<()> {
     if !home.is_absolute() {
         return Err("agent install requires an absolute HOME".into());
     }
     let root = home.join(".config/gitterm-v6-agent");
     let executable = home.join(".local/bin/gitterm-v6-agent");
+    let plist_path = home
+        .join("Library/LaunchAgents")
+        .join(format!("{AGENT_SERVICE_LABEL}.plist"));
+    write_install_settings(home, package)?;
+    fs::create_dir_all(executable.parent().ok_or("missing binary parent")?)?;
+    fs::create_dir_all(plist_path.parent().ok_or("missing plist parent")?)?;
+    let bytes = launchd_plist(home, &root)?;
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
+    // A loaded job retains its old ProgramArguments until it is booted out.
+    if job_loaded(&service)? {
+        require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
+        // bootout returns before launchd has removed the job; bootstrapping
+        // straight away fails with "Bootstrap failed: 5: Input/output error"
+        // and leaves the agent unloaded.
+        let mut waits = 0;
+        while launchctl.run(&["print", &service])? {
+            waits += 1;
+            if waits > 100 {
+                return Err(format!("launchctl bootout: {service} still loaded after 10s").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    atomic_write(&executable, &binary, 0o755)?;
+    #[cfg(test)]
+    tests::install_checkpoint(tests::InstallPoint::Executable);
+    atomic_write(&plist_path, &bytes, 0o600)?;
+    #[cfg(test)]
+    tests::install_checkpoint(tests::InstallPoint::Plist);
+    let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
+    let mut attempt = 1;
+    loop {
+        match launchctl
+            .run(&["bootstrap", &domain, plist_arg])
+            .and_then(|ok| require_success(ok, "bootstrap"))
+        {
+            Ok(()) => {
+                #[cfg(test)]
+                tests::install_checkpoint(tests::InstallPoint::Bootstrap);
+                return Ok(());
+            }
+            Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+pub(super) fn write_install_settings(home: &Path, package: Option<&Path>) -> Result<()> {
+    let root = home.join(".config/gitterm-v6-agent");
     let plist_path = home
         .join("Library/LaunchAgents")
         .join(format!("{AGENT_SERVICE_LABEL}.plist"));
@@ -73,6 +134,15 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     let old_plist = match plist::Value::from_file(&plist_path) {
         Ok(value) => Some(value),
         Err(_) if !plist_path.exists() => None,
+        Err(error)
+            if package.is_some()
+                && config.contains_key("bind_addr")
+                && config.contains_key("agent_name")
+                && root.join("token").try_exists()? =>
+        {
+            eprintln!("Repairing unreadable LaunchAgent from recorded configuration: {error}");
+            None
+        }
         Err(error) => {
             return Err(format!("read LaunchAgent {}: {error}", plist_path.display()).into())
         }
@@ -84,6 +154,12 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
         ("phone_addr", "off".to_string()),
     ] {
         config.entry(key).or_insert(default.into());
+    }
+    if let Some(package) = package {
+        config.insert(
+            "package_path".into(),
+            serde_json::to_value(std::fs::canonicalize(package)?)?,
+        );
     }
     let encoded = serde_json::to_vec_pretty(&config)?;
     let parsed: AgentConfigFile = serde_json::from_slice(&encoded)
@@ -104,22 +180,95 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     {
         return Err("agent_name must not be empty".into());
     }
-    let binary = fs::read(source)?;
     fs::create_dir_all(&root)?;
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-    fs::create_dir_all(executable.parent().ok_or("missing binary parent")?)?;
-    fs::create_dir_all(plist_path.parent().ok_or("missing plist parent")?)?;
     ensure_token(&root.join("token"), migrated_token.as_deref())?;
-    atomic_write(&config_path, &encoded, 0o600)?;
-    if executable.exists() && fs::canonicalize(source)? != fs::canonicalize(&executable)? {
-        atomic_write(
-            &executable.with_extension("prev"),
-            &fs::read(&executable)?,
-            0o755,
-        )?;
-    }
-    atomic_write(&executable, &binary, 0o755)?;
+    atomic_write(&config_path, &encoded, 0o600)
+}
 
+#[cfg(target_os = "macos")]
+pub(super) fn prepare_install_root(home: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let root = home.join(".config/gitterm-v6-agent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)?;
+    let metadata = fs::symlink_metadata(&root)?;
+    // SAFETY: getuid has no preconditions.
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::getuid() } {
+        return Err("agent install requires an owned installation directory".into());
+    }
+    if metadata.mode() & 0o777 != 0o700 {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn install_first(
+    paths: &gitterm::agentd::update::paths::Paths,
+    source: &Path,
+    expected_hash: Option<&str>,
+    package: Option<&Path>,
+    permitted_job: Option<Option<i32>>,
+    lock: &gitterm::agentd::update::receipt::UpdateLock,
+) -> Result<()> {
+    let binary = fs::read(source)?;
+    if expected_hash
+        .is_some_and(|expected| gitterm::agentd::state_handoff::sha256_hex(&binary) != expected)
+    {
+        return Err("The verified agent executable changed. Rerun the installer from a verified GitTerm package.".into());
+    }
+    let job = gitterm::agentd::update::installed_agent_job(paths)?;
+    if job.is_some() && job != permitted_job {
+        return Err(
+            "The agent job changed during installation. Rerun the installer to check its work."
+                .into(),
+        );
+    }
+    gitterm::agentd::update::reset_for_first_install(paths, lock)?;
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    install_with_package(&paths.home, binary, uid, &SystemLaunchctl, package, |_| {
+        let current = gitterm::agentd::update::installed_agent_job(paths)?;
+        if current.is_some() && current != permitted_job {
+            return Err(
+                "The agent job changed before replacement. Rerun the installer to check its work."
+                    .into(),
+            );
+        }
+        Ok(current.is_some())
+    })?;
+    super::desktop_install::retire_if_iced_closed(
+        &paths.home,
+        None,
+        gitterm::iced_retirement::ensure_not_running,
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn installed_files(
+    paths: &gitterm::agentd::update::paths::Paths,
+) -> Result<(bool, bool)> {
+    let present = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    Ok((present(&paths.binary)?, present(&paths.plist)?))
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+    install_with_package(home, fs::read(source)?, uid, launchctl, None, |service| {
+        launchctl.run(&["print", service])
+    })
+}
+
+pub(super) fn launchd_plist(home: &Path, root: &Path) -> Result<Vec<u8>> {
+    let executable = home.join(".local/bin/gitterm-v6-agent");
     let mut dict = plist::Dictionary::new();
     dict.insert("Label".into(), AGENT_SERVICE_LABEL.into());
     dict.insert(
@@ -159,43 +308,11 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     }
     let mut bytes = Vec::new();
     plist::Value::Dictionary(dict).to_writer_xml(&mut bytes)?;
-    atomic_write(&plist_path, &bytes, 0o600)?;
-    let domain = format!("gui/{uid}");
-    let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
-    // A loaded job retains its old ProgramArguments until it is booted out.
-    if launchctl.run(&["print", &service])? {
-        require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
-        // bootout returns before launchd has removed the job; bootstrapping
-        // straight away fails with "Bootstrap failed: 5: Input/output error"
-        // and leaves the agent unloaded.
-        let mut waits = 0;
-        while launchctl.run(&["print", &service])? {
-            waits += 1;
-            if waits > 100 {
-                return Err(format!("launchctl bootout: {service} still loaded after 10s").into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
-    let mut attempt = 1;
-    loop {
-        match launchctl
-            .run(&["bootstrap", &domain, plist_arg])
-            .and_then(|ok| require_success(ok, "bootstrap"))
-        {
-            Ok(()) => return Ok(()),
-            Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-        }
-    }
+    Ok(bytes)
 }
 
 const BOOTSTRAP_ATTEMPTS: u32 = 5;
-const AGENT_SOFT_FILE_LIMIT: u64 = 4096;
+pub(super) const AGENT_SOFT_FILE_LIMIT: libc::rlim_t = 8192;
 
 fn require_success(success: bool, operation: &str) -> Result<()> {
     if success {
@@ -347,6 +464,15 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
             .write(true)
             .mode(mode)
             .open(&stage)?;
+        #[cfg(test)]
+        if path
+            .file_name()
+            .is_some_and(|name| name == "gitterm-v6-agent")
+            && tests::mid_install_copy()
+        {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            tests::install_checkpoint(tests::InstallPoint::Copy);
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&stage, path)?;
@@ -362,6 +488,66 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum InstallPoint {
+        Copy,
+        Executable,
+        Plist,
+        Bootstrap,
+    }
+
+    thread_local! {
+        static INSTALL_POINT: std::cell::Cell<Option<InstallPoint>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn mid_install_copy() -> bool {
+        INSTALL_POINT.get() == Some(InstallPoint::Copy)
+    }
+
+    pub(super) fn install_checkpoint(point: InstallPoint) {
+        assert_ne!(
+            INSTALL_POINT.get(),
+            Some(point),
+            "fixture interruption at {point:?}"
+        );
+    }
+
+    #[test]
+    fn interrupted_first_install_can_resume_without_using_partial_files() {
+        for point in [
+            InstallPoint::Copy,
+            InstallPoint::Executable,
+            InstallPoint::Plist,
+            InstallPoint::Bootstrap,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let source = home.path().join("source");
+            let new_image = b"complete agent fixture";
+            fs::write(&source, new_image).unwrap();
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            let launchctl = FakeLaunchctl::default();
+            INSTALL_POINT.set(Some(point));
+            let interrupted =
+                std::panic::catch_unwind(|| install(home.path(), &source, uid, &launchctl));
+            INSTALL_POINT.set(None);
+            assert!(interrupted.is_err());
+            let installed = home.path().join(".local/bin/gitterm-v6-agent");
+            if point == InstallPoint::Copy {
+                assert!(!installed.exists());
+            } else {
+                assert_eq!(fs::read(&installed).unwrap(), new_image);
+            }
+            install(home.path(), &source, uid, &launchctl).unwrap();
+            assert_eq!(fs::read(&installed).unwrap(), new_image);
+            let plist = home
+                .path()
+                .join("Library/LaunchAgents")
+                .join(format!("{AGENT_SERVICE_LABEL}.plist"));
+            assert!(plist::Value::from_file(plist).is_ok());
+        }
+    }
+
     #[derive(Default)]
     struct FakeLaunchctl {
         loaded: bool,
@@ -636,7 +822,7 @@ mod tests {
         assert_eq!(
             dict["SoftResourceLimits"].as_dictionary().unwrap()["NumberOfFiles"]
                 .as_unsigned_integer(),
-            Some(4096)
+            Some(8192)
         );
         let args = dict["ProgramArguments"].as_array().unwrap();
         assert_eq!(args.len(), 2);
@@ -652,10 +838,11 @@ mod tests {
             ..Default::default()
         };
         install(home.path(), &source, 501, &ctl).unwrap();
-        assert_eq!(
-            fs::read(home.path().join(".local/bin/gitterm-v6-agent.prev")).unwrap(),
-            b"first binary"
-        );
+        assert!(!home
+            .path()
+            .join(".local/bin/gitterm-v6-agent.prev")
+            .try_exists()
+            .unwrap());
         assert_eq!(
             fs::read(home.path().join(".local/bin/gitterm-v6-agent")).unwrap(),
             b"new binary"

@@ -17,6 +17,7 @@ agent-connection-secrets = ["runtime"]
 
 excalidraw = []
 claude-native-host = ["runtime"]
+test-chat-enumeration = []
 
 # Codex trust parsing. The root workspace pins toml =0.8.2 in its own
 # Cargo.toml; GPUI resolves a later 0.8.x (its transitive requirement), and

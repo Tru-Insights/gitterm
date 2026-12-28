@@ -253,7 +253,6 @@ fn review_f3_park_separates_bottom_cwds_and_excludes_run_panes(cx: &mut TestAppC
                     repo: gitterm_core::workspace_config::RepoKey::Local(cwd.path().into()),
                     command: "fixture-command".into(),
                     detected_url: None,
-                    next_url_scan: std::time::Instant::now(),
                 },
             );
             let state = &mut shell.workspaces[0];

@@ -41,7 +41,7 @@ pub enum RunState {
 
 #[derive(Clone, Debug)]
 pub struct Repo {
-    pub key: RepoKey,
+    pub key: Option<RepoKey>,
     pub name: String,
     pub command: Option<String>,
     pub run_state: RunState,
@@ -134,7 +134,7 @@ impl Input {
         let repos: Vec<_> = self
             .repos
             .iter()
-            .filter(|repo| repo.key.is_local())
+            .filter(|repo| repo.key.as_ref().is_none_or(RepoKey::is_local))
             .collect();
         if repos.len() > 1 {
             controls.push(Control::new("▾", Action::RepoPicker));
@@ -142,8 +142,8 @@ impl Input {
                 for repo in &repos {
                     controls.push(Control::new(
                         format!("+ {}", repo.name),
-                        Action::Emit(Outcome::AddTerminal {
-                            repo: Some(repo.key.clone()),
+                        repo.key.clone().map_or(Action::RepoPending, |key| {
+                            Action::Emit(Outcome::AddTerminal { repo: Some(key) })
                         }),
                     ));
                 }
@@ -156,19 +156,17 @@ impl Input {
         if let Some(repo) = self
             .active_tab()
             .and_then(|tab| tab.run_repo.as_ref())
-            .and_then(|key| repos.iter().find(|repo| &repo.key == key))
+            .and_then(|key| repos.iter().find(|repo| repo.key.as_ref() == Some(key)))
             && let Some(url) = &repo.url
+            && let Some(key) = &repo.key
         {
             controls.push(Control::new(
                 format!("🔗 {url}"),
-                Action::Emit(Outcome::OpenUrl {
-                    repo: repo.key.clone(),
-                }),
+                Action::Emit(Outcome::OpenUrl { repo: key.clone() }),
             ));
         }
         for repo in repos {
-            if let Some(command) = &repo.command {
-                let key = repo.key.clone();
+            if let Some((command, key)) = repo.command.as_ref().zip(repo.key.clone()) {
                 let outcome = match repo.run_state {
                     RunState::Run => Outcome::Run { repo: key },
                     RunState::Focus => Outcome::Focus { repo: key },
@@ -184,6 +182,10 @@ impl Input {
                 "Mirror:off"
             },
             Action::Emit(Outcome::ToggleMirroring),
+        ));
+        controls.push(Control::new(
+            "Open terminal logs",
+            Action::Emit(Outcome::OpenTerminalLogs),
         ));
         controls
     }
@@ -228,12 +230,14 @@ pub enum Outcome {
         repo: Option<RepoKey>,
     },
     ToggleMirroring,
+    OpenTerminalLogs,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Emit(Outcome),
     RepoPicker,
+    RepoPending,
     QuickPicker,
     Spacer,
 }
@@ -263,6 +267,7 @@ pub struct BottomPanel {
     repo_picker_open: bool,
     quick_picker_open: bool,
     dragging: bool,
+    log_availability: Option<gpui::Task<()>>,
 }
 impl EventEmitter<Outcome> for BottomPanel {}
 impl BottomPanel {
@@ -273,6 +278,7 @@ impl BottomPanel {
             repo_picker_open: false,
             quick_picker_open: false,
             dragging: false,
+            log_availability: None,
         }
     }
 
@@ -286,7 +292,47 @@ impl BottomPanel {
         if self.input.quick_commands.is_empty() {
             self.quick_picker_open = false;
         }
+        self.watch_log_availability(cx);
         cx.notify();
+    }
+
+    pub(crate) fn watch_log_availability(&mut self, cx: &mut Context<Self>) {
+        if !self.input.visible() || !self.input.mirroring {
+            self.log_availability = None;
+        } else if self.log_availability.is_none()
+            && let Some((health, mut availability)) =
+                crate::local_agent::lifecycle::action_watch(cx)
+        {
+            self.log_availability = Some(cx.spawn(async move |panel, cx| {
+                let _health = health;
+                let mut reason = availability.borrow_and_update().reason.clone();
+                while availability.changed().await.is_ok() {
+                    let next = availability.borrow_and_update().reason.clone();
+                    if reason == next {
+                        continue;
+                    }
+                    reason = next;
+                    if panel.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    pub fn set_run_url(&mut self, tab: usize, key: &RepoKey, url: &str, cx: &mut Context<Self>) {
+        if self.input.visible()
+            && self.input.active == Some(tab)
+            && let Some(repo) = self
+                .input
+                .repos
+                .iter_mut()
+                .find(|repo| repo.key.as_ref() == Some(key))
+            && repo.url.as_deref() != Some(url)
+        {
+            repo.url = Some(url.to_owned());
+            cx.notify();
+        }
     }
 
     pub fn set_content(&mut self, content: Option<ContentSlot>, cx: &mut Context<Self>) {
@@ -307,7 +353,7 @@ impl BottomPanel {
             }
             Action::RepoPicker => self.repo_picker_open = !self.repo_picker_open,
             Action::QuickPicker => self.quick_picker_open = !self.input.quick_commands.is_empty(),
-            Action::Spacer => {}
+            Action::RepoPending | Action::Spacer => {}
         }
         cx.notify();
     }
@@ -351,7 +397,19 @@ impl BottomPanel {
         }
         let selected = matches!(control.action, Action::Emit(Outcome::SelectTab { id }) if self.input.active == Some(id));
         let tab = matches!(control.action, Action::Emit(Outcome::SelectTab { .. }));
+        let disabled_reason: Option<SharedString> = match control.action {
+            Action::RepoPending => Some("Repo settings are unavailable".into()),
+            Action::Emit(Outcome::OpenTerminalLogs) if !self.input.mirroring => {
+                Some("Turn on Mirror to open terminal logs".into())
+            }
+            Action::Emit(Outcome::OpenTerminalLogs) => {
+                crate::local_agent::lifecycle::action_reason(cx).map(SharedString::from)
+            }
+            _ => None,
+        };
+        let disabled = disabled_reason.is_some();
         let color = match &control.action {
+            Action::Emit(Outcome::OpenTerminalLogs) if disabled => p.muted,
             Action::Emit(Outcome::Run { .. } | Outcome::Focus { .. } | Outcome::Restart { .. }) => {
                 p.green
             }
@@ -385,6 +443,13 @@ impl BottomPanel {
                 gpui::Role::Button
             })
             .aria_label(hint)
+            .when_some(disabled_reason, |s, hint| {
+                s.aria_description(hint.clone())
+                    .opacity(0.5)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                    })
+            })
             .when(tab, |s| s.aria_selected(selected))
             .flex()
             .flex_none()
@@ -408,15 +473,17 @@ impl BottomPanel {
             .text_size(px(if toggle { 10. } else { 12. }))
             .text_color(rgb(color))
             .when(selected, |s| s.bg(rgb(p.overlay)))
-            .when(!selected && !close && !toggle, |s| {
+            .when(!disabled && !selected && !close && !toggle, |s| {
                 s.hover(|s| s.bg(rgb(p.surface)))
             })
             .when(close, |s| s.hover(|s| s.text_color(rgb(p.text))))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.activate(action.clone(), cx);
-            }))
+            .when(!disabled, |s| {
+                s.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.activate(action.clone(), cx);
+                    }))
+            })
             .children(control.glyph.map(|glyph| {
                 div()
                     .text_size(px(10.))
@@ -664,37 +731,4 @@ pub(crate) struct RunTab {
     pub repo: RepoKey,
     pub command: String,
     pub detected_url: Option<String>,
-    pub next_url_scan: std::time::Instant,
-}
-
-pub(crate) fn output_url(output: &str) -> Option<String> {
-    let lines: Vec<_> = output.lines().collect();
-    lines[lines.len().saturating_sub(200)..]
-        .iter()
-        .find_map(|line| {
-            for prefix in ["http://", "https://localhost"] {
-                if let Some(start) = line.find(prefix) {
-                    let url = &line[start..];
-                    let end = url
-                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
-                        .unwrap_or(url.len());
-                    return Some(url[..end].to_owned());
-                }
-            }
-            let lower = line.to_lowercase();
-            for pattern in ["listening on :", "port ", "on port "] {
-                if let Some(pos) = lower.find(pattern) {
-                    let port: String = line[pos + pattern.len()..]
-                        .chars()
-                        .take_while(char::is_ascii_digit)
-                        .collect();
-                    if let Ok(port) = port.parse::<u16>()
-                        && port > 0
-                    {
-                        return Some(format!("http://localhost:{port}"));
-                    }
-                }
-            }
-            None
-        })
 }

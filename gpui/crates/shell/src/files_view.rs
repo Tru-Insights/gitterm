@@ -34,6 +34,8 @@ pub(crate) struct FilesView {
     actions: HashMap<SharedString, EntryAction>,
     rows: Vec<Row>,
     roots: Option<Vec<PathBuf>>,
+    docs_target: Option<(String, PathBuf)>,
+    docs_available: bool,
     browsing_root: Option<PathBuf>,
     directory: PathBuf,
     source_root: PathBuf,
@@ -67,7 +69,7 @@ impl FilesView {
         let roots = owner.as_ref().and_then(|owner| {
             let saved = owner.read(cx).iced_workspace(workspace)?;
             let work = !remote && gitterm_core::work::catalog::is_work(&saved.chats, false);
-            work.then(|| work_roots(&saved.repos, PathBuf::from(&saved.dir).join("docs")))
+            work.then(|| work_roots(&saved.repos, None))
         });
         let directory = owner
             .as_ref()
@@ -121,6 +123,8 @@ impl FilesView {
             actions: HashMap::new(),
             rows: vec![],
             roots,
+            docs_target: None,
+            docs_available: false,
             browsing_root: None,
             source_root,
             directory,
@@ -132,6 +136,15 @@ impl FilesView {
         };
         if let Some(owner) = this.owner.clone() {
             cx.observe(&owner, |this, _, cx| this.sync(cx)).detach();
+            cx.subscribe(
+                &owner,
+                |this, _, event: &crate::owner::FileListingStale, cx| {
+                    if event.0 == this.workspace {
+                        this.sync(cx);
+                    }
+                },
+            )
+            .detach();
             cx.subscribe(
                 &owner,
                 |this, _, published: &crate::owner::CatalogPublished, cx| {
@@ -170,6 +183,7 @@ impl FilesView {
                     .set_show_hidden(show_hidden)
             });
             // Replace any startup listing requested before the saved setting was read.
+            this.refresh_work_roots(cx);
             this.navigate(this.directory.clone(), cx);
         } else {
             this.samples = data.files(workspace, cx);
@@ -322,6 +336,68 @@ impl FilesView {
             .filter(|parent| parent.starts_with(&self.source_root))
             .map(|parent| parent.to_path_buf())
     }
+    fn refresh_work_roots(&mut self, cx: &mut Context<Self>) {
+        use crate::content::client::{OwnerAgent, Target, run};
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        let host = owner.read(cx);
+        let Some(saved) = host.iced_workspace(self.workspace) else {
+            return;
+        };
+        let saved = (!self.remote && gitterm_core::work::catalog::is_work(&saved.chats, false))
+            .then_some(saved);
+        let target = saved.and_then(|saved| {
+            Some((
+                saved.workspace_uid.clone()?,
+                PathBuf::from(&saved.dir).join("docs"),
+            ))
+        });
+        let changed = target != self.docs_target;
+        if changed {
+            self.docs_available = false;
+            self.docs_target = target.clone();
+        }
+        self.roots = saved.map(|saved| {
+            let docs = PathBuf::from(&saved.dir).join("docs");
+            let available = self.docs_available;
+            #[cfg(test)]
+            let available = available
+                || cx
+                    .try_global::<crate::content::client::FixtureFolders>()
+                    .is_some_and(|fixture| docs.starts_with(&fixture.0) && docs.is_dir());
+            work_roots(&saved.repos, available.then_some(docs))
+        });
+        if !changed {
+            return;
+        }
+        let (Some((uid, dir)), Some(runtime), Ok(agent)) =
+            (target, host.repo_executor(), OwnerAgent::for_app(cx))
+        else {
+            return;
+        };
+        let Ok(request) = Target::new(uid.clone(), "docs".into(), &dir, &dir) else {
+            return;
+        };
+        cx.spawn(async move |view, cx| {
+            if run(runtime.handle(), async move {
+                request.list(&agent.connect().await?, false).await
+            })
+            .await
+            .is_ok()
+            {
+                _ = view.update(cx, |view, cx| {
+                    if view.docs_target.as_ref() == Some(&(uid, dir)) {
+                        view.docs_available = true;
+                        view.refresh_work_roots(cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         self.actions.clear();
         if let Some(owner) = self.owner.clone() {
@@ -406,12 +482,7 @@ impl FilesView {
                 // a task or followed worktree does not select a Files root.
                 self.browsing_root = tab.panel_repo.clone();
             }
-            if !self.remote
-                && let Some(saved) = owner.read(cx).iced_workspace(self.workspace)
-            {
-                self.roots = gitterm_core::work::catalog::is_work(&saved.chats, false)
-                    .then(|| work_roots(&saved.repos, PathBuf::from(&saved.dir).join("docs")));
-            }
+            self.refresh_work_roots(cx);
             if let Some(tree) = owner.read(cx).files.get(&self.workspace)
                 && tree.root == self.directory
                 && let Some(navigation) = tree.remote_navigation()
@@ -793,13 +864,9 @@ mod tests;
 pub(crate) mod review_tests;
 
 // Iced lists the work's repositories first, then its docs directory, once each.
-fn work_roots(repos: &[String], docs: PathBuf) -> Vec<PathBuf> {
+fn work_roots(repos: &[String], docs: Option<PathBuf>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for root in repos
-        .iter()
-        .map(PathBuf::from)
-        .chain(docs.is_dir().then_some(docs))
-    {
+    for root in repos.iter().map(PathBuf::from).chain(docs) {
         if !roots.contains(&root) {
             roots.push(root);
         }

@@ -1,4 +1,5 @@
 //! Agent-owned PR watch. Polling and row reducers retain the desktop schedules and files.
+mod fact_inputs;
 use crate::{
     chat_facts,
     merge_plan::{self, PrRef},
@@ -8,6 +9,7 @@ use crate::{
         pr_task_inputs::TaskInputs,
     },
 };
+pub use fact_inputs::FactInputs;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -31,7 +33,7 @@ pub struct Snapshot {
     pub links: Vec<chat_facts::ChildLink>,
     pub error: Option<String>,
     #[serde(skip)]
-    pub facts_revision: u64,
+    pub fact_inputs: FactInputs,
     watch_dirty: bool,
     open_prs: HashSet<String>,
     // Iced's task-branch lookup state: scoped to this admitted root, forgotten
@@ -981,6 +983,15 @@ impl LivePrs {
         } else {
             None
         };
+        if let Some(inputs) = &next_inputs {
+            let facts = FactInputs::new(chat_facts::facts_dir(&self.root), inputs.files.clone());
+            if !snapshot.fact_inputs.same_walk(&facts) {
+                // Sidecar invalidation survives a failed GitHub read.
+                lock(&self.snapshot, "Publish chat fact inputs")?.fact_inputs = facts.clone();
+                snapshot.fact_inputs = facts;
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+        }
         self.input_gates.lock().unwrap().source_failed = false;
         let discovery = discovered
             .as_ref()
@@ -1323,7 +1334,6 @@ impl LivePrs {
             );
         }
         snapshot.links = links;
-        snapshot.facts_revision += 1;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
         let uid_to_chat = workspaces

@@ -82,6 +82,7 @@ async fn main() {
                             };
                             backend
                                 .host_action(HostAction::PrWatch(PrWatchAction {
+                                    review_scope: None,
                                     command_json: serde_json::to_string(&command).unwrap(),
                                 }))
                                 .await

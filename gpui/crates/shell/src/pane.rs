@@ -135,12 +135,51 @@ impl Pane {
                 || *reason != gitterm_core::attention::AttentionReason::HumanInputRequired
         })
     }
-    pub(crate) fn terminal_title_changed(&mut self, title: &str, cx: &mut Context<Self>) {
+    pub(crate) fn terminal_title_changed(&mut self, title: &str, _cx: &mut Context<Self>) {
         self.terminal_input_answered = false;
         self.terminal_title = Some(title.into());
-        if let Some(cwd) = title_directory(title, dirs::home_dir().as_deref()) {
-            self.terminal_directory_changed(&cwd, cx);
-        }
+    }
+
+    pub(crate) fn watch_launch_location(
+        &self,
+        view: &Entity<gitterm_terminal::TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.session.clone();
+        Self::watch_launch_target(target, view, cx);
+    }
+
+    fn watch_launch_target(
+        target: Option<gitterm_core::session::Target>,
+        view: &Entity<gitterm_terminal::TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(
+            view,
+            move |pane, _, location: &gitterm_terminal::LaunchLocation, cx| {
+                if pane.session != target {
+                    return;
+                }
+                let mut changed = false;
+                if pane.browser_owner_label.is_some() {
+                    let label = crate::browser::bottom_label(
+                        location.git_root.as_deref().unwrap_or(&location.cwd),
+                    );
+                    if pane.browser_owner_label.as_ref() != Some(&label) {
+                        pane.browser_owner_label = Some(label);
+                        changed = true;
+                    }
+                }
+                if pane.terminal_cwd.as_ref() != Some(&location.cwd) {
+                    pane.terminal_directory_changed(&location.cwd, cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     pub(crate) fn terminal_directory_changed(
@@ -214,8 +253,6 @@ impl Pane {
                     },
                     ..Default::default()
                 };
-                let mut launch = launch;
-                crate::browser::terminal_environment(&mut launch, cx);
                 // Headless fixtures must not run host rc/session-restore scripts.
                 #[cfg(test)]
                 let launch = TerminalLaunch {
@@ -334,10 +371,15 @@ impl Pane {
                             );
                         }
                     };
+                    let placement = if matches!(kind, PaneKind::BottomTerminal(..)) {
+                        Placement::Bottom
+                    } else {
+                        Placement::Main
+                    };
                     PaneContent::Terminal(cx.new(|cx| {
                         match view {
                             PlainTerminalStart::Agent(terminal) => {
-                                terminal_setup::launch_agent(terminal, Placement::Main, cx)
+                                terminal_setup::launch_agent(terminal, placement, &title, cx)
                             }
                             #[cfg(test)]
                             PlainTerminalStart::Desktop(launch) => {
@@ -388,6 +430,9 @@ impl Pane {
             PaneKind::Content(view) => PaneContent::Content(view),
             PaneKind::Review(view) => PaneContent::Review(view),
         };
+        if let PaneContent::Terminal(view) = &content {
+            Self::watch_launch_target(session.clone(), view, cx);
+        }
         let terminal_cwd = match &kind {
             PaneKind::CenterTerminal(cwd, _)
             | PaneKind::BottomTerminal(cwd, _)
@@ -768,7 +813,11 @@ impl Render for Pane {
             .gap_2()
             .bg(rgb(p.base))
             .text_color(rgb(p.text));
+        let update = matches!(&self.content, PaneContent::Terminal(view)
+            if matches!(view.read(cx).backend().state(), gitterm_terminal::SessionState::Error(message)
+                if message == gitterm_core::remote::content::UPDATE_AGENT));
         let resume = (self.exited
+            && !update
             && !self.transient_terminal
             && self.terminal_cwd.is_some()
             && !matches!(&self.content, PaneContent::Terminal(view)
@@ -791,15 +840,28 @@ impl Render for Pane {
                 })
                 .size_full()
                 .min_h_0()
-                .child(match resume {
-                    None => view.clone().into_any_element(),
-                    Some(resume) => div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .child(resume)
-                        .child(div().flex_1().min_h_0().child(view.clone()))
-                        .into_any_element(),
+                .child({
+                    let terminal_action = if update {
+                        Some(
+                            Button::new("terminal-agent-update")
+                                .label("Update agent")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(crate::sessions::PaneAction::AgentUpdate)
+                                })),
+                        )
+                    } else {
+                        resume
+                    };
+                    match terminal_action {
+                        None => view.clone().into_any_element(),
+                        Some(resume) => div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .child(resume)
+                            .child(div().flex_1().min_h_0().child(view.clone()))
+                            .into_any_element(),
+                    }
                 }),
             PaneContent::PreviewChat(view) => div()
                 .id("preview-chat-pane")
@@ -855,38 +917,4 @@ impl crate::Shell {
             ),
         )
     }
-}
-
-// Iced's TabState::extract_dir_from_title: only existing absolute/home paths.
-fn title_directory(title: &str, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
-    let try_path = |s: &str| {
-        let s = s.trim();
-        let path = if s == "~" {
-            home?.to_path_buf()
-        } else if let Some(rest) = s.strip_prefix("~/") {
-            home?.join(rest)
-        } else if s.starts_with('/') {
-            s.into()
-        } else {
-            return None;
-        };
-        path.is_dir().then_some(path)
-    };
-    if let Some((start, _)) = title.split_once(" (")
-        && let Some(path) = try_path(start)
-    {
-        return Some(path);
-    }
-    if let Some(path) = try_path(title) {
-        return Some(path);
-    }
-    for sep in ['—', ':'] {
-        for part in title.split(sep) {
-            let part = part.split_once(" (").map_or(part, |(start, _)| start);
-            if let Some(path) = try_path(part) {
-                return Some(path);
-            }
-        }
-    }
-    None
 }

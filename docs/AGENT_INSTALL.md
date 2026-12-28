@@ -22,7 +22,8 @@ Quit Iced and rerun `install` to finish retirement. Retirement failures
 are reported as warnings. Only the desktop installer asks Iced to quit.
 See [desktop installation](../gpui/README.md#versioned-package-install-and-rollback).
 
-Installation uses `HOME`, requires no sudo, and writes to these paths:
+Installation uses the account's home directory and requires no sudo. The
+installation writes these paths:
 
 - `~/.local/bin/gitterm-v6-agent` (the previous binary is `.prev`)
 - `~/Library/LaunchAgents/com.cree8.gitterm.v6.agent.plist`
@@ -30,6 +31,9 @@ Installation uses `HOME`, requires no sudo, and writes to these paths:
 
 The LaunchAgent runs `serve` directly, at login and after process exit. Logs go
 to `agent.stdout.log` and `agent.stderr.log` in the agent config directory.
+The permanent update guard uses the separate
+`com.cree8.gitterm.v6.agent.update-guard` LaunchAgent and writes
+`agent-update-guard.log` in the same directory.
 New installs listen on `127.0.0.1:8797` for agent RPCs. The agent also owns phone
 access. It imports the previous listener policy and paired devices after the
 previous GPUI releases its lifetime lock. Manage local phone access in GitTerm's
@@ -41,6 +45,8 @@ before replacing the installation. For those existing setups, move the effective
 settings into config.json and relocate the full agent state (including token,
 chats, deliveries and paired phones) to the default agent directory. Remove the
 corresponding exports/storage override from the old plist before rerunning install.
+If either installed file is missing or unreadable, guarded repair needs a verified
+previous executable and plist that support the active stores.
 
 `serve` resolves its RPC address and name in CLI, environment, config, default
 order. The remote token uses CLI, `GITTERM_V6_AGENT_TOKEN`, then the token file.
@@ -55,6 +61,17 @@ awaiting input counts as busy. A busy agent offers an explicit restart action.
 After an attempted install, retry requires that action. Failed health checks
 never authorize an automatic restart. Persisted chats resume lazily on attach
 or send after the service restarts.
+
+## Mac mini deployment
+
+1. Install the release on the laptop. Wait for `done <version>` from
+   the installer or for Settings to show the completed update. Stop if it
+   reports a failure or rollback.
+2. Compare the bundled agent's SHA-256 in the two release copies with
+   `shasum -a 256 'GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent'`.
+   Use the same hash on both Macs.
+3. Run the installer from the mini's login with its copy of the bundle.
+   Check the mini's own status before treating the deployment as complete.
 
 The installer tests inject a temporary home and a fake launchctl. The existing
 `registry_reloads_lazily_preserves_tools_is_not_reaped_and_stop_removes` test

@@ -48,6 +48,30 @@ impl Drop for BranchFeed {
 }
 
 impl BranchFeeds {
+    pub(super) fn review_snapshot(
+        &self,
+        workspace: &str,
+        cursor: Option<&RepoCursor>,
+    ) -> Option<Arc<RepoBranchesEvent>> {
+        let cursor = cursor?;
+        let registry = self.0.lock().unwrap();
+        registry
+            .iter()
+            .filter(|(key, _)| key.workspace == workspace)
+            .filter_map(|(_, feed)| feed.upgrade())
+            .find_map(|feed| {
+                let published = feed.published.lock().unwrap();
+                let current = published.snapshot.as_ref()?;
+                (current.cursor.as_ref() == Some(cursor)
+                    || published.history.iter().any(|(from, event)| {
+                        event.cursor.as_ref().is_some_and(|revision| {
+                            revision.agent_epoch == cursor.agent_epoch && *from == cursor.seq
+                        })
+                    }))
+                .then(|| current.clone())
+            })
+    }
+
     pub fn subscribe(
         &self,
         feeds: Arc<Feeds>,

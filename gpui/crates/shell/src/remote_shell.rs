@@ -113,12 +113,14 @@ fn saved_remote_terminal_source(
             rows: 0,
             adopt_codex_session_id: Some(conversation),
             local_browser: false,
+            ensure_workspace_docs: false,
+            preparation: None,
         };
         return Ok(crate::terminal_setup::remote_pty(
             AgentTerminalSource::Start {
                 workspace: workspace.into(),
                 catalog_workspace: saved.extra.contains_key("agent_workspace_uid"),
-                launch,
+                launch: Box::new(launch),
                 terminal_uid: uid.into(),
                 reattach: true,
             },
@@ -170,12 +172,14 @@ fn saved_remote_terminal_source(
                 rows: 0,
                 adopt_codex_session_id,
                 local_browser: false,
+                ensure_workspace_docs: false,
+                preparation: None,
             };
             return Ok(crate::terminal_setup::remote_pty(
                 AgentTerminalSource::Start {
                     workspace: workspace.into(),
                     catalog_workspace: saved.extra.contains_key("agent_workspace_uid"),
-                    launch,
+                    launch: Box::new(launch),
                     terminal_uid: uid.into(),
                     reattach: true,
                 },
@@ -559,6 +563,15 @@ impl Shell {
             self.remote
                 .connections
                 .retain(|id, _| remotes.iter().any(|remote| &remote.id == id));
+            self.owner.update(cx, |owner, _| {
+                owner.remote_content.retain(|id, content| {
+                    let configured = remotes.iter().any(|remote| &remote.id == id);
+                    if !configured {
+                        content.disconnect();
+                    }
+                    configured
+                });
+            });
             self.remote.remotes = remotes;
             self.sync_mirror_workers(cx);
             cx.notify();
@@ -720,7 +733,7 @@ impl Shell {
                         agent::recent_folders(
                             &backend,
                             crate::folder_picker::MAX_RECENT_FOLDERS,
-                            std::convert::identity,
+                            std::future::ready,
                         )
                         .await
                     }));
@@ -1206,6 +1219,11 @@ impl Shell {
                 self.remote.host_health = None;
                 self.remote.host_health_device = None;
                 self.remote.mirrors.disconnect_all();
+                self.owner.update(cx, |owner, _| {
+                    for content in owner.remote_content.values() {
+                        content.disconnect();
+                    }
+                });
                 let mut changed = false;
                 for remote in &self.remote.remotes {
                     let connection = self
@@ -1281,6 +1299,14 @@ impl Shell {
         let active = self.active_machine(cx);
         let mut active_changed = false;
         let mut find_hosts = Vec::new();
+        let reset = event.as_ref().is_none_or(|event| event.reset);
+        if reset {
+            self.owner.update(cx, |owner, _| {
+                for content in owner.remote_content.values() {
+                    content.disconnect();
+                }
+            });
+        }
         if event
             .as_ref()
             .is_none_or(|event| event.snapshot || event.reset)
@@ -1295,6 +1321,11 @@ impl Shell {
                 {
                     *connection = Connection::Unreachable;
                     self.remote.mirrors.host_disconnected(id);
+                    self.owner.update(cx, |owner, _| {
+                        if let Some(content) = owner.remote_content.get(id) {
+                            content.disconnect();
+                        }
+                    });
                     active_changed |= active.as_ref() == Some(id);
                     find_hosts.push(id.clone());
                     changed = true;
@@ -1316,7 +1347,20 @@ impl Shell {
                         self.remote.connections.get(&id),
                         Some(Connection::Connected { .. })
                     );
+                    let changed = self.remote.connections.get(&id) != Some(&connection);
                     self.owner.update(cx, |owner, cx| {
+                        if changed || reset || !owner.remote_content.contains_key(&id) {
+                            match owner.remote_content.entry(id.clone()) {
+                                std::collections::hash_map::Entry::Occupied(content) => {
+                                    content.get().connect(capabilities);
+                                }
+                                std::collections::hash_map::Entry::Vacant(slot) => {
+                                    slot.insert(Arc::new(
+                                        crate::content::client::RemoteContent::new(capabilities),
+                                    ));
+                                }
+                            }
+                        }
                         owner.notification_agent_version(
                             Some(id.clone()),
                             row.agent_version,
@@ -1330,6 +1374,11 @@ impl Shell {
                 if self.remote.connections.get(&id) != Some(&connection) {
                     if !matches!(connection, Connection::Connected { .. }) {
                         self.remote.mirrors.host_disconnected(&id);
+                        self.owner.update(cx, |owner, _| {
+                            if let Some(content) = owner.remote_content.get(&id) {
+                                content.disconnect();
+                            }
+                        });
                     }
                     active_changed |= active.as_ref() == Some(&id);
                     find_hosts.push(id.clone());
@@ -2613,6 +2662,8 @@ impl Shell {
             rows: 32,
             adopt_codex_session_id: codex.then(|| entry.id.clone()),
             local_browser: false,
+            ensure_workspace_docs: false,
+            preparation: None,
         };
         self.start_remote_agent_session(workspace, launch, Some(entry), window, cx)
     }
@@ -2674,7 +2725,10 @@ impl Shell {
         enum Start {
             RunningClaude,
             Attached(String),
-            AdoptCodex(String, gitterm_core::remote::launch::AgentSessionLaunch),
+            AdoptCodex(
+                String,
+                Box<gitterm_core::remote::launch::AgentSessionLaunch>,
+            ),
         }
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
@@ -2683,7 +2737,7 @@ impl Shell {
                     let store = store.ok_or_else(|| "Live workspace store unavailable".to_string())?;
                     validate_remote_launch(&store, &key, &location)?;
                     if launch.adopt_codex_session_id.is_some() {
-                        return Ok((remote, Start::AdoptCodex(workspace_id, launch)));
+                        return Ok((remote, Start::AdoptCodex(workspace_id, Box::new(launch))));
                     }
                     if kind_for_start == "claude" && let Some(chat) = &chat_id {
                         match running_chats.lookup(client.as_ref(), &remote, chat) {
@@ -2841,6 +2895,66 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        if !self.live_chat_enabled(cx) {
+            return;
+        }
+        let check_local = !matches!(
+            self.remote_agent_location(saved),
+            Some(WorkspaceLocationConfig::RemoteAgent { .. }),
+        );
+        let paths: Vec<PathBuf> = saved
+            .tabs
+            .iter()
+            .filter(|tab| check_local && tab.startup_command.is_none())
+            .map(|tab| PathBuf::from(&tab.dir))
+            .collect();
+        if paths.is_empty() {
+            self.restore_remote_terminals_with_folders(
+                workspace,
+                saved,
+                &Default::default(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let query = crate::content::client::FolderQuery::for_app(cx);
+        let saved = saved.clone();
+        cx.spawn_in(window, async move |shell, cx| {
+            let folders = match query {
+                Ok(query) => query.read(paths, None).await.unwrap_or_default(),
+                Err(_) => Default::default(),
+            };
+            _ = shell.update_in(cx, |shell, window, cx| {
+                if shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(workspace)
+                    .is_some_and(|current| {
+                        current.tabs == saved.tabs && current.location == saved.location
+                    })
+                {
+                    shell.restore_remote_terminals_with_folders(
+                        workspace, &saved, &folders, window, cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn restore_remote_terminals_with_folders(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        folders: &std::collections::HashMap<
+            PathBuf,
+            gitterm_core::remote::protocol::v6::FolderFact,
+        >,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gitterm_core::remote::{config::WorkspaceLocationConfig, launch};
         if !self.live_chat_enabled(cx) {
             return;
@@ -2919,9 +3033,17 @@ impl Shell {
             {
                 continue;
             }
-            let is_local_shell =
-                !remote_agent && tab.startup_command.is_none() && Path::new(&tab.dir).is_dir();
-            let paths = launch::restored_terminal_paths(!is_local_shell, &tab, dirs::home_dir());
+            let saved_dir = PathBuf::from(&tab.dir);
+            let is_local_shell = if !remote_agent && tab.startup_command.is_none() {
+                let Some(is_directory) = folders.get(&saved_dir).and_then(|fact| fact.is_directory)
+                else {
+                    continue;
+                };
+                is_directory
+            } else {
+                false
+            };
+            let remote_display_cwd = || launch::attach_cwd(true, &saved_dir, dirs::home_dir());
             let result = if let Some((remote, id)) = catalog_session {
                 let terminal = crate::terminal_setup::remote_pty(
                     gitterm_terminal::AgentTerminalSource::Attach {
@@ -2932,7 +3054,7 @@ impl Shell {
                     self.remote.client.clone(),
                 );
                 host.update(cx, |host, cx| {
-                    host.open_remote_terminal(&tab, paths.cwd.clone(), terminal, cx)
+                    host.open_remote_terminal(&tab, remote_display_cwd(), terminal, cx)
                 })
             } else if is_local_shell {
                 host.update(cx, |host, cx| {
@@ -2975,7 +3097,7 @@ impl Shell {
                         *reattach = agent_uid;
                     }
                     host.update(cx, |host, cx| {
-                        host.open_remote_terminal(&tab, paths.cwd.clone(), terminal, cx)
+                        host.open_remote_terminal(&tab, remote_display_cwd(), terminal, cx)
                     })
                 })
             };
@@ -2987,7 +3109,7 @@ impl Shell {
                         self.adopt_terminal_view(&pane, view, launched.target, window, cx);
                         pane.update(cx, |pane, cx| {
                             pane.terminal_cwd = Some(launched.cwd);
-                            pane.terminal_saved_dir = Some(paths.current_dir);
+                            pane.terminal_saved_dir = Some(saved_dir);
                             pane.exited = false;
                             pane.startup_command = launched.startup_command;
                             pane.chat_session_id = launched.chat_session_id;
@@ -3009,7 +3131,7 @@ impl Shell {
                     pane.session = Some(target);
                     pane.startup_command = tab.startup_command;
                     pane.chat_session_id = tab.chat_session_id;
-                    pane.terminal_saved_dir = Some(paths.current_dir);
+                    pane.terminal_saved_dir = Some(saved_dir);
                     pane.exited = true;
                     pane.content = crate::pane::PaneContent::Error(format!(
                         "Restore remote terminal: {error}"
@@ -3805,7 +3927,7 @@ mod parity_tests {
         assert_eq!(fake.attempts.load(Ordering::SeqCst), attempts);
     }
     #[gpui::test]
-    fn unchanged_saved_facts_refresh_still_connects_remotes(cx: &mut TestAppContext) {
+    fn connection_event_connects_remotes_independently_of_saved_facts(cx: &mut TestAppContext) {
         let _app = crate::test_app::Cleanup::new(cx);
         let (f, cx) = fixture(cx);
         cx.run_until_parked();
@@ -3817,6 +3939,9 @@ mod parity_tests {
             shell.refresh_saved_facts(cx);
             before
         });
+        draw(cx);
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 0);
+        f.shell.update(cx, |shell, cx| shell.connect_remotes(cx));
         settle(&f, 1, &fake, cx);
         f.shell.read_with(cx, |shell, _| {
             assert!(

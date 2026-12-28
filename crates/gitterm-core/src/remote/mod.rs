@@ -1,5 +1,12 @@
 //! Remote identity DTOs and optional neutral transport/source adapters.
 #[cfg(feature = "runtime")]
+mod artifacts;
+#[cfg(feature = "runtime")]
+pub use artifacts::{
+    ARTIFACT_HTML_LIMIT, IMAGE_INPUT_CHUNK, IMAGE_INPUT_LIMIT, IMAGE_STREAM_CAPABILITY,
+    IMAGE_UNARY_INPUT_LIMIT,
+};
+#[cfg(feature = "runtime")]
 pub mod attention;
 #[cfg(feature = "runtime")]
 pub mod catalog;
@@ -11,10 +18,14 @@ pub mod connect;
 #[cfg(feature = "runtime")]
 pub mod connection_snapshot;
 #[cfg(feature = "runtime")]
+pub mod content;
+#[cfg(feature = "runtime")]
 pub mod find;
 pub mod folders;
 #[cfg(feature = "runtime")]
 pub mod launch;
+#[cfg(feature = "runtime")]
+pub mod lifecycle;
 #[cfg(feature = "runtime")]
 pub mod local_owner;
 pub mod metadata;

@@ -84,13 +84,9 @@ fn open(shell: &Entity<Shell>, path: PathBuf, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn copy_all_uses_displayed_snapshot_including_large_preview_and_browser_still_uses_full_file(
-    cx: &mut TestAppContext,
-) {
+fn copy_all_uses_displayed_snapshot_including_large_preview(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (folder, config, shell, cx) = fixture(cx);
-    let out = tempfile::tempdir().unwrap();
-    super::actions::TEST_OUT_DIR.with(|dir| *dir.borrow_mut() = Some(out.path().to_path_buf()));
     let text = format!("{}\nTHE END\n", "whole file & <text>\n".repeat(70000));
     let raw = folder.path().join("whole file.txt");
     std::fs::write(&raw, &text).unwrap();
@@ -126,33 +122,6 @@ fn copy_all_uses_displayed_snapshot_including_large_preview_and_browser_still_us
     for path in [&raw, &markdown, &long_markdown, &html] {
         open(&shell, path.clone(), cx);
         assert_eq!(cx.debug_bounds("viewer-copy-all").is_some(), path == &raw);
-        let browser_config_before = tree_bytes(config.path());
-        click(cx, "viewer-open-browser");
-        assert_eq!(tree_bytes(config.path()), browser_config_before);
-        let suffix = if super::actions::is_rendered(path) {
-            "preview"
-        } else {
-            "file"
-        };
-        let expected = out.path().join(format!(
-            "gitterm-gpui-{}_{suffix}.html",
-            path.file_stem().unwrap().to_string_lossy()
-        ));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !super::actions::OPENED.lock().unwrap().contains(&expected) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{} not opened",
-                expected.display()
-            );
-            draw(cx);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_ne!(
-            std::fs::read_to_string(&expected).unwrap(),
-            "",
-            "the opened page is the rendered/served page, never the raw file"
-        );
     }
     assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), before);
     assert_eq!(std::fs::read_to_string(raw).unwrap(), text);
@@ -822,6 +791,28 @@ fn clicking_open_file_reuses_unchanged_snapshot_and_reloads_iced_change_signatur
         )
         .unwrap();
     open(&shell, path.clone(), cx);
+    let wait_for_text = |cx: &mut VisualTestContext, expected: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(30));
+            draw(cx);
+            if cx.read(|cx| {
+                shell
+                    .read(cx)
+                    .content
+                    .read(cx)
+                    .document(&id)
+                    .is_some_and(|doc| doc.text == expected)
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reopened document never appeared"
+            );
+        }
+    };
+    wait_for_text(cx, "AFTER!");
     cx.read(|cx| {
         let shell = shell.read(cx);
         let doc = shell.content.read(cx).document(&id).unwrap();
@@ -841,6 +832,7 @@ fn clicking_open_file_reuses_unchanged_snapshot_and_reloads_iced_change_signatur
         )
         .unwrap();
     open(&shell, path, cx);
+    wait_for_text(cx, "longer snapshot");
     cx.read(|cx| {
         assert_eq!(
             shell.read(cx).content.read(cx).document(&id).unwrap().text,

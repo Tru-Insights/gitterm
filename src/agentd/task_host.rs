@@ -40,7 +40,10 @@ use super::{
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
+mod durable_changes;
 pub(super) mod progress;
+#[cfg(target_os = "macos")]
+mod snapshot_maintenance;
 #[cfg(target_os = "macos")]
 mod transfer;
 
@@ -320,6 +323,8 @@ pub struct AgentTaskHost {
     attention: Option<Arc<super::attention_service::AttentionHub>>,
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     progress: Arc<progress::Inbox>,
+    #[cfg(target_os = "macos")]
+    presence: Arc<super::task_presence::Hub>,
     prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
     pr_runtime: Mutex<Option<PrRuntime>>,
     pr_commands: tokio::sync::RwLock<()>,
@@ -333,6 +338,7 @@ pub struct AgentTaskHost {
     runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
+    durable_changes: Arc<durable_changes::Changes>,
     prs_stream: Arc<super::pr_stream::PrStream>,
     legacy_prs: watch::Sender<Option<Arc<String>>>,
     browser: RwLock<Option<super::browser_host::BrowserHost>>,
@@ -344,6 +350,10 @@ pub struct AgentTaskHost {
     #[cfg(target_os = "macos")]
     pr_index_hold: Mutex<Option<gitterm_core::work::pr_watch::BackgroundIndexHold>>,
     stopped: tokio_util::sync::CancellationToken,
+    #[cfg(target_os = "macos")]
+    update_drain: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) activity_enumerations: std::sync::atomic::AtomicUsize,
 }
 
 struct PrRuntime {
@@ -551,6 +561,7 @@ impl AgentTaskHost {
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
         let receipt_root = agent_root.join("worker-exit-receipts");
+        let activity = sessions.activity.clone();
         #[cfg(test)]
         let mut terminals = AgentWorkerTerminals::new(sessions);
         #[cfg(not(test))]
@@ -623,6 +634,10 @@ impl AgentTaskHost {
             Arc::new(|| Err("PR client not supplied by test".into()));
         #[cfg(target_os = "macos")]
         let local_services = services.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &pr_home {
+            local.watch_codex_sessions(home);
+        }
         let prs = gitterm_core::work::pr_watch::LivePrs::new(
             work_root.to_path_buf(),
             task_store_path,
@@ -645,7 +660,15 @@ impl AgentTaskHost {
         let prs = watch_legacy_workspaces(prs, root);
         #[cfg(target_os = "macos")]
         let attention = local.attention().filter(|_| !preview).cloned();
+        let durable_changes = Arc::new(durable_changes::Changes::default());
         if let Some(store) = executor.host.store_mut().as_mut() {
+            durable_changes.seed(store.revision());
+            let changes = Arc::downgrade(&durable_changes);
+            store.add_commit_observer(move |store, tasks, delegations| {
+                if let Some(changes) = changes.upgrade() {
+                    changes.committed(store, tasks, delegations);
+                }
+            });
             prs.use_committed_tasks(store);
             if !preview {
                 progress.reset_tasks();
@@ -673,6 +696,23 @@ impl AgentTaskHost {
                 });
             }
         }
+        #[cfg(target_os = "macos")]
+        let presence = {
+            let presence = Arc::new(super::task_presence::Hub::default());
+            let store = executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("task store loaded");
+            presence.seed(store);
+            let observed = Arc::downgrade(&presence);
+            store.add_commit_observer(move |store, tasks, _| {
+                if let Some(presence) = observed.upgrade() {
+                    presence.committed(store, tasks);
+                }
+            });
+            presence
+        };
         #[cfg(target_os = "macos")]
         let worker_index = {
             let store = executor
@@ -712,6 +752,8 @@ impl AgentTaskHost {
             store_revision: 0,
             subsystems: task_subsystems("", ""),
             task_progress: None,
+            task_presence: None,
+            durable_changes: None,
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -765,6 +807,8 @@ impl AgentTaskHost {
             attention,
             executor: executor.clone(),
             progress,
+            #[cfg(target_os = "macos")]
+            presence,
             prs: RwLock::new(prs.clone()),
             pr_runtime: Mutex::new(None),
             pr_commands: tokio::sync::RwLock::new(()),
@@ -779,6 +823,7 @@ impl AgentTaskHost {
             connection: Mutex::new(Some(connection)),
             snapshots,
             prs_stream: Arc::default(),
+            durable_changes,
             legacy_prs: watch::channel(None).0,
             browser: RwLock::new(browser),
             browser_root: RwLock::new(browser_root.to_owned()),
@@ -795,8 +840,43 @@ impl AgentTaskHost {
             #[cfg(target_os = "macos")]
             pr_index_hold: Mutex::new(None),
             stopped: tokio_util::sync::CancellationToken::new(),
+            #[cfg(target_os = "macos")]
+            update_drain: Arc::default(),
+            #[cfg(test)]
+            activity_enumerations: Default::default(),
         });
-        owner.publish(&owner.executor.try_lock().expect("new executor"));
+        {
+            let mut exec = owner.executor.try_lock().expect("new executor");
+            if let Some(store) = exec.host.store_mut().as_mut() {
+                // Commit observers receive stable slots for just the rows
+                // that were written. Seed membership once when this owner starts.
+                let mut active = Mutex::new(
+                    store
+                        .delegations()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, row)| row.status.is_active().then_some(slot))
+                        .collect::<HashSet<_>>(),
+                );
+                let activity = activity.clone();
+                activity.delegations_changed(active.get_mut().unwrap().len());
+                store.add_commit_observer(move |store, _, rows| {
+                    if rows.is_empty() {
+                        return;
+                    }
+                    let mut active = active.lock().unwrap();
+                    for &slot in rows {
+                        if store.delegations()[slot].status.is_active() {
+                            active.insert(slot);
+                        } else {
+                            active.remove(&slot);
+                        }
+                    }
+                    activity.delegations_changed(active.len());
+                });
+            }
+            owner.publish(&exec);
+        }
         let weak = Arc::downgrade(&owner);
         if !preview {
             let progress = owner.progress.clone();
@@ -812,12 +892,14 @@ impl AgentTaskHost {
             });
         }
         let driver_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
+        #[cfg(target_os = "macos")]
+        let update_drain = owner.update_drain.clone();
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
-            let mut recovery_job: Option<tokio::task::JoinHandle<_>> = None;
+            let mut recovery_job: Option<(tokio::task::JoinHandle<_>, _)> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
-            let mut runs = super::task_executor::Runs::default();
+            let mut runs = super::task_executor::Runs::new(activity.clone());
             let mut publishes = super::task_panel::Publishes::default();
             let mut cleanups = super::task_panel::Cleanups::default();
             #[cfg(target_os = "macos")]
@@ -826,14 +908,23 @@ impl AgentTaskHost {
                 tokio::select! {
                     envelope = input.recv() => {
                         let Some(envelope) = envelope else { break };
-                        if preview && !matches!(envelope.operation, TaskControlOperation::Create(_)) {
-                            use gitterm_core::preview::service::{classify_operation, preview_notice, Access};
-                            let class = classify_operation(&envelope.operation);
-                            if class.access != Access::Read {
-                                envelope.reply.send(Err(preview_notice(class.label)));
-                                continue;
-                            }
+                        use gitterm_core::preview::service::{classify_operation, preview_notice, Access};
+                        let class = classify_operation(&envelope.operation);
+                        if preview && !matches!(envelope.operation, TaskControlOperation::Create(_))
+                            && class.access != Access::Read
+                        {
+                            envelope.reply.send(Err(preview_notice(class.label)));
+                            continue;
                         }
+                        let _launch = if class.access == Access::Process {
+                            let Some(launch) = activity.admit_task_work() else {
+                                envelope.reply.send(Err("Agent updating".into()));
+                                continue;
+                            };
+                            Some(launch)
+                        } else {
+                            None
+                        };
                         let mut exec = executor.lock().await;
                         super::task_executor::dispatch(
                             &mut exec, envelope, &inputs, &mut runs,
@@ -843,8 +934,12 @@ impl AgentTaskHost {
                     }
                     Some((action, conversation, reply)) = action_rx.recv() => {
                         use super::protocol::v6::host_action_request::Action;
+                        let Some(work) = activity.admit_task_work() else {
+                            let _ = reply.send(Err("Agent updating".into()));
+                            continue;
+                        };
                         if let Some(Action::ReleaseWorkerFolder(request)) = action.action {
-                            if let Some(job) = recovery_job.take() {
+                            if let Some((job, _recovery_work)) = recovery_job.take() {
                                 recovery.finish_background(&executor, &receipt_root, &lock, job.await).await;
                             }
                             let result = recovery.release_folder(&executor, &receipt_root, &lock, request).await;
@@ -855,13 +950,33 @@ impl AgentTaskHost {
                             }
                             continue;
                         }
+                        if let Some(Action::ArchiveFinishedTasks(request)) = action.action {
+                            #[cfg(target_os = "macos")]
+                            let result = {
+                                let executor = executor.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    super::task_panel::archive_finished(&mut executor.blocking_lock(), request)
+                                }).await.map_err(|error| format!("Archive finished tasks: {error}")).and_then(|result| result)
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let result = {
+                                let _ = request;
+                                Err("Archive Finished requires a Mac agent".into())
+                            };
+                            let _ = reply.send(result);
+                            let exec = executor.lock().await;
+                            if let Some(owner) = weak.upgrade() {
+                                owner.publish(&exec);
+                            }
+                            continue;
+                        }
                         let mut exec = executor.lock().await;
                         match action.action {
-                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply),
+                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply, work),
                             Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
                                 let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
                             }
-                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
+                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply, work),
                             Some(Action::InspectTaskWorktree(action)) => match super::task_panel::inspect_worktree(&exec, &action.task_id, &action.expected_worktree) {
                                 Ok(job) => {
                                     tokio::spawn(async move { let _ = reply.send(job.await); });
@@ -885,7 +1000,12 @@ impl AgentTaskHost {
                     }
                     Some(worktree_action) = worktree_rx.recv() => {
                         #[cfg(target_os = "macos")]
-                        worktree_actions.start(&*executor.lock().await, worktree_action);
+                        {
+                            match activity.admit_task_work() {
+                                Some(work) => worktree_actions.start(&*executor.lock().await, worktree_action, work),
+                                None => worktree_action.refuse_for_update(),
+                            }
+                        }
                         #[cfg(not(target_os = "macos"))]
                         let () = worktree_action;
                     }
@@ -927,13 +1047,15 @@ impl AgentTaskHost {
                         let due = recovery.take_due(Instant::now());
                         let receipts = receipt_root.clone();
                         let executor = executor.clone();
-                        recovery_job = Some(tokio::spawn(async move {
+                        let Some(work) = activity.admit_task_work() else { continue };
+                        let job = tokio::spawn(async move {
                             RecoverySchedule::sweep(&executor, &receipts, due, true).await
-                        }));
+                        });
+                        recovery_job = Some((job, work));
                         continue;
                     }
-                    result = async { recovery_job.as_mut().expect("active recovery sweep").await }, if recovery_job.is_some() => {
-                        recovery_job = None;
+                    result = async { (&mut recovery_job.as_mut().expect("active recovery sweep").0).await }, if recovery_job.is_some() => {
+                        let _work = recovery_job.take();
                         recovery.finish_background(&executor, &receipt_root, &lock, result).await;
                     }
                     _ = delivery.tick(), if !preview => {
@@ -948,23 +1070,31 @@ impl AgentTaskHost {
                     break;
                 }
             }
-            if let Some(job) = recovery_job {
+            if let Some((job, _work)) = recovery_job {
                 recovery
                     .finish_background(&executor, &receipt_root, &lock, job.await)
                     .await;
             }
             // Also covers an owner dropped without the explicit clean barrier:
             // detached runtime drains accepted IO and reaps before unlocking.
+            #[cfg(target_os = "macos")]
+            let updating = update_drain.load(Ordering::Acquire);
+            #[cfg(not(target_os = "macos"))]
+            let updating = false;
             executor.lock().await.stop_effects();
             let drain_publishes = async {
-                let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                let work = async {
                     while let Some(event) = publishes.next().await {
                         let mut exec = executor.lock().await;
                         publishes.finish(&mut exec, event);
                     }
-                })
-                .await;
-                if drained.is_err() {
+                };
+                if updating {
+                    work.await;
+                } else if tokio::time::timeout(Duration::from_secs(5), work)
+                    .await
+                    .is_err()
+                {
                     publishes.stop_waiting();
                 }
             };
@@ -980,12 +1110,26 @@ impl AgentTaskHost {
                     worktree_actions.finish(&mut *executor.lock().await, event);
                 }
             };
-            tokio::join!(
-                runs.shutdown(),
+            let (runs_drained, (), (), ()) = tokio::join!(
+                async {
+                    if updating {
+                        let ids = runs.shutdown_for_update().await;
+                        let executor = executor.clone();
+                        tokio::task::spawn_blocking(move || {
+                            executor.blocking_lock().interrupt_runs_for_update(&ids)
+                        })
+                        .await
+                        .map_err(|error| format!("record interrupted runs: {error}"))??;
+                    } else {
+                        runs.shutdown().await;
+                    }
+                    Ok::<(), String>(())
+                },
                 drain_publishes,
                 drain_cleanups,
                 drain_worktrees
             );
+            runs_drained?;
             let mut exec = executor.lock().await;
             if let Err(error) = exec.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
@@ -1110,6 +1254,30 @@ impl AgentTaskHost {
         self.stopped.clone()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_view(&self) -> Option<Arc<TaskStore>> {
+        self.presence.store_view()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_changes(
+        &self,
+        previous: u64,
+        next: u64,
+    ) -> Option<super::protocol::v6::TaskDurableChanges> {
+        self.durable_changes.since(previous, next)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_updates(&self) -> watch::Receiver<WatchTasksEvent> {
+        self.snapshots.subscribe()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_stream(&self) -> Arc<super::pr_stream::PrStream> {
+        self.prs_stream.clone()
+    }
+
     pub(super) fn task_store_path(&self) -> PathBuf {
         PathBuf::from(&self.snapshots.borrow().store_path)
     }
@@ -1167,6 +1335,70 @@ impl AgentTaskHost {
             .await
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn content_task_checkout(
+        &self,
+        task_id: &str,
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+        legacy_ambiguous: impl FnOnce(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        use gitterm_core::tasks::{ExecutorTarget, TaskWorktreeState, WorkspaceLocationIdentity};
+
+        let (directory, checkout, common, legacy) = {
+            let exec = self.executor.blocking_lock();
+            if !self.owns_tasks() {
+                return None;
+            }
+            let task = exec.host.store().as_ref()?.get(task_id)?;
+            let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location else {
+                return None;
+            };
+            let legacy = task.workspace_uid.is_none();
+            let same_workspace = if legacy {
+                task.workspace.name == workspace.name
+            } else {
+                task.workspace_uid == workspace.workspace_uid
+            };
+            if !same_workspace
+                || task.executor != ExecutorTarget::Local
+                || task.archived_at.is_some()
+                || task.worktree.state != TaskWorktreeState::Ready
+            {
+                return None;
+            }
+            (
+                directory.clone(),
+                task.worktree.path.clone()?,
+                task.repository.common_dir.clone(),
+                legacy,
+            )
+        };
+        // Tasks record the owning repository directory. Verify its grant and
+        // the live Git registration outside the executor lock.
+        let directory = directory.canonicalize().ok()?;
+        if !super::server::GitTermAgentService::checkout_grants(workspace).contains(&directory) {
+            return None;
+        }
+        if legacy && legacy_ambiguous(&directory) {
+            return None;
+        }
+        let checkout = checkout.canonicalize().ok()?;
+        let repository = git2::Repository::open(&checkout).ok()?;
+        if repository.workdir()?.canonicalize().ok()? != checkout {
+            return None;
+        }
+        let common = common.canonicalize().ok()?;
+        if repository.is_worktree() {
+            let main = git2::Repository::open(&common).ok()?;
+            let name = repository.path().file_name()?.to_str()?;
+            let registered = main.find_worktree(name).ok()?;
+            registered.validate().ok()?;
+            (registered.path().canonicalize().ok()? == checkout).then_some(checkout)
+        } else {
+            (repository.path().canonicalize().ok()? == common).then_some(checkout)
+        }
+    }
+
     pub fn owns_tasks(&self) -> bool {
         self.lock.lock().unwrap().is_some()
     }
@@ -1195,6 +1427,9 @@ impl AgentTaskHost {
 
     /// Read under the same lock as launches and completions, never a stale UI snapshot.
     pub async fn task_activity(&self) -> u64 {
+        #[cfg(test)]
+        self.activity_enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let exec = self.executor.lock().await;
         if !self.owns_tasks() {
             return 0;
@@ -1232,6 +1467,16 @@ impl AgentTaskHost {
         self.commands.dispatch(operation, caller).await
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn watch_presence(
+        &self,
+        scope: super::task_presence::Scope,
+    ) -> Result<tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>>, Status>
+    {
+        self.presence.watch(scope, self.stopped.clone())
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn watch(
         &self,
@@ -1245,6 +1490,7 @@ impl AgentTaskHost {
             receiver
         });
         let mut snapshots = self.snapshots.subscribe();
+        let durable_changes = self.durable_changes.clone();
         let progress = self.progress.clone();
         let (mut initial_progress, mut progress_rx) = if options.progress {
             let (snapshot, receiver) = progress.subscribe();
@@ -1299,6 +1545,10 @@ impl AgentTaskHost {
                                 readiness
                             },
                             task_progress: initial_progress.take(),
+                            task_presence: None,
+                            durable_changes: seen.as_ref().and_then(|previous| {
+                                durable_changes.since(previous.store_revision, event.store_revision)
+                            }),
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),
@@ -1384,9 +1634,38 @@ impl AgentTaskHost {
             })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn review_pr_head(&self, key: &gitterm_core::merge_plan::PrKey) -> Option<String> {
+        let id = key.id();
+        self.prs().read(|snapshot| {
+            let pr = snapshot.watch.prs.get(&id).or_else(|| {
+                snapshot
+                    .groups
+                    .values()
+                    .flatten()
+                    .flat_map(|group| &group.prs)
+                    .find(|pr| pr.key == *key)
+            })?;
+            let head = &pr.snapshot.core.as_ref()?.head_ref;
+            (!head.is_empty()).then(|| head.clone())
+        })
+    }
+
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
         use super::protocol::v6::host_action_request::Action;
         match &request.action {
+            Some(Action::SnapshotMaintenance(action)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.snapshot_maintenance(action).await?;
+                    return Ok(Value::Null);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = action;
+                    return Err("Snapshot maintenance requires the Mac owner".into());
+                }
+            }
             Some(Action::PrWatch(action)) => {
                 let _admission = self.pr_commands.read().await;
                 let command = serde_json::from_str(&action.command_json)
@@ -1575,6 +1854,11 @@ impl AgentTaskHost {
             snapshot.store_revision = revision;
             true
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn require_update_drain(&self) {
+        self.update_drain.store(true, Ordering::Release);
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
@@ -1897,6 +2181,42 @@ fn identity_hash(value: impl Hash) -> u64 {
     hash.finish()
 }
 impl CallerFacts for AgentCallerFacts {
+    #[cfg(target_os = "macos")]
+    fn task_workspace_uid(
+        &self,
+        caller: Option<&str>,
+        name: &str,
+        repository: &Path,
+    ) -> Option<String> {
+        let local = self.local.upgrade()?;
+        let writer = local.workspace_catalog()?;
+        let snapshot = writer.snapshot().ok()?;
+        let rows = snapshot.phone_rows.as_ref().ok()?;
+        let granted = |row: &&gitterm_core::workspace_config::WorkspaceConfig<String>| {
+            super::server::GitTermAgentService::checkout_grants(row).contains(repository)
+        };
+        if let Some(caller) = caller {
+            if let Some(chat) = local
+                .agent_chats()
+                .into_iter()
+                .find(|chat| chat.session_uid == caller)
+            {
+                if let Some(uid) = local.phone_workspace_uid(&chat.chat_id) {
+                    if rows
+                        .iter()
+                        .filter(granted)
+                        .any(|row| row.workspace_uid.as_ref() == Some(&uid))
+                    {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        let mut matches = rows.iter().filter(|row| row.name == name).filter(granted);
+        let uid = matches.next()?.workspace_uid.clone()?;
+        matches.next().is_none().then_some(uid)
+    }
+
     #[cfg(target_os = "macos")]
     fn workspace_document(
         &self,
@@ -2504,28 +2824,30 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_reaps_owned_workers_before_unlocking() {
-        check_shutdown_reaps_owned_workers(false).await;
+        check_shutdown_reaps_owned_workers(false, false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn update_shutdown_reaps_owned_workers_before_unlocking() {
+        check_shutdown_reaps_owned_workers(false, true).await;
     }
 
     #[tokio::test]
     async fn watcher_error_still_reaps_workers_and_removes_crash_marker() {
-        check_shutdown_reaps_owned_workers(true).await;
+        check_shutdown_reaps_owned_workers(true, false).await;
     }
 
-    async fn check_shutdown_reaps_owned_workers(watcher_error: bool) {
+    async fn check_shutdown_reaps_owned_workers(watcher_error: bool, updating: bool) {
         let root = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();
         let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
         let local = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
         #[cfg(target_os = "macos")]
         local.install_catalog_fixture(root.path(), agent.path());
-        let owner = AgentTaskHost::start(
-            root.path(),
-            agent.path(),
-            Arc::new(SessionManager::default()),
-            &local,
-        )
-        .unwrap();
+        let sessions = Arc::new(SessionManager::default());
+        let owner =
+            AgentTaskHost::start(root.path(), agent.path(), sessions.clone(), &local).unwrap();
         let id = {
             let exec = owner.executor.lock().await;
             exec.terminals
@@ -2551,6 +2873,12 @@ mod tests {
             .child_identity(&id)
             .unwrap()
             .unwrap();
+        #[cfg(target_os = "macos")]
+        if updating {
+            owner.require_update_drain();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = updating;
         if watcher_error {
             owner.runtime.lock().unwrap().push(tokio::spawn(async {
                 Err("fixture watcher teardown timeout".to_owned())
@@ -2561,6 +2889,22 @@ mod tests {
                 .unwrap_err()
                 .contains("fixture watcher teardown timeout"));
         } else {
+            #[cfg(target_os = "macos")]
+            if updating {
+                use super::super::update::driver::Drain;
+                let activity = &sessions.activity;
+                assert!(!activity.close_for_update(false));
+                assert!(activity.close_for_update(true));
+                let shutdown = owner.clone();
+                let receipt = tempfile::tempdir().unwrap();
+                Drain::fixture(receipt.path(), Duration::from_secs(25))
+                    .shutdown(async move { shutdown.shutdown().await.map_err(Into::into) })
+                    .await
+                    .expect("real worker drain missed the deadline");
+            } else {
+                owner.shutdown().await.unwrap();
+            }
+            #[cfg(not(target_os = "macos"))]
             owner.shutdown().await.unwrap();
         }
         assert!(

@@ -108,6 +108,8 @@ pub struct CheckoutContext {
 pub enum HarnessEvent {
     /// Desktop transport metadata, consumed before updating the chat history.
     CheckoutContext(CheckoutContext),
+    /// Outside-tool cards on the hosted chat stream, separate from history.
+    ExternalRuns(Vec<super::external::RunView>),
     /// The harness answered the handshake and accepts input. `session_id`
     /// is known here only when resuming; a fresh session learns its id on
     /// the first `TurnStarted`.

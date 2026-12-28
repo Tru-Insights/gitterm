@@ -33,6 +33,41 @@ pub fn wait(mut predicate: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+pub fn wait_for_title(
+    expected: &str,
+    titles: &mut Vec<String>,
+    mut observe: impl FnMut() -> (crate::events::PendingEvents, crate::events::SessionState),
+) {
+    let start = Instant::now();
+    loop {
+        let (events, state) = observe();
+        let matched = events.title.as_deref() == Some(expected);
+        titles.extend(events.title);
+        assert!(
+            events.error.is_none(),
+            "PTY error waiting for {expected:?}: state={state:?}, error={:?}, titles={titles:?}",
+            events.error,
+        );
+        if matched {
+            return;
+        }
+        assert!(
+            !events.exited
+                && state == crate::events::SessionState::Running
+                && !titles
+                    .last()
+                    .is_some_and(|title| title.starts_with("FAIL:")),
+            "PTY failed waiting for {expected:?}: state={state:?}, exited={}, titles={titles:?}",
+            events.exited,
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "PTY gate deadline waiting for {expected:?}: state={state:?}, titles={titles:?}",
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 pub fn query_script(query: &[u8], expected: &[u8]) -> String {
     format!(
         r#"import os, tty

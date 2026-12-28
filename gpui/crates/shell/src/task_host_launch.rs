@@ -1,13 +1,16 @@
 //! Ordinary terminal setup and attachment to agent-owned task workers.
 use super::*;
+#[cfg(test)]
+use gitterm_core::preview::service::AuthorizedTargets;
 use gitterm_core::{
-    preview::service::{Access, AuthorizedTargets, Class},
+    preview::service::{Access, Class},
     task_commands::TaskPreset,
     task_host::RestoredStartup,
     tasks::HarnessConversationBackend,
     workers::{WorkerProvider, provider_for_command},
 };
 use gitterm_terminal::{TerminalLaunch, TerminalView};
+#[cfg(test)]
 use std::ffi::OsString;
 
 /// A terminal ready for the shell to adopt with [`TaskHostOwner::take_terminal`].
@@ -287,6 +290,7 @@ impl Drop for HostTerminal {
 }
 
 impl TaskHostOwner {
+    #[cfg(test)]
     fn authorize_process(
         &self,
         label: &'static str,
@@ -416,17 +420,55 @@ impl TaskHostOwner {
         if !self.is_live() {
             return Err(preview_notice("Terminal"));
         }
-        self.authorize_process("Launch session", &[cwd.to_path_buf()])?;
-        let env = self.live_terminal_env(workspace, cwd)?;
-        let command = command
-            .map(|command| self.ordinary_runtime_command(command, cwd, workspace, !bottom, cx));
-        let launch = self.live_launch_spec(cwd, command.as_deref(), &env)?;
+        #[cfg(test)]
+        let launch = if cx
+            .try_global::<crate::terminal_setup::ExerciseAgentShell>()
+            .is_none()
+        {
+            self.authorize_process("Launch session", &[cwd.to_path_buf()])?;
+            let env = self.live_terminal_env(workspace, cwd)?;
+            let command = command
+                .map(|command| self.ordinary_runtime_command(command, cwd, workspace, !bottom, cx));
+            self.live_launch_spec(cwd, command.as_deref(), &env)?
+        } else {
+            self.agent_shell(cwd, command, None, !bottom)?
+        };
+        #[cfg(not(test))]
+        let launch = {
+            let _ = (workspace, cx);
+            self.agent_shell(cwd, command, None, !bottom)?
+        };
         if !bottom {
             self.host.issue_caller(&target.session_uid);
         }
         Ok(launch)
     }
 
+    fn agent_shell(
+        &self,
+        cwd: &Path,
+        command: Option<&str>,
+        fallback: Option<&str>,
+        guidelines: bool,
+    ) -> Result<TerminalLaunch, String> {
+        if self.runtime.is_none() {
+            return Err(SHUT_DOWN.into());
+        }
+        let mut launch = TerminalLaunch {
+            cwd: Some(cwd.to_owned()),
+            startup_command: command.map(str::to_owned),
+            ensure_workspace_docs: guidelines
+                && command.is_some_and(gitterm_core::guidelines::starts_a_harness),
+            ..Default::default()
+        };
+        launch.prepare_on_agent(true, guidelines);
+        if let Some(prep) = &mut launch.agent_preparation {
+            prep.fallback_cwd = fallback.map(str::to_owned);
+        }
+        Ok(launch)
+    }
+
+    #[cfg(test)]
     fn ordinary_runtime_command(
         &self,
         command: &str,
@@ -454,6 +496,7 @@ impl TaskHostOwner {
         )
     }
 
+    #[cfg(test)]
     fn live_launch_spec(
         &self,
         cwd: &Path,
@@ -511,6 +554,17 @@ impl TaskHostOwner {
         source: gitterm_terminal::AgentTerminal,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
+        self.open_attached_terminal(tab, cwd, source, "Remote".into(), cx)
+    }
+
+    pub(super) fn open_attached_terminal(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        cwd: PathBuf,
+        source: gitterm_terminal::AgentTerminal,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
         self.authorize_remote_session()?;
         let target = session::Target {
             session_uid: tab
@@ -522,7 +576,12 @@ impl TaskHostOwner {
         };
         let session_id = target.session_uid.clone();
         let view = cx.new(|cx| {
-            crate::terminal_setup::launch_agent(source, crate::terminal_setup::Placement::Main, cx)
+            crate::terminal_setup::launch_agent(
+                source,
+                crate::terminal_setup::Placement::Main,
+                &title,
+                cx,
+            )
         });
         self.host.issue_caller(&session_id);
         self.terminals
@@ -531,7 +590,7 @@ impl TaskHostOwner {
             worker_attach: false,
             focus: true,
             session_id,
-            title: "Remote".into(),
+            title,
             cwd,
             startup_command: tab.startup_command.clone(),
             chat_session_id: tab.chat_session_id.clone(),
@@ -596,12 +655,7 @@ impl TaskHostOwner {
         if tab.task_id.is_some() {
             return self.open_mirror_worker_terminal(tab, cx);
         }
-        let mut cwd = PathBuf::from(&tab.dir);
-        if !cwd.is_dir()
-            && let Some(repo) = &tab.repo_dir
-        {
-            cwd = PathBuf::from(repo);
-        }
+        let cwd = PathBuf::from(&tab.dir);
         let preset_kind = tab.startup_command.as_deref().and_then(|command| {
             if provider_for_command(command) == WorkerProvider::Codex {
                 Some("codex")
@@ -716,20 +770,35 @@ impl TaskHostOwner {
                 "Conversation {id} is already open in another terminal"
             ));
         }
-        let authorized = self.authorize_process("Launch session", std::slice::from_ref(&cwd))?;
-        let env = self.live_terminal_env(workspace, &cwd)?;
-        let runtime = command
-            .as_deref()
-            .map(|command| self.ordinary_runtime_command(command, &cwd, workspace, true, cx));
-        self.host
-            .services()
-            .recheck(&authorized)
-            .and_then(|()| {
-                self.host
-                    .services()
-                    .recheck_git_work_trees(&authorized, &env)
-            })
-            .map_err(|e| e.notice().to_string())?;
+        #[cfg(test)]
+        let fixture_launch = |command: Option<&str>, cx: &App| {
+            let fixture_cwd = if cwd.is_dir() {
+                cwd.clone()
+            } else {
+                tab.repo_dir
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cwd.clone())
+            };
+            let authorized =
+                self.authorize_process("Launch session", std::slice::from_ref(&fixture_cwd))?;
+            let env = self.live_terminal_env(workspace, &fixture_cwd)?;
+            self.host
+                .services()
+                .recheck(&authorized)
+                .and_then(|()| {
+                    self.host
+                        .services()
+                        .recheck_git_work_trees(&authorized, &env)
+                })
+                .map_err(|error| error.notice().to_string())?;
+            let runtime = command.map(|command| {
+                self.ordinary_runtime_command(command, &fixture_cwd, workspace, true, cx)
+            });
+            self.live_launch_spec(&fixture_cwd, runtime.as_deref(), &env)
+        };
+        let agent_launch =
+            |command: Option<&str>| self.agent_shell(&cwd, command, tab.repo_dir.as_deref(), true);
         let launch_managed_terminal = |cx: &mut Context<Self>| {
             use gitterm_terminal::AgentTerminalSource;
             let source = if reattach_terminal
@@ -741,7 +810,14 @@ impl TaskHostOwner {
                     stop_on_close: true,
                 }
             } else {
-                let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
+                #[cfg(test)]
+                let launch = if self.terminal_spec_hook.is_some() {
+                    fixture_launch(command.as_deref(), cx)?
+                } else {
+                    agent_launch(command.as_deref())?
+                };
+                #[cfg(not(test))]
+                let launch = agent_launch(command.as_deref())?;
                 let workspace_uid = saved_workspace(workspace, cx)
                     .and_then(|workspace| workspace.workspace_uid.clone());
                 let catalog_workspace = workspace_uid.is_some()
@@ -763,11 +839,9 @@ impl TaskHostOwner {
                     launch.adopt_codex_session_id = adopt_codex_session_id;
                 }
                 if let Some(id) = preflight {
-                    let absent_runtime = absent_startup.startup_command.as_deref().map(|command| {
-                        self.ordinary_runtime_command(command, &cwd, workspace, true, cx)
-                    });
+                    let launch = agent_launch(absent_startup.startup_command.as_deref())?;
                     let absent = crate::terminal_setup::managed_start(
-                        self.live_launch_spec(&cwd, absent_runtime.as_deref(), &env)?,
+                        launch,
                         workspace_uid.clone(),
                         session_id.clone(),
                         agent_kind.into(),
@@ -775,7 +849,7 @@ impl TaskHostOwner {
                         catalog_workspace,
                         true,
                     )?;
-                    let executor = &self.servers.as_ref().ok_or(SHUT_DOWN)?.runtime;
+                    let executor = self.runtime.as_ref().ok_or(SHUT_DOWN)?;
                     let present_startup = RestoredStartup {
                         startup_command: command.clone(),
                         chat_session_id: chat_session_id.clone(),
@@ -795,6 +869,7 @@ impl TaskHostOwner {
                 crate::terminal_setup::launch_agent(
                     terminal,
                     crate::terminal_setup::Placement::Main,
+                    "Terminal",
                     cx,
                 )
             });
@@ -806,8 +881,9 @@ impl TaskHostOwner {
         let terminal = if use_agent {
             launch_managed_terminal(cx)?
         } else {
-            let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
-            spawn_fixture_terminal(&cwd, launch, cx)?
+            let launch = fixture_launch(command.as_deref(), cx)?;
+            let used_cwd = launch.cwd.clone().unwrap_or_else(|| cwd.clone());
+            spawn_fixture_terminal(&used_cwd, launch, cx)?
         };
         if let Some(id) = conversation {
             self.terminal_conversations
@@ -853,6 +929,7 @@ impl TaskHostOwner {
         })
     }
 
+    #[cfg(test)]
     fn live_terminal_env(
         &self,
         workspace: &str,
@@ -874,10 +951,11 @@ impl TaskHostOwner {
             .into_iter()
             .map(|(key, value)| (key.into(), value.into()))
             .collect();
-        self.servers.as_ref().ok_or(SHUT_DOWN)?;
+        self.runtime.as_ref().ok_or(SHUT_DOWN)?;
         Ok(env)
     }
 
+    #[cfg(test)]
     pub(crate) fn launch_instructions(
         &self,
         cwd: &Path,
@@ -894,15 +972,6 @@ impl TaskHostOwner {
             "instance-{}",
             self.host.services().task_mcp().instance_id()
         ));
-        if self.is_live()
-            && let Some(places) = &places
-            && let Err(error) = std::fs::create_dir_all(&places.docs_dir)
-        {
-            eprintln!(
-                "[guidelines] cannot create the work's docs folder {}: {error}",
-                places.docs_dir.display()
-            );
-        }
         gitterm_core::guidelines::launch_instructions(
             gitterm_core::guidelines::for_launch(root, cwd, workspace_off, instruction_file),
             places.as_ref(),
@@ -931,15 +1000,6 @@ impl TaskHostOwner {
                 })
                 .collect(),
             concurrency_limit: settings.max_concurrent_local_tasks,
-            directories: self.host.store().as_ref().map_or_else(Vec::new, |store| {
-                store
-                    .tasks()
-                    .iter()
-                    .filter_map(|task| task.worktree.path.as_ref())
-                    .filter(|path| path.is_dir())
-                    .cloned()
-                    .collect()
-            }),
             ..Default::default()
         }
     }

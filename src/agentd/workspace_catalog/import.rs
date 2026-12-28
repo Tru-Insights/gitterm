@@ -220,6 +220,21 @@ fn read_legacy_document(path: &Path) -> Result<Option<(Vec<u8>, SourceFile)>> {
     Ok(state_handoff::read_source_file(path)?)
 }
 
+/// Also used by a legacy folder rollback while the caller holds the desktop
+/// document lock. Keep all macOS reads of the legacy document at this boundary.
+pub(in crate::agentd) fn saved_legacy_rows(
+    root: &Path,
+) -> Result<Vec<gitterm_core::workspace_config::WorkspaceConfig<String>>> {
+    let Some((bytes, _)) = read_legacy_document(&root.join(LEGACY_DOCUMENT))? else {
+        return Ok(Vec::new());
+    };
+    let file: gitterm_core::workspace_config::WorkspacesFile<String> =
+        serde_json::from_slice(&bytes).map_err(|error| {
+            CatalogError::Invalid(format!("read saved workspace folders: {error}"))
+        })?;
+    Ok(file.workspaces)
+}
+
 pub(super) fn source_changed(activation: &Activation) -> bool {
     let result = fs::symlink_metadata(activation.source.join(LEGACY_DOCUMENT));
     match (&activation.source_file, result) {

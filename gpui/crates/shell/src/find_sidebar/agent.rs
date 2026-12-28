@@ -229,43 +229,41 @@ pub(super) async fn lookup_entries(
     Ok(rows)
 }
 
-pub(crate) async fn recent_folders(
+pub(crate) async fn recent_folders<Fut>(
     backend: &RemoteAgentBackend,
     max: usize,
-    filter: impl Fn(Vec<PathBuf>) -> Vec<PathBuf> + Send + Sync + 'static,
-) -> Result<Vec<PathBuf>, Box<Status>> {
+    filter: impl Fn(Vec<PathBuf>) -> Fut,
+) -> Result<Vec<PathBuf>, Box<Status>>
+where
+    Fut: std::future::Future<Output = Vec<PathBuf>>,
+{
     let mut client = backend.find_client().await?;
     let mut request = pb::FindQueryRequest {
         scope: Some(host_scope()),
         page_size: PAGE_SIZE,
         ..Default::default()
     };
-    let filter = std::sync::Arc::new(filter);
     let mut folders = Vec::new();
     loop {
         let page = client
             .query(backend.find_request(request.clone())?)
             .await?
             .into_inner();
-        let filter = filter.clone();
-        let candidates = tokio::task::spawn_blocking(move || {
-            filter(
-                page.entries
-                    .into_iter()
-                    .filter_map(|entry| entry.chat)
-                    .filter(|chat| !chat.dead_cwd)
-                    .map(|chat| {
-                        PathBuf::from(if chat.repo_root.is_empty() {
-                            chat.cwd
-                        } else {
-                            chat.repo_root
-                        })
+        let candidates = filter(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| entry.chat)
+                .filter(|chat| !chat.dead_cwd)
+                .map(|chat| {
+                    PathBuf::from(if chat.repo_root.is_empty() {
+                        chat.cwd
+                    } else {
+                        chat.repo_root
                     })
-                    .collect(),
-            )
-        })
-        .await
-        .map_err(|_| Status::internal("Recent folders worker stopped"))?;
+                })
+                .collect(),
+        )
+        .await;
         for folder in candidates {
             if !folders.contains(&folder) {
                 folders.push(folder);

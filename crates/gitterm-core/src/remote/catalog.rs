@@ -230,6 +230,9 @@ pub struct OwnerWorkspaceEdit {
     /// The workspace receiving a transient Work claim on this edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claims_new_chats: Option<String>,
+    /// STAGE9-FLOOR: older agents ignore this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_folder: Option<String>,
     pub closed: Vec<String>,
     pub order: Option<Vec<String>>,
     pub active_workspace: Option<usize>,
@@ -362,6 +365,11 @@ pub enum Mutation {
         reason: crate::park::WakeReason,
     },
     CommitOwnerEdit(OwnerWorkspaceEdit),
+    // STAGE9-FLOOR: older agents reject this operation.
+    EditRepo {
+        workspace_uid: String,
+        edit: crate::workspace_config::RepoEdit,
+    },
     PatchTabFields {
         workspace_uid: String,
         tabs: Vec<ChangedTabFields>,
@@ -394,6 +402,7 @@ impl Mutation {
         match self {
             Self::SetOpen(open) => Some(&open.workspace_uid),
             Self::PatchWorkspace { workspace_uid, .. }
+            | Self::EditRepo { workspace_uid, .. }
             | Self::EditDesktopTabs { workspace_uid, .. }
             | Self::PatchTabFields { workspace_uid, .. }
             | Self::MoveTab { workspace_uid, .. }
@@ -452,7 +461,7 @@ impl RemoteAgentBackend {
     }
 
     pub async fn catalog_snapshot(&self) -> Result<CatalogDocument, RemoteAgentClientError> {
-        let mut request = Request::new(CatalogSnapshotRequest {});
+        let mut request = Request::new(CatalogSnapshotRequest::default());
         self.authorize(&mut request)?;
         WorkspaceCatalogClient::new(self.channel().await?)
             .snapshot(request)
@@ -464,7 +473,15 @@ impl RemoteAgentBackend {
     pub async fn watch_catalog(
         &self,
     ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
-        let mut request = Request::new(CatalogSnapshotRequest {});
+        let mut request = Request::new(CatalogSnapshotRequest::default());
+        self.authorize(&mut request)?;
+        self.open_catalog_watch(request).await
+    }
+
+    pub(crate) async fn watch_owner_catalog(
+        &self,
+    ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(CatalogSnapshotRequest { repo_keys: true });
         self.authorize(&mut request)?;
         self.open_catalog_watch(request).await
     }
@@ -472,7 +489,7 @@ impl RemoteAgentBackend {
     pub async fn watch_catalog_stage7(
         &self,
     ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
-        let mut request = Request::new(CatalogSnapshotRequest {});
+        let mut request = Request::new(CatalogSnapshotRequest::default());
         self.authorize_stage7(&mut request)?;
         self.open_catalog_watch(request).await
     }
@@ -516,7 +533,16 @@ impl RemoteAgentBackend {
             .mutate(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|err| catalog_error("mutate workspace catalog", err))
+            .map_err(|err| {
+                // STAGE9-FLOOR: this is the legacy server's JSON decode error.
+                if matches!(mutation, Mutation::EditRepo { .. })
+                    && err.code() == tonic::Code::InvalidArgument
+                    && err.message() == "invalid workspace catalog operation"
+                {
+                    return RemoteAgentClientError::new(super::content::UPDATE_AGENT);
+                }
+                catalog_error("mutate workspace catalog", err)
+            })
     }
 
     pub async fn admit_catalog_checkout(
@@ -622,6 +648,7 @@ mod tests {
             }))
             .unwrap(),
             activation_json: Vec::new(),
+            repo_keys_follow: false,
         })
         .unwrap();
         let delta = |host: &str, rows| CatalogDelta {

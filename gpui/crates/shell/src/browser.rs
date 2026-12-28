@@ -292,44 +292,7 @@ fn host(cx: &App) -> Option<Host> {
     cx.try_global::<GpuiTaskHost>()?.0.read(cx).browser_host()
 }
 
-/// Apply the Live shell integration before handing the launch to the local agent.
-pub(crate) fn terminal_environment(launch: &mut gitterm_terminal::TerminalLaunch, cx: &App) {
-    let Some(host) = cx.try_global::<GpuiTaskHost>() else {
-        return;
-    };
-    // Live's interactive CLI launches also need Iced's shell integration
-    // (including the Codex wrapper), not just startup-command rewriting.
-    let owner = host.0.read(cx);
-    if owner.browser_host().is_some()
-        && !owner.host().services().is_preview()
-        && let Some(cwd) = launch.cwd.clone()
-    {
-        let values: Vec<_> = launch
-            .env
-            .iter()
-            .filter_map(|(k, v)| v.as_deref().map(|v| (k.as_str(), v)))
-            .collect();
-        let spec = gitterm_core::task_host::command::terminal_command(
-            &cwd,
-            launch.startup_command.as_deref(),
-            &values,
-            owner.host().services().state_root(),
-            gitterm_browser::browser_mcp::configure_browser_command,
-        );
-        launch.program = spec.program;
-        launch.args = spec.args;
-        launch
-            .env
-            .extend(spec.env.into_iter().map(|(k, v)| (k, Some(v))));
-        launch.startup_command = None;
-    }
-}
-
-pub(crate) fn bottom_label(cwd: &std::path::Path) -> String {
-    let root = cwd
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .unwrap_or(cwd);
+pub(crate) fn bottom_label(root: &std::path::Path) -> String {
     let repo = root
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

@@ -2640,6 +2640,7 @@ dependencies = [
 name = "gitterm-gpui-chat"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "gitterm-core",
  "gpui-component",
  "gpui-kit",
@@ -2692,6 +2693,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "objc2-web-kit",
+ "plist",
  "raw-window-handle",
  "security-framework",
  "serde",
@@ -2702,6 +2704,7 @@ dependencies = [
  "tokio-stream",
  "toml 0.8.23",
  "tonic",
+ "url",
  "uuid",
 ]
 
@@ -2741,6 +2744,7 @@ dependencies = [
  "hyper 0.14.32",
  "hyper-util",
  "libc",
+ "notify",
  "objc2 0.5.3",
  "plist",
  "portable-pty",
@@ -2752,6 +2756,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-words",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",

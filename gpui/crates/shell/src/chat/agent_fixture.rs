@@ -62,7 +62,7 @@ impl AgentFixture {
     }
 
     pub(crate) fn start(home: &Path, desktop: &Path, temporary: &Path) -> Self {
-        Self::start_with_presentation(home, desktop, temporary, None)
+        Self::start_with_presentation(home, desktop, temporary, None, false)
     }
 
     pub(crate) fn start_for_stage4_audit(
@@ -71,7 +71,15 @@ impl AgentFixture {
         temporary: &Path,
         presentation: &Path,
     ) -> Self {
-        Self::start_with_presentation(home, desktop, temporary, Some(presentation))
+        Self::start_with_presentation(home, desktop, temporary, Some(presentation), false)
+    }
+
+    pub(crate) fn start_with_distinct_bearer(
+        home: &Path,
+        desktop: &Path,
+        temporary: &Path,
+    ) -> Self {
+        Self::start_with_presentation(home, desktop, temporary, None, true)
     }
 
     fn start_with_presentation(
@@ -79,6 +87,7 @@ impl AgentFixture {
         desktop: &Path,
         temporary: &Path,
         presentation: Option<&Path>,
+        distinct_bearer: bool,
     ) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));
@@ -108,7 +117,14 @@ impl AgentFixture {
         )
         .unwrap();
         drop((socket, task_mcp, browser_mcp));
-        let fixture = Self::spawn(home, desktop, temporary, presentation, service);
+        let fixture = Self::spawn(
+            home,
+            desktop,
+            temporary,
+            presentation,
+            service,
+            distinct_bearer,
+        );
         let source = desktop.canonicalize().unwrap();
         let backend = fixture.catalog_owner();
         tokio::runtime::Builder::new_current_thread()
@@ -139,6 +155,7 @@ impl AgentFixture {
             temporary,
             Some(presentation),
             home.join(".config/gitterm-v6-agent"),
+            false,
         )
     }
 
@@ -148,6 +165,7 @@ impl AgentFixture {
         temporary: &Path,
         presentation: Option<&Path>,
         service: PathBuf,
+        distinct_bearer: bool,
     ) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));
@@ -195,6 +213,9 @@ wait "$child"
                     temporary.display()
                 ),
             );
+        if distinct_bearer {
+            command.arg("--token").arg(uuid::Uuid::new_v4().to_string());
+        }
         if let Some(presentation) = presentation {
             command
                 .env("GITTERM_GPUI_CONFIG_DIR", presentation)
@@ -302,6 +323,49 @@ fn ci_builds_the_root_agent_before_the_gpui_fixture_suite() {
         .find("scripts/cargo.sh test --manifest-path gpui/Cargo.toml")
         .unwrap();
     assert!(build < fixture && fixture < test);
+}
+
+#[test]
+#[ignore = "set GITTERM_V6_FIXTURE_AGENT to a pre-repo-keys agent, such as 2b487c53"]
+fn older_agent_reports_repo_settings_unavailable_after_catalog_connects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let source = root.join("desktop");
+    let checkout = root.join("checkout");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    fs::write(
+        source.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{"name":"Fixture", "abbrev":"F", "color":"blue", "dir":checkout, "tabs":[]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_agent, desktop) = AgentFixture::desktop(&root, &source);
+    let (initial, mut updates) = desktop.repo_keys().unwrap().subscribe();
+    let update = if initial.error.is_some() {
+        initial
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                (*tokio::time::timeout(Duration::from_secs(10), updates.recv())
+                    .await
+                    .unwrap()
+                    .unwrap())
+                .clone()
+            })
+    };
+    assert_eq!(
+        update.error.as_deref(),
+        Some("Repo settings need an updated agent")
+    );
+    assert!(!update.replace);
+    assert!(update.rows.is_empty());
 }
 
 #[test]
@@ -601,6 +665,8 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
             rows: 24,
             adopt_codex_session_id: None,
             local_browser: false,
+            ensure_workspace_docs: false,
+            preparation: None,
         };
         let mut outside = launch.clone();
         outside.cwd = root.to_string_lossy().into_owned();
@@ -789,7 +855,7 @@ fn settled_selection_skips_catalog() {
     // Another device selects "One" (tab and folds) in the catalog: this
     // device stays on "Two".
     let document = runtime.block_on(backend.catalog_snapshot()).unwrap();
-    runtime
+    let receipt = runtime
         .block_on(backend.mutate_catalog(
             document.catalog_id,
             document.revision,
@@ -801,7 +867,24 @@ fn settled_selection_skips_catalog() {
             },
         ))
         .unwrap();
-    // A structural edit reaches the catalog (and refreshes this store).
+    // Wait for this store's publication before editing against the new revision.
+    let mut publication = store.watch_catalog().unwrap();
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            publication.wait_for(|update| {
+                update
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|(revision, _)| *revision >= receipt.revision)
+            }),
+        )
+        .await
+        .expect("external catalog selection reached the desktop store")
+        .unwrap();
+    });
+    // A structural edit reaches the catalog.
     let renamed = store
         .try_edit_workspaces(|file| {
             file.workspaces[0].name = "Renamed".into();

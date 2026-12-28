@@ -203,6 +203,7 @@ fn decode(event: CatalogWatchEvent) -> Result<Event, String> {
                 order: delta.order,
             })
         }
+        Some(Wire::RepoKeys(_)) => Err("Unexpected remote repo keys update".into()),
         None => Err("Host workspace event was empty".into()),
     }
 }

@@ -188,13 +188,45 @@ impl git_term_agent_server::GitTermAgent for Fixture {
                 data: vec![0, 255],
                 total_size: 9,
                 truncated: true,
+                ..Default::default()
             }),
             Ok(ReadFileChunk {
                 data: vec![128],
                 total_size: 9,
                 truncated: true,
+                ..Default::default()
             }),
         ]))))
+    }
+    async fn list_documents(
+        &self,
+        _request: Request<ListDocumentsRequest>,
+    ) -> Result<Response<ListDocumentsResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
+    async fn workspace_folder(
+        &self,
+        _: Request<WorkspaceFolderRequest>,
+    ) -> Result<Response<WorkspaceFolderResponse>, Status> {
+        Err(Status::unimplemented("workspace folder"))
+    }
+    async fn folder_facts(
+        &self,
+        _: Request<FolderFactsRequest>,
+    ) -> Result<Response<FolderFactsResponse>, Status> {
+        Err(Status::unimplemented("folder facts"))
+    }
+    async fn list_provider_config(
+        &self,
+        _: Request<ListProviderConfigRequest>,
+    ) -> Result<Response<ListProviderConfigResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
+    async fn ensure_guidelines(
+        &self,
+        _: Request<EnsureGuidelinesRequest>,
+    ) -> Result<Response<EnsureGuidelinesResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
     }
     async fn git_status(
         &self,

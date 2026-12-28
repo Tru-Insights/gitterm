@@ -21,6 +21,35 @@ fn start(dir: &Path) -> RemoteAcpChatStart {
     .unwrap()
 }
 
+#[tokio::test]
+async fn closing_saved_acp_queues_its_snapshot_cleanup_once() {
+    let root = tempfile::tempdir().unwrap();
+    let chats = ClaudeChatRegistry::new(Default::default());
+    let local = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+    let (send, mut close_jobs) = tokio::sync::mpsc::unbounded_channel();
+    local.install_snapshot_maintenance(send);
+    let mut start = start(root.path());
+    start.resume = Some("fixture-conversation".into());
+    let record = record_from_start(
+        format!("acp-{SESSION}"),
+        &workspace(root.path()),
+        root.path().to_string_lossy().into_owned(),
+        start,
+        AcpAgent::OpenCode,
+    );
+    local
+        .records
+        .lock()
+        .unwrap()
+        .insert(record.chat_id.clone(), record);
+    local.stop_acp(SESSION, true).unwrap();
+    let job = close_jobs.try_recv().unwrap();
+    assert_eq!(job.id, "fixture-conversation");
+    assert_eq!(job.checkout, root.path());
+    local.stop_acp(SESSION, true).unwrap();
+    assert!(close_jobs.try_recv().is_err());
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn acp_refuses_the_legacy_workspace_when_the_catalog_is_inactive() {

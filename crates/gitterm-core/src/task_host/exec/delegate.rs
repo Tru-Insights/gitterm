@@ -427,6 +427,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                         },
                         timestamp.clone(),
                     );
+                    record.workspace_uid = self.callers.task_workspace_uid(
+                        caller.as_deref(),
+                        &record.workspace.name,
+                        &resolution.repository.top_level,
+                    );
                     record.created_by = Some(TaskCreator {
                         kind: TaskCreatorKind::Coordinator,
                         session_id: caller.clone(),

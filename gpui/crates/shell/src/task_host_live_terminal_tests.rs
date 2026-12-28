@@ -240,7 +240,7 @@ fn terminal_agent_fixture(
     tokio::sync::mpsc::UnboundedSender<crate::local_agent::Command>,
 ) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let agent = crate::chat::agent_fixture::AgentFixture::start(
+    let agent = crate::chat::agent_fixture::AgentFixture::start_with_distinct_bearer(
         &home, agent_desktop, fixture.iced.parent().unwrap(),
     );
     let (config, _) = fixture.config();
@@ -401,6 +401,13 @@ fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAp
     cx.background_executor.allow_parking();
     let (fixture, git) = fixture();
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    // The fixture desktop store and agent import the same legacy row independently.
+    // Give them its saved identity before either writer can assign a different one.
+    let path = fixture.iced.join("workspaces.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    document["workspaces"][0]["workspace_uid"] = json!("fixture-terminal-workspace");
+    std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
     let (agent, host, _commands) = terminal_agent_fixture(&fixture, &fixture.iced, cx);
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     let (pane, view, old_uid) = shell.update_in(vcx, |shell, window, cx| {

@@ -651,21 +651,6 @@ fn tru274_ev128_workspace_created_restores_folder_settings_and_claude(cx: &mut T
     host.update(cx, |host, _| host.shutdown());
 }
 
-fn tru274_terminal_title(
-    terminal: &Entity<gitterm_terminal::TerminalView>,
-    title: &str,
-    cx: &mut gpui::VisualTestContext,
-) {
-    terminal.read_with(cx, |v, _| assert!(v.write_input_bytes(format!("\x1b]2;{title}\x07\n").as_bytes())));
-    // An inert cat PTY echoes OSC bytes. Drain the real terminal event adapter.
-    for _ in 0..20 {
-        cx.run_until_parked();
-        cx.update(|window, cx| terminal.update(cx, |v, cx| v.process_events(window, cx)));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    cx.run_until_parked();
-}
-
 #[gpui::test]
 fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppContext) {
     if child("tru274_row41_terminal_cd_moves_files_git_and_resets_polling") { return; }
@@ -681,15 +666,14 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
     let (host, _) = golive19_start(&fixture, cx);
     let _specs = golive19_capture(&host, cx);
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
-    let (owner, session, terminal) = shell.read_with(cx, |s, cx| {
+    let (owner, session, pane) = shell.read_with(cx, |s, cx| {
         let session = s.active(cx).active_session.unwrap();
-        let pane = s.active(cx).panes[&crate::session_pane_id(session)].read(cx);
-        let crate::pane::PaneContent::Terminal(terminal) = &pane.content else { panic!("terminal mounted") };
-        (s.owner.clone(), session, terminal.clone())
+        let pane = s.active(cx).panes[&crate::session_pane_id(session)].clone();
+        (s.owner.clone(), session, pane)
     });
     let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, &git.repo, &[&other]);
     owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
-    tru274_terminal_title(&terminal, &format!("{} (shell)", cwd.display()), cx);
+    pane.update(cx, |pane, cx| pane.terminal_directory_changed(&cwd, cx));
     wait_until(cx, |cx| owner.read_with(cx, |o, _| o.model.session_contexts[&session].cwd == cwd && o.model.workspaces[0].checked));
     owner.read_with(cx, |o, _| {
         assert_eq!(o.model.session_contexts[&session].terminal_dir.as_ref(), Some(&cwd));
@@ -697,13 +681,13 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
         assert!(o.model.workspaces[0].status.is_git_repo);
         assert_eq!(o.files[&crate::WorkspaceId::fixture(1)].root, cwd);
     });
-    // A duplicate title must not reset an already completed poll.
-    tru274_terminal_title(&terminal, &cwd.to_string_lossy(), cx);
+    // Repeating a host folder event must not reset an already completed poll.
+    pane.update(cx, |pane, cx| pane.terminal_directory_changed(&cwd, cx));
     assert!(owner.read_with(cx, |o, _| o.model.workspaces[0].checked));
     let nested = git.repo.join("nested");
     std::fs::create_dir(&nested).unwrap();
     for destination in [&git.repo, &nested, &cwd] {
-        tru274_terminal_title(&terminal, &destination.to_string_lossy(), cx);
+        pane.update(cx, |pane, cx| pane.terminal_directory_changed(destination, cx));
         wait_until(cx, |cx| owner.read_with(cx, |o, _| {
             o.model.workspaces[0].checked && o.model.session_contexts[&session].cwd == *destination
         }));
@@ -764,7 +748,7 @@ fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut Test
         assert_eq!(catalog.active, catalog.open().nth(saved.active_workspace).map(|(id, _)| id));
         assert_eq!(serde_json::to_value(catalog.workspaces()).unwrap(), serde_json::to_value(&saved.workspaces).unwrap());
         assert_eq!(serde_json::to_value(catalog.closed()).unwrap(), serde_json::json!([]));
-        assert_eq!(serde_json::to_value(&catalog.repos).unwrap(), serde_json::to_value(&saved.repos).unwrap());
+        assert_eq!(serde_json::to_value(catalog.repos.as_ref()).unwrap(), serde_json::to_value(&saved.repos).unwrap());
     });
     expected.workspaces[1].tabs.push(saved.workspaces[1].tabs[2].clone());
     expected.workspaces[1].active_tab = Some(2);

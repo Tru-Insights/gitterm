@@ -300,7 +300,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
-const MINI: &str = "fixture-mini";
+pub(crate) const MINI: &str = "fixture-mini";
 const LOCAL_SESSION: &str = "fixture-local-chat";
 const MINI_SESSION: &str = "fixture-mini-chat";
 const MINI_WORKER: &str = "fixture-mini-worker";
@@ -577,10 +577,11 @@ pub(crate) fn install_mirror_watch(
     wire
 }
 
-pub(crate) fn install_budget_watch(cx: &mut TestAppContext) -> Wire {
-    let wire = Wire::default();
-    cx.update(|cx| install_backends(cx, &wire, None));
-    wire
+pub(crate) fn install_budget_watches(cx: &mut TestAppContext) -> (Wire, Wire) {
+    let local = Wire::default();
+    let mini = Wire::default();
+    cx.update(|cx| install_backends(cx, &local, Some(&mini)));
+    (local, mini)
 }
 
 impl Wire {

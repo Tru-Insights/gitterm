@@ -36,6 +36,7 @@ impl Request {
         }
     }
 
+    #[cfg(test)]
     fn document(&self) -> content::Document {
         let root = self.root();
         let (markdown, error) = match self.name.as_deref() {
@@ -59,6 +60,57 @@ impl Request {
                 }
             }
         };
+        self.render(
+            serde_json::json!(plans::list_documents(&root).plans),
+            markdown,
+            error,
+        )
+    }
+
+    async fn load_from_agent(
+        self,
+        owner: content::client::OwnerAgent,
+        uid: String,
+    ) -> Result<content::Document, String> {
+        let agent = owner.connect().await?;
+        let rows = agent.documents(uid.clone()).await?;
+        let (rows, kind) = match self.source {
+            DocumentSource::Plans => (rows.plans, "plans"),
+            DocumentSource::Docs => (rows.docs, "docs"),
+        };
+        let markdown = if let Some(name) = self.name.as_deref() {
+            if !plans::is_safe_relative_md_path(name) {
+                return Err("Invalid document path.".into());
+            }
+            let root = self.root();
+            let file = root.join(name);
+            let target = content::client::Target::new(uid, kind.into(), &root, &file)?;
+            let file = agent.read_document(target).await?;
+            if file.truncated {
+                return Err(gitterm_core::remote::content::UPDATE_AGENT.into());
+            }
+            let text = String::from_utf8_lossy(&file.bytes);
+            Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || {
+            let entries: Vec<_> = rows
+                .into_iter()
+                .map(|row| serde_json::json!({"name": row.name, "title": row.title}))
+                .collect();
+            self.render(serde_json::json!(entries), markdown, None)
+        })
+        .await
+        .map_err(|error| format!("Render documents: {error}"))
+    }
+
+    fn render(
+        &self,
+        rows: serde_json::Value,
+        markdown: Option<String>,
+        error: Option<String>,
+    ) -> content::Document {
         let mut query = format!(
             "theme={}&nav=hide",
             if self.dark { "dark" } else { "light" }
@@ -74,7 +126,7 @@ impl Request {
         let data = serde_json::json!({
             "query": query,
             "route": format!("/{}", self.source.route_segment()),
-            "plans": plans::list_documents(&root).plans,
+            "plans": rows,
             "name": self.name,
             "markdown": markdown,
             "error": error,
@@ -196,15 +248,32 @@ impl Shell {
             source: request.root(),
         };
         self.plans_request = Some(request.clone());
+        let uid = self
+            .owner
+            .read(cx)
+            .iced_workspace(request.workspace)
+            .and_then(|row| row.workspace_uid.clone());
+        let owner = content::client::OwnerAgent::for_app(cx);
+        let runtime = self.owner.read(cx).repo_executor();
+        #[cfg(test)]
+        let fixture = cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .is_none();
+        #[cfg(test)]
+        let background = cx.background_executor().clone();
+        let prepare = async move {
+            #[cfg(test)]
+            if fixture {
+                return Ok(background.spawn(async move { request.document() }).await);
+            }
+            let owner = owner?;
+            let uid = uid.ok_or("This workspace has no catalog identity.")?;
+            let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+            content::client::run(runtime.handle(), request.load_from_agent(owner, uid)).await
+        };
         self.plans_content.update(cx, |content, cx| {
-            content.open_prepared(
-                SURFACE.into(),
-                origin,
-                move || Ok(request.document()),
-                window,
-                cx,
-            );
-            content.select(Some(SURFACE.into()));
+            content.open_prepared(SURFACE.into(), origin, prepare, window, cx);
+            content.select(Some(SURFACE.into()), cx);
         });
     }
 

@@ -41,6 +41,11 @@ pub mod worker_process;
 /// Leave room for terminal descriptors and the ordinary desktop/agent workload.
 #[cfg(unix)]
 pub fn raise_open_file_limit() -> std::io::Result<()> {
+    raise_open_file_limit_to(4096)
+}
+
+#[cfg(unix)]
+pub fn raise_open_file_limit_to(requested: libc::rlim_t) -> std::io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -49,7 +54,7 @@ pub fn raise_open_file_limit() -> std::io::Result<()> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let target = limit.rlim_max.min(4096);
+    let target = limit.rlim_max.min(requested);
     if limit.rlim_cur < target {
         limit.rlim_cur = target;
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
@@ -72,8 +77,6 @@ pub mod workers;
 
 #[cfg(feature = "runtime")]
 pub mod gh_identity;
-#[cfg(feature = "runtime")]
-pub mod log_server;
 #[cfg(feature = "runtime")]
 pub mod loopback;
 #[cfg(feature = "runtime")]

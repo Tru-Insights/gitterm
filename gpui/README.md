@@ -23,7 +23,7 @@ The shell acquires the preview root's lifetime lock before opening its writer,
 seeding tasks, binding servers or starting children. Quit (including ⌘Q, menu
 Quit, Dock Quit, logout and the last window closing) runs GPUI's main-thread entity shutdown first,
 then the named writer, chat, host/reaper, status/review and terminal completion
-barrier, releases the marker and lock, and finally requests platform termination.
+barrier, releases the lifetime lock, and finally requests platform termination.
 Startup errors also drain and release ownership, show a native GPUI error prompt
 with the message and preview root, and exit non-zero after dismissal.
 Browser shutdown closes tool admission, drains accepted requests, stops engine
@@ -31,11 +31,11 @@ sessions even if Chrome has already exited, then gracefully closes owned Chrome.
 Each wait is bounded and reports its phase on a timeout; no process signalling
 is added by this ownership barrier.
 
-An interrupted or timed-out shutdown leaves `.gpui-shutdown-pending` in that
-preview root. Replacement startup checks each recorded launch's PID and birth
-time using native process info. It refuses and names any matching live launch;
-when none remain it starts normally and logs one recovery line. Unrecorded
-surviving descendants cannot be ruled out by this policy. Browser profile
+The desktop shutdown barrier is in memory. If a previous version left
+`.gpui-shutdown-pending`, replacement startup checks each recorded launch's PID
+and birth time. A matching live launch blocks startup. The agent still
+checks the legacy marker before importing tasks.
+Browser profile
 ownership refuses startup only when Chrome's `SingletonLock` names a live process
 whose executable is Chrome. Stale or broken singleton artifacts are left intact
 for Chrome to handle; GitTerm never deletes them or kills their named processes.
@@ -152,6 +152,20 @@ as the dependency check does.
 
 ### Versioned package, install and rollback
 
+Run the Stage 8 release check before installing. Pass a disposable build of
+the pre-Stage 8 agent from `56625bff73dc319fbf6cf41a1bdd4b79a6c8fa2a`.
+The check uses isolated state and scratch launchd labels. It prints a result
+and log path for each gate and exits nonzero for a failure or skip.
+
+```sh
+scripts/check-stage8-release.sh /absolute/path/to/pre-stage8/gitterm-v6-agent
+```
+
+Stage 8 still has an offline Viewer release blocker. The Viewer retains the
+file and marks it stale. Its Browser button can still dispatch while the
+agent is unavailable, and the open file stays stale after the agent returns.
+The release check exercises both behaviors.
+
 Build, verify, and install from the repository root (macOS):
 
 ```sh
@@ -173,11 +187,11 @@ files. The shell's native standard About panel uses these same Info.plist keys,
 so the displayed version identifies the installed bundle without a separate
 compiled version string. The packaging test covers clean and dirty stamps.
 
-The installer refuses if any `gitterm-gpui` executable or GitTerm GPUI bundle
-executable is running. Quit GPUI before installation or rollback. Before
-replacing the bundle, the installer verifies the staged app and asks a running
-Iced GitTerm V6 to quit normally. If Iced stays open, the installer names the
-blocking PID and exits. Finish quitting Iced and retry the same command.
+Quit GPUI before installation or rollback. The installer requests normal
+Quit from the installed GPUI and refuses replacement if another GPUI copy
+is running. It verifies the staged app and asks a running Iced GitTerm V6
+to quit normally. If Iced stays open, the installer names the blocking PID
+and exits. Finish quitting Iced and retry the same command.
 
 After the GPUI bundle is verified in place, the installer rechecks that Iced
 has exited. It retires verified legacy bundles directly in `~/Applications`,
@@ -196,6 +210,110 @@ Only those GPUI backups are pruned. Final signature failure restores the old
 app. Concurrent script installs are locked; after an interrupted/crashed script,
 inspect `.gitterm-gpui-install.lock` and any staging/backup before removing the
 stale lock. Do not launch GPUI while installation is in progress.
+
+The installer also installs or updates the local agent. Install on one Mac
+first. Proceed to the second after the first reports `done` for the same
+package. Before opening the Stage 8 desktop, check that both agents advertise
+`content_v1`, `artifacts_v1`, `logs_v1` and `image_stream_v1`.
+
+- **Waiting for open work.** The new GPUI bundle is installed and the old
+  agent keeps serving. A Stage 8 agent applies a waiting update by itself
+  when open work ends. For the first transition from an older agent, run the
+  installed bundle's update command after open work ends. A forced restart
+  ends chats mid-turn or waiting for an answer, workers, runs, open
+  delegations, terminals and Preview agents. The installer passes
+  `--restart-agent` to this agent command when you request a restart.
+
+  ```sh
+  app="$HOME/Applications/GitTerm GPUI.app"
+  "$app/Contents/MacOS/gitterm-v6-agent" update --package "$app" --restart-agent
+  ```
+
+  To apply the first transition once work has ended, omit `--restart-agent`.
+- **Agent unavailable.** Settings shows **Start agent** for a stopped
+  installation. A crash loop shows the last exit code and offers the agent
+  log and rollback command. A token mismatch offers the repair command.
+  An older agent offers the install command and the command that ends open
+  terminals.
+- **Agent update failed or rolled back.** The script exits nonzero and
+  reports the agent result. The GPUI bundle is already installed. The
+  guard restores the previous executable and plist when the candidate fails
+  during startup. Use `--retry-failed-package` only for an explicit retry of
+  that package.
+
+To restore the agent after the first Stage 8 update has finished (`done`),
+quit GitTerm and run the offline restore below. It puts back the pre-Stage 8
+executable and LaunchAgent plist kept by that update. Use this pair only
+until the next agent update, which replaces both retained files. After that,
+your own pre-update backup is the only copy of the pre-Stage 8 pair.
+If the restore is interrupted, rerun both blocks from the top. The retained
+pair stays available throughout the restore.
+
+```sh
+agent_label=com.cree8.gitterm.v6.agent
+agent_plist="$HOME/Library/LaunchAgents/$agent_label.plist"
+```
+
+```sh
+(
+    set -eu
+    domain="gui/$(id -u)"
+    agent="$HOME/.local/bin/gitterm-v6-agent"
+    retained_plist="$HOME/.config/gitterm-v6-agent/.agent-update-retained.plist"
+    test -x "$agent.prev"
+    test -s "$retained_plist"
+    /usr/bin/codesign --verify --strict "$agent.prev"
+    for label in "$agent_label.update-guard" "$agent_label"; do
+        job="$domain/$label"
+        attempts=0
+        while :; do
+            if /bin/launchctl print "$job" >/dev/null 2>&1; then
+                if [ "$attempts" -eq 0 ]; then /bin/launchctl bootout "$job"; fi
+            elif [ "$?" -eq 113 ]; then
+                break
+            else
+                echo "Could not inspect $job." >&2
+                exit 1
+            fi
+            attempts=$((attempts + 1))
+            if [ "$attempts" -eq 10 ]; then
+                echo "$job is still loaded." >&2
+                exit 1
+            fi
+            sleep 1
+        done
+    done
+    cp -p "$agent.prev" "$agent.restore"
+    mv -f "$agent.restore" "$agent"
+    cp -p "$retained_plist" "$agent_plist.restore"
+    mv -f "$agent_plist.restore" "$agent_plist"
+    /bin/launchctl bootstrap "$domain" "$agent_plist"
+)
+```
+
+The remaining update guard plist can load at the next login. The guard reads
+the finalized receipt and exits without changing the restored installation.
+You can run the installer again when you are ready to update.
+
+This restores the executable and plist while keeping current saved data.
+Restoring the saved data from your backup also discards work saved after that
+backup, including workspace edits, new tasks, and changes to saved chats.
+
+During the first transition, use the Stage 8 installer's guarded rollback
+while the receipt is activating or starting:
+
+```sh
+scripts/install-gpui.sh --rollback-agent --before-done
+```
+
+After a later update, the regular rollback requires a verified retained
+pair that supports the active stores:
+
+```sh
+scripts/install-gpui.sh --rollback-agent
+```
+
+To restore the desktop bundle, run:
 
 ```sh
 scripts/install-gpui.sh --rollback

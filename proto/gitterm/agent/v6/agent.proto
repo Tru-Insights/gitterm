@@ -2,6 +2,129 @@ syntax = "proto3";
 
 package gitterm.agent.v6;
 
+// Health projection. Lifecycle actions are separate from this read-only watch.
+service Lifecycle {
+  rpc Watch(WatchHealthRequest) returns (stream AgentHealth);
+  rpc RequestUpdate(RequestAgentUpdateRequest) returns (AgentUpdateReceipt);
+  rpc CancelUpdate(CancelAgentUpdateRequest) returns (AgentUpdateReceipt);
+}
+
+message WatchHealthRequest {}
+
+message RequestAgentUpdateRequest {
+  string request_id = 1;
+  AgentUpdatePolicy policy = 2;
+  bool retry_failed_package = 3;
+  // A Now request with counts may close admission only if they still match.
+  AgentActivity expected_activity = 4;
+}
+
+message CancelAgentUpdateRequest {
+  string request_id = 1;
+}
+
+enum AgentUpdatePolicy {
+  AGENT_UPDATE_POLICY_UNSPECIFIED = 0;
+  AGENT_UPDATE_POLICY_WHEN_IDLE = 1;
+  AGENT_UPDATE_POLICY_NOW = 2;
+}
+
+message AgentUpdateReceipt {
+  string request_id = 1;
+  string from_version = 2;
+  string to_version = 3;
+  string sha256 = 4;
+  AgentUpdatePolicy policy = 5;
+  string state = 6;
+  AgentUpdateError last_error = 7;
+  repeated string blocked_by = 8;
+}
+
+message AgentUpdateError {
+  string code = 1;
+  string detail = 2;
+  string sha256 = 3;
+}
+
+message AgentHealth {
+  string agent_version = 1;
+  uint32 protocol = 2;
+  repeated string capabilities = 3;
+  // The installation and its activity are available only on local owner proof.
+  optional string root = 4;
+  optional string endpoint = 5;
+  LifecycleState state = 6;
+  AgentActivity activity = 7;
+  AgentUpdateReceipt pending_update = 8;
+  AgentUpdateReceipt last_update = 9;
+  AgentUpdateError last_error = 10;
+  RemoteAccessStatus remote_access = 11;
+}
+
+message RemoteAccessStatus {
+  RemoteAccessState state = 1;
+  string address = 2;
+  string os_error = 3;
+}
+
+enum RemoteAccessState {
+  REMOTE_ACCESS_STATE_UNSPECIFIED = 0;
+  REMOTE_ACCESS_STATE_READY = 1;
+  REMOTE_ACCESS_STATE_WAITING_FOR_ADDRESS = 2;
+  REMOTE_ACCESS_STATE_BIND_FAILED = 3;
+}
+
+enum LifecycleState {
+  LIFECYCLE_STATE_UNSPECIFIED = 0;
+  LIFECYCLE_STATE_READY = 1;
+  LIFECYCLE_STATE_UPDATE_PENDING = 2;
+  LIFECYCLE_STATE_DRAINING = 3;
+  LIFECYCLE_STATE_ACTIVATING = 4;
+  LIFECYCLE_STATE_STARTING = 5;
+  LIFECYCLE_STATE_RESTORING = 6;
+}
+
+message AgentActivity {
+  uint64 chats_busy = 1;
+  uint64 chats_awaiting_input = 2;
+  uint64 workers = 3;
+  uint64 runs = 4;
+  uint64 delegations_open = 5;
+  uint64 terminals = 6;
+  uint64 preview_agents = 7;
+}
+
+// Only served on the mutually authenticated local-owner listener.
+service Preview {
+  rpc PreviewAgent(PreviewAgentRequest) returns (stream PreviewAgentEndpoint);
+}
+
+message PreviewAgentRequest {
+  string root = 1;
+  string package = 2;
+  oneof kind {
+    PreviewTasks tasks = 3;
+    PreviewClaude claude = 4;
+  }
+}
+
+message PreviewTasks {}
+
+message PreviewClaude {
+  string cwd = 1;
+  string uid = 2;
+  // PreviewTools JSON. Passed through stdin, never logged or passed in argv.
+  bytes tools = 3;
+  // The desktop's executable search path, in native Unix bytes.
+  bytes search_path = 4;
+}
+
+message PreviewAgentEndpoint {
+  string address = 1;
+  string token_file = 2;
+  string workspace_uid = 3;
+}
+
 service GitTermAgent {
   // Local app registration and delivery, capability "local_host".
   rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
@@ -21,8 +144,15 @@ service GitTermAgent {
   // Local owner only, capability "chat_facts_v1".
   rpc ListChatFacts(ListChatFactsRequest) returns (ListChatFactsResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  // Local owner only, capability "folder_facts_v1".
+  rpc FolderFacts(FolderFactsRequest) returns (FolderFactsResponse);
+  // Local owner only. Used while the desktop still writes the legacy document.
+  rpc WorkspaceFolder(WorkspaceFolderRequest) returns (WorkspaceFolderResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
+  rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
+  rpc ListProviderConfig(ListProviderConfigRequest) returns (ListProviderConfigResponse);
+  rpc EnsureGuidelines(EnsureGuidelinesRequest) returns (EnsureGuidelinesResponse);
   rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
   rpc GitDiff(GitDiffRequest) returns (GitDiffResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
@@ -57,6 +187,74 @@ service GitTermAgent {
   // Forget a paired phone: its token stops working and its open sockets
   // close at once.
   rpc RevokePhone(RevokePhoneRequest) returns (RevokePhoneResponse);
+}
+
+// Separate from the legacy agent service so only this service accepts large
+// image and HTML requests.
+service Artifacts {
+  rpc CreateArtifact(CreateArtifactRequest) returns (CreateArtifactResponse);
+  rpc OpenInEditor(OpenInEditorRequest) returns (OpenInEditorResponse);
+  rpc PrepareImage(PrepareImageRequest) returns (PrepareImageResponse);
+  rpc PrepareImageStream(stream PrepareImagePart) returns (PrepareImageResponse);
+}
+
+service TerminalLogs {
+  rpc OpenTerminalLogs(OpenTerminalLogsRequest) returns (OpenTerminalLogsResponse);
+}
+
+message OpenTerminalLogsRequest {}
+
+message OpenTerminalLogsResponse {
+  string url = 1;
+}
+
+message CreateArtifactRequest {
+  string request_id = 1;
+  bytes html = 2;
+  string name_hint = 3;
+}
+
+message CreateArtifactResponse {
+  string path = 1;
+}
+
+message OpenInEditorRequest {
+  string request_id = 1;
+  string workspace_uid = 2;
+  string root_id = 3;
+  string relative_path = 4;
+  optional uint32 line = 5;
+  string provider_checkout_id = 6;
+}
+
+message OpenInEditorResponse {}
+
+message PrepareImageRequest {
+  string request_id = 1;
+  // The original source media type determines whether transparency is retained.
+  string media_type = 2;
+  // First-frame pixels encoded as uncompressed, top-left, 32-bit BGRA TGA,
+  // with no metadata. This is the input to the desktop's existing sips stage.
+  bytes bytes = 3;
+}
+
+// Send the size first, then bounded pieces of the same BGRA TGA representation.
+message PrepareImagePart {
+  oneof part {
+    PrepareImageStart start = 1;
+    bytes pixels = 2;
+  }
+}
+
+message PrepareImageStart {
+  string request_id = 1;
+  string media_type = 2;
+  uint64 size = 3;
+}
+
+message PrepareImageResponse {
+  string media_type = 1;
+  string data = 2;
 }
 
 message HandshakeRequest {
@@ -196,6 +394,11 @@ message ListDirRequest {
   string root = 2;
   string current_dir = 3;
   bool show_hidden = 4;
+  string workspace_uid = 5;
+  // Grant identifier in the named workspace. See the Stage 8 content contract.
+  string root_id = 6;
+  // Empty selects the root directory itself.
+  string relative_path = 7;
 }
 
 message ListDirResponse {
@@ -214,12 +417,80 @@ message DirEntry {
   bool is_git_repo = 4;
 }
 
+message WorkspaceFolderRequest {
+  oneof operation {
+    WorkspaceFolderCreate create = 1;
+    WorkspaceFolderFinish finish = 2;
+  }
+}
+
+message WorkspaceFolderCreate {
+  string parent = 1;
+  string name = 2;
+}
+
+message WorkspaceFolderFinish {
+  string creation_id = 1;
+  bool rollback = 2;
+}
+
+message WorkspaceFolderResponse {
+  string directory = 1;
+  string creation_id = 2;
+}
+
+message FolderFactsRequest {
+  repeated string paths = 1;
+  // Optional listing for one of the requested paths.
+  optional string list_entries = 2;
+  // Resolve the settings switch for one of the requested paths.
+  optional string guidelines_path = 3;
+}
+
+message FolderFactsResponse {
+  // One row per input in request order.
+  repeated FolderFact rows = 1;
+}
+
+message FolderFact {
+  // Absent when the path could not be checked.
+  optional bool is_directory = 1;
+  optional string canonical_path = 2;
+  optional string git_root = 3;
+  optional bool ignores_case = 4;
+  // Preserve native entry names, including non-UTF-8 Unix names.
+  repeated bytes entries = 5;
+  bool entries_known = 6;
+  bool git_directory = 7;
+  optional FolderGuidelines guidelines = 8;
+}
+
+message FolderGuidelines {
+  string repo_path = 1;
+  bool off = 2;
+  // Saved entries that cover repo_path, in their original spelling.
+  repeated string exclusions = 3;
+  optional uint64 settings_revision = 4;
+}
+
 message ReadFileRequest {
   string workspace_id = 1;
   string root = 2;
   string path = 3;
   // Stop streaming after this many bytes; 0 means the agent default cap.
   uint64 max_bytes = 4;
+  string workspace_uid = 5;
+  string root_id = 6;
+  string relative_path = 7;
+  FileSignature if_signature = 8;
+  // Workspace directory grant that supplied a ListProviderConfig entry.
+  string provider_checkout_id = 9;
+}
+
+message FileSignature {
+  uint64 size = 1;
+  int64 mtime_seconds = 2;
+  uint32 mtime_nanoseconds = 3;
 }
 
 message ReadFileChunk {
@@ -228,7 +499,55 @@ message ReadFileChunk {
   uint64 total_size = 2;
   // True when the stream stops before total_size due to max_bytes.
   bool truncated = 3;
+  // First chunk of the workspace-scoped read, including an empty file.
+  FileSignature signature = 4;
+  // An unchanged read contains one chunk with no data.
+  bool unchanged = 5;
 }
+
+message ListDocumentsRequest {
+  string workspace_uid = 1;
+}
+
+message ListDocumentsResponse {
+  repeated ContentDocument plans = 1;
+  repeated ContentDocument docs = 2;
+}
+
+message ContentDocument {
+  string name = 1;
+  string title = 2;
+}
+
+message ListProviderConfigRequest {
+  string workspace_uid = 1;
+  // A workspace, repo or task directory grant from the catalog.
+  string root_id = 2;
+}
+
+message ProviderConfigEntry {
+  string section = 1;
+  string name = 2;
+  string file_path = 3;
+  bool project = 4;
+}
+
+message ListProviderConfigResponse {
+  repeated ProviderConfigEntry entries = 1;
+}
+
+enum GuidelinesKind {
+  GUIDELINES_KIND_UNSPECIFIED = 0;
+  GUIDELINES_KIND_SHARED = 1;
+  GUIDELINES_KIND_WORKSPACE = 2;
+}
+
+message EnsureGuidelinesRequest {
+  string workspace_uid = 1;
+  GuidelinesKind kind = 2;
+}
+
+message EnsureGuidelinesResponse {}
 
 message GitStatusRequest {
   string workspace_id = 1;
@@ -308,6 +627,7 @@ message Session {
   uint64 created_unix_secs = 8;
   // An adoption blocked by Iced has history but no PTY/session ID.
   TerminalReadOnly read_only = 9;
+  string git_root = 10;
 }
 
 message TerminalReadOnly {
@@ -335,6 +655,35 @@ message StartSessionRequest {
   // A local desktop launch may request its existing browser integration.
   // The agent configures the child environment and restricts terminal attachment.
   bool local_browser = 10;
+  TerminalPlacement placement = 11;
+  // Local owner only, for a catalog workspace's agent launch instructions.
+  bool ensure_workspace_docs = 12;
+  TerminalPreparation preparation = 13;
+}
+
+message TerminalPreparation {
+  optional string fallback_cwd = 1;
+  TerminalShell shell = 2;
+}
+
+message TerminalShell {
+  optional string startup_command = 1;
+  optional string shell = 2;
+  optional string lang = 3;
+  bool workspace_environment = 4;
+  bool guidelines = 5;
+  optional string instructions = 6;
+}
+
+enum TerminalArea {
+  TERMINAL_AREA_UNSPECIFIED = 0;
+  TERMINAL_AREA_MAIN = 1;
+  TERMINAL_AREA_BOTTOM = 2;
+}
+
+message TerminalPlacement {
+  TerminalArea area = 1;
+  string tab_title = 2;
 }
 
 message EnvVar {
@@ -369,6 +718,9 @@ message AttachRequest {
   // A new child may issue a query before its first attachment is installed.
   // Treat its initial bytes as live on the first attach if all are still kept.
   bool live_from_start = 6;
+  TerminalPlacement placement = 7;
+  // Opt in to the current folder and later title-derived folder changes.
+  bool folder_events = 8;
 }
 
 message TerminalLaunchIdentity {
@@ -388,7 +740,16 @@ message TerminalOutput {
     bytes data = 1;
     SessionExited exited = 2;
     TerminalReplay replay = 3;
+    string run_url = 4;
+    TerminalFolder folder = 5;
   }
+}
+
+message TerminalFolder {
+  string cwd = 1;
+  // Git root of the launch directory, in the first attachment event only.
+  optional string git_root = 2;
+  bool initial = 3;
 }
 
 message TerminalReplay {
@@ -748,6 +1109,8 @@ message HostActionRequest {
     IndexOlderChatsAction index_older_chats = 13;
     ReleaseWorkerFolderAction release_worker_folder = 14;
     InspectTaskWorktreeAction inspect_task_worktree = 15;
+    ArchiveFinishedTasksAction archive_finished_tasks = 16;
+    SnapshotMaintenanceAction snapshot_maintenance = 17;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -760,11 +1123,31 @@ message SendDelegationAction {
 message DismissDelegationAction { string session_uid = 1; string delegation_id = 2; }
 message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
 // JSON encoding of core work::pr_watch::Command; local owner only.
-message PrWatchAction { string command_json = 1; }
+message PrWatchAction {
+  string command_json = 1;
+  PrReviewScope review_scope = 2;
+}
+message PrReviewScope {
+  string workspace_uid = 1;
+  RepoCursor branches = 2;
+}
+message SnapshotMaintenanceAction {
+  oneof scope {
+    bool sweep = 1;
+    string chat_id = 2;
+    string workspace_uid = 3;
+  }
+}
 // JSON encoding of Option<plan_limits::RoutingPin>; null clears the pin.
 message SetRoutingPinAction { string pin_json = 1; }
 message IndexOlderChatsAction {}
 message ArchiveTaskAction { string task_id = 1; }
+message ArchiveFinishedTasksAction { TaskWorkspaceScope workspace = 1; }
+message TaskWorkspaceScope {
+  string dir = 1;
+  string root = 2;
+  optional string remote_id = 3;
+}
 message CancelTaskQueueAction { string task_id = 1; }
 message PublishTaskAction {
   enum Kind {
@@ -797,6 +1180,8 @@ message WatchTasksRequest {
   bool pr_deltas = 1;
   // Opt in to standalone progress events. Older clients get worker snapshots only.
   bool progress = 2;
+  // A separate visibility-scoped stream. Only returns task_presence frames.
+  TaskWorkspaceScope presence = 3;
 }
 
 message SubsystemStatus {
@@ -919,6 +1304,25 @@ message WatchTasksEvent {
   repeated SubsystemStatus subsystems = 6;
   // Local owner only. First snapshot replaces rows, later updates change individual rows.
   TaskProgressUpdate task_progress = 7;
+  TaskPresenceUpdate task_presence = 8;
+  // Absent on the first snapshot or when the recipient needs a fresh seed.
+  TaskDurableChanges durable_changes = 9;
+}
+message TaskDurableChanges {
+  repeated TaskStoreRow tasks = 1;
+  repeated TaskStoreRow delegations = 2;
+}
+message TaskStoreRow {
+  uint64 slot = 1;
+  string id = 2;
+}
+message TaskPresenceUpdate {
+  bool replace = 1;
+  repeated TaskPresenceRow rows = 2;
+}
+message TaskPresenceRow {
+  string task_id = 1;
+  bool missing = 2;
 }
 message TaskProgressUpdate {
   bool replace = 1;
@@ -1100,20 +1504,39 @@ message CatalogActivateRequest {
   optional string replace_catalog_id = 4;
 }
 
-message CatalogSnapshotRequest {}
+message CatalogSnapshotRequest {
+  // Opt in to the local owner's canonical path projection on Watch.
+  bool repo_keys = 1;
+}
 
 message CatalogDocument {
   string catalog_id = 1;
   uint64 revision = 2;
   bytes document_json = 3;
   bytes activation_json = 4;
+  // This Watch connection will publish repo keys or a feed error.
+  bool repo_keys_follow = 5;
 }
 
 message CatalogWatchEvent {
   oneof event {
     CatalogDocument snapshot = 1;
     bytes delta_json = 2;
+    CatalogRepoKeys repo_keys = 3;
   }
+}
+
+message CatalogRepoKeys {
+  uint64 revision = 1;
+  bool replace = 2;
+  repeated CatalogRepoKey rows = 3;
+  optional string error = 4;
+}
+
+message CatalogRepoKey {
+  string configured_path = 1;
+  // Native Unix path bytes. Absent on removal.
+  optional bytes canonical_path = 2;
 }
 
 message CatalogMutationRequest {
@@ -1400,12 +1823,25 @@ message WorkNotesStatus {
 
 message WorkWatchRequest {
   repeated string interest_keys = 1;
+  optional string documents_workspace_uid = 2;
+}
+
+message WorkDocuments {
+  // Empty when the document list is unchanged.
+  bytes json = 1;
+  optional string notice = 2;
+  WorkRunningCounts running = 3;
+}
+
+message WorkRunningCounts {
+  map<string, uint64> by_repo = 1;
 }
 
 message WorkSnapshot {
   string stream_id = 1;
   WorkNotesStatus notes = 2;
   repeated WorkIssue issues = 3;
+  bool documents_follow = 4;
 }
 
 message WorkEvent {
@@ -1415,12 +1851,14 @@ message WorkEvent {
     WorkNotesStatus notes = 2;
     WorkIssue issue = 3;
     WorkSnapshot reset = 4;
+    WorkDocuments documents = 6;
   }
 }
 
 message WorkSetInterestRequest {
   string stream_id = 1;
   repeated string keys = 2;
+  bool refresh_documents = 3;
 }
 
 message WorkSetInterestResponse {
@@ -1531,6 +1969,7 @@ service Repo {
   rpc GetDiff(RepoGetDiffRequest) returns (GitDiffResponse);
   rpc Review(RepoReviewRequest) returns (stream RepoReviewEvent);
   rpc AggregateReview(RepoAggregateReviewRequest) returns (RepoAggregateReviewResponse);
+  rpc ReviewContext(RepoReviewContextRequest) returns (RepoReviewContext);
   rpc ListBranches(RepoListBranchesRequest) returns (RepoListBranchesResponse);
   rpc WatchBranches(RepoWatchBranchesRequest) returns (stream RepoBranchesEvent);
   rpc WorktreeAction(RepoWorktreeActionRequest) returns (RepoWorktreeReceipt);
@@ -1659,6 +2098,19 @@ message RepoGetDiffRequest {
   string file = 4;
   bool staged = 5;
 }
+message RepoReviewContextRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+}
+message RepoReviewContext {
+  optional string base = 1;
+  optional string base_source = 2;
+  optional uint32 ahead = 3;
+  optional string head = 4;
+  bool dirty = 5;
+  optional string error = 6;
+}
+
 message RepoReviewRequest {
   string workspace_uid = 1;
   string checkout = 2;
@@ -1855,6 +2307,7 @@ message RepoAdoptedTab {
 
 // Stage 7, slice 3. Requires gitterm-stage7: v1.
 service Find {
+  rpc RecreateDirectory(FindRecreateDirectoryRequest) returns (FindRecreateDirectoryResponse);
   rpc Query(FindQueryRequest) returns (FindQueryResponse);
   rpc Watch(FindWatchRequest) returns (stream FindWatchEvent);
   rpc WatchOverview(FindWatchOverviewRequest) returns (stream FindOverviewEvent);
@@ -1891,6 +2344,12 @@ message FindEntry {
   optional string session_uid = 7;
   repeated string task_ids = 8;
 }
+
+message FindRecreateDirectoryRequest {
+  string conversation_id = 1;
+  string expected_cwd = 2;
+}
+message FindRecreateDirectoryResponse {}
 
 message FindQueryRequest {
   FindScope scope = 1;

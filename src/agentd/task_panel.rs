@@ -60,6 +60,57 @@ pub(super) fn archive(exec: &mut AgentExecutor, task_id: String) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn archive_finished(
+    exec: &mut AgentExecutor,
+    action: super::protocol::v6::ArchiveFinishedTasksAction,
+) -> Result<Value, String> {
+    use super::task_presence::{archivable, Scope};
+    let scope = Scope::from_wire(action.workspace.ok_or("Select a task workspace")?)?;
+    let store = exec
+        .host
+        .store()
+        .as_ref()
+        .ok_or("GitTerm's task store is unavailable")?;
+    let eligible = archivable(store, &scope.resolve())
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let stamp = chrono::Utc::now().to_rfc3339();
+    let mut updates = Vec::new();
+    let mut archived = Vec::new();
+    let mut errors = Vec::new();
+    for mut task in eligible {
+        // Keep the single-task archive's recovery fence and service gate.
+        if !task.worker_recovery_fences.is_empty() {
+            errors.push(format!(
+                "Worker recovery is required before archiving {}",
+                task.task_id
+            ));
+            continue;
+        }
+        if let Err(error) = authorize(
+            exec,
+            &TaskMutationAction::ArchiveTask {
+                task_id: task.task_id.clone(),
+            },
+            None,
+        ) {
+            errors.push(format!("Archive {}: {error}", task.task_id));
+            continue;
+        }
+        archived.push(task.task_id.clone());
+        task.lifecycle = TaskLifecycle::Archived;
+        task.archived_at = Some(stamp.clone());
+        task.updated_at.clone_from(&stamp);
+        updates.push(task);
+    }
+    store_mut(exec)?
+        .replace_many(updates)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "archived": archived, "errors": errors }))
+}
+
 pub(super) fn cancel_queue(exec: &mut AgentExecutor, task_id: String) -> Result<(), String> {
     let action = plan(
         exec,
@@ -194,6 +245,7 @@ struct PendingCleanup {
     request: CleanupTaskWorktreeAction,
     path: PathBuf,
     reply: ActionReply,
+    _work: super::lifecycle::TaskWork,
 }
 
 #[derive(Default)]
@@ -208,6 +260,7 @@ impl Cleanups {
         exec: &mut AgentExecutor,
         request: CleanupTaskWorktreeAction,
         reply: ActionReply,
+        work: super::lifecycle::TaskWork,
     ) {
         let result = self.inspect(exec, &request);
         match result {
@@ -221,6 +274,7 @@ impl Cleanups {
                         request,
                         path,
                         reply,
+                        _work: work,
                     },
                 );
             }
@@ -377,12 +431,12 @@ type PublishEvent = Result<(Id, PublishResult), tokio::task::JoinError>;
 #[derive(Default)]
 pub(super) struct Publishes {
     jobs: JoinSet<PublishResult>,
-    pending: HashMap<Id, (String, ActionReply)>,
+    pending: HashMap<Id, (String, ActionReply, super::lifecycle::TaskWork)>,
 }
 
 impl Publishes {
     pub(super) fn busy(&self, task_id: &str) -> bool {
-        self.pending.values().any(|(id, _)| id == task_id)
+        self.pending.values().any(|(id, _, _)| id == task_id)
     }
 
     pub(super) fn start(
@@ -390,6 +444,7 @@ impl Publishes {
         exec: &AgentExecutor,
         request: PublishTaskAction,
         reply: ActionReply,
+        work: super::lifecycle::TaskWork,
     ) {
         if self.busy(&request.task_id) {
             let _ = reply.send(Ok(json!({"ok": true})));
@@ -397,7 +452,7 @@ impl Publishes {
         }
         match self.spawn(exec, request) {
             Ok((id, task_id)) => {
-                self.pending.insert(id, (task_id, reply));
+                self.pending.insert(id, (task_id, reply, work));
             }
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -502,7 +557,7 @@ impl Publishes {
 
     pub(super) fn stop_waiting(&mut self) {
         self.jobs.abort_all();
-        for (task_id, reply) in self.pending.drain().map(|(_, pending)| pending) {
+        for (_, (task_id, reply, _work)) in self.pending.drain() {
             let error = format!("Agent stopped waiting for task {task_id} to publish; check its remote branch before retrying");
             eprintln!("[agent] {error}");
             let _ = reply.send(Err(error));
@@ -518,7 +573,7 @@ impl Publishes {
             Ok((id, result)) => (id, result),
             Err(error) => (error.id(), Err(format!("Join task publish: {error}"))),
         };
-        if let Some((task_id, reply)) = self.pending.remove(&id) {
+        if let Some((task_id, reply, _work)) = self.pending.remove(&id) {
             let result = result.and_then(|found| persist_delivery(exec, &task_id, found));
             if let Err(Err(error)) = reply.send(result) {
                 eprintln!("[agent] task publish {task_id}: {error}");

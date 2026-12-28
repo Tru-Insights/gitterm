@@ -1,8 +1,7 @@
 //! Iced's in-app folder picker (TRU-149): machine chips, path field, recent
 //! folders and a folder listing for this Mac or a configured remote.
 //!
-//! Listing is read-only (local `read_dir`, or the remote agent through the
-//! host's `RemoteClient`). The picker never acts on a folder: Confirm,
+//! Directory listings come from the selected machine’s agent. The picker never acts on a folder: Confirm,
 //! NativeDialog, ConnectMachine and Cancel go to the host as outcomes.
 
 use std::{
@@ -17,7 +16,7 @@ use gitterm_core::{
     folder_picker as rules,
     remote::{
         config::RemoteAgentConfig,
-        source::{FilesState, SourceDirListing, SourcePath, local_list_dir},
+        source::{FilesState, SourceDirListing, SourcePath},
     },
 };
 use gpui::{
@@ -33,7 +32,7 @@ use gpui_component::{
 };
 
 use crate::{
-    remote_client::{PreviewSourceHost, RemoteClient},
+    remote_client::RemoteClient,
     theme::{Palette, UI_FONT_SIZE},
     workspace_sheet::FolderPickerPurpose,
 };
@@ -84,6 +83,7 @@ pub struct FolderPicker {
     path_error: Option<String>,
     /// Any navigation supersedes a pending typed-path check.
     typed_seq: u64,
+    listing: Option<gpui::Task<()>>,
     /// Opened at "/" before the remote's home was known: the handshake
     /// that reports it moves the picker there unless the user navigated.
     awaiting_home: bool,
@@ -152,6 +152,7 @@ impl FolderPicker {
             path_error: None,
             recents_error: None,
             typed_seq: 0,
+            listing: None,
             awaiting_home: false,
             _subscription: subscription,
         };
@@ -285,10 +286,29 @@ impl FolderPicker {
         let job: Result<Box<dyn FnOnce() -> SourceDirListing + Send>, String> =
             match (&self.remote_id, &dir) {
                 (None, SourcePath::Local(path)) => {
+                    use crate::content::client::{self, OwnerAgent};
                     let path = path.clone();
+                    let runtime = cx
+                        .try_global::<crate::local_agent::lifecycle::HealthHub>()
+                        .map(|health| health.owner_transport().0);
+                    let owner = OwnerAgent::for_app(cx);
                     Ok(Box::new(move || {
-                        let root = path.ancestors().last().unwrap_or(&path).to_path_buf();
-                        local_list_dir::<PreviewSourceHost>(0, &root, path, true)
+                        #[cfg(test)]
+                        if runtime.is_none() {
+                            let root = path.ancestors().last().unwrap_or(&path).to_path_buf();
+                            return gitterm_core::remote::source::local_list_dir::<
+                                crate::remote_client::PreviewSourceHost,
+                            >(0, &root, path, true);
+                        }
+                        let result = owner.and_then(|owner| {
+                        let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+                        let requested = path.to_string_lossy().into_owned();
+                        crate::local_agent::lifecycle::run_background_rpc(client::run(
+                            &runtime,
+                            async move { owner.connect().await?.picker(requested, false).await },
+                        ))?
+                    });
+                        client::picker_listing(result, SourcePath::Local(path))
                     }))
                 }
                 (Some(id), SourcePath::Remote(path)) => match self.remote(id) {
@@ -308,7 +328,10 @@ impl FolderPicker {
         let seq = if typed {
             self.typed_seq
         } else {
-            self.files.begin_request(dir.clone())
+            self.files.loading = true;
+            self.files.error = None;
+            self.files.seq = self.files.seq.wrapping_add(1);
+            self.files.seq
         };
         let job = match job {
             Ok(job) => job,
@@ -324,13 +347,12 @@ impl FolderPicker {
                 return;
             }
         };
-        cx.spawn_in(window, async move |this, cx| {
+        self.listing = Some(cx.spawn_in(window, async move |this, cx| {
             let listing = cx.background_executor().spawn(async move { job() }).await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.loaded(seq, listing, typed, window, cx)
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -362,7 +384,16 @@ impl FolderPicker {
             self.files.apply(applied, listing);
             self.path_error = None;
         } else if seq == self.files.seq {
-            self.files.apply(seq, listing);
+            if let Some(error) = listing.error {
+                self.files.loading = false;
+                self.files.error = Some(if self.files.entries.is_empty() {
+                    error
+                } else {
+                    format!("This listing is stale. {error}")
+                });
+            } else {
+                self.files.apply(seq, listing);
+            }
         } else {
             return;
         }

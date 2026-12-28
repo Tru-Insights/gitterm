@@ -201,6 +201,10 @@ impl Stage4Services {
         capabilities
     }
 
+    pub(super) fn work_task_owner(&self) -> Option<Arc<AgentTaskHost>> {
+        self.tasks.as_ref().and_then(|tasks| tasks())
+    }
+
     pub(crate) fn review_marks_active(&self) -> bool {
         self.host.marks().is_some()
     }

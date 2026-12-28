@@ -6,6 +6,8 @@ fn launch_real_pty_cwd_env_set_remove_program_args_and_size() {
     let dir = tempfile::tempdir().unwrap();
     let launch = TerminalLaunch {
         cwd: Some(dir.path().into()),
+        ensure_workspace_docs: false,
+        agent_preparation: None,
         program: "/usr/bin/python3".into(),
         args: vec![
             "-u".into(),

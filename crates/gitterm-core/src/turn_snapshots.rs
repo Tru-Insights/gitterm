@@ -70,6 +70,7 @@ fn maintenance_checkpoint() -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "agent-host")]
 pub async fn maintain_cancellable(
     root: &SnapshotRoots,
     facts_dir: PathBuf,
@@ -82,6 +83,7 @@ pub async fn maintain_cancellable(
         .await
 }
 
+#[cfg(feature = "agent-host")]
 pub async fn maintain_projected_cancellable(
     root: &SnapshotRoots,
     dirs: BTreeSet<PathBuf>,
@@ -1247,7 +1249,7 @@ impl Recorder {
         }
         if let Some(facts_dir) = &self.facts_dir {
             let chats = self.chat.as_ref().map(|chat| vec![chat.clone()]);
-            if let Err(e) = maintain(&self.root, facts_dir.path(), dirs, chats).await {
+            if let Err(e) = maintain_legacy(&self.root, facts_dir.path(), dirs, chats).await {
                 eprintln!("[turns] {e}");
             }
         }
@@ -1450,7 +1452,17 @@ thread_local! {
 }
 
 /// Sweep all persisted checkout facts too: closed tabs may no longer be loaded.
+#[cfg(feature = "agent-host")]
 pub async fn maintain(
+    root: &SnapshotRoots,
+    facts_dir: PathBuf,
+    dirs: BTreeSet<PathBuf>,
+    chats: Option<Vec<String>>,
+) -> Result<(), String> {
+    maintain_legacy(root, facts_dir, dirs, chats).await
+}
+
+async fn maintain_legacy(
     root: &SnapshotRoots,
     facts_dir: PathBuf,
     mut dirs: BTreeSet<PathBuf>,

@@ -86,3 +86,13 @@ pub(super) fn resume(host: &Stage4Host, source: &DesktopSource) -> state_handoff
     }
     work::report_divergence(host.root(), &historical)
 }
+
+pub(super) fn check_update_stores(root: &Path, work: bool, browser: bool) -> anyhow::Result<()> {
+    if work {
+        self::work::check_update_stores(root)?;
+    }
+    if browser {
+        self::browser::check_update_stores(root)?;
+    }
+    Ok(())
+}

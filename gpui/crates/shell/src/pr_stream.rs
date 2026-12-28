@@ -1,4 +1,4 @@
-use super::{LivePrs, Snapshot};
+use super::{LivePrs, SavedFactsChange, Snapshot};
 use crate::local_agent::LocalAgentLink;
 use gitterm_core::{
     merge_plan::MergePlan,
@@ -27,6 +27,7 @@ enum Update {
     Plan(String, Option<(String, MergePlan)>),
     Account(String, Option<String>),
     Status(Option<String>, Option<String>),
+    Fact(gitterm_core::chats::ChatBackend, String),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,7 +145,12 @@ impl Projection {
                 }
                 Some(Change::Account(row)) => Update::Account(row.owner, row.login),
                 Some(Change::Status(row)) => Update::Status(row.active_login, row.error),
-                Some(Change::FactsChanged(_)) | None => continue,
+                Some(Change::FactsChanged(id)) => {
+                    let backend = gitterm_core::chats::ChatBackend::from_label(&id.provider)
+                        .ok_or("PR stream sent an unknown chat fact provider")?;
+                    Update::Fact(backend, id.conversation_id)
+                }
+                None => continue,
             };
             updates.push(update);
         }
@@ -266,6 +272,7 @@ impl Projection {
                         changed = Publication::Rendered;
                     }
                 }
+                Update::Fact(..) => {}
             }
         }
         changed
@@ -293,8 +300,36 @@ impl Projection {
             if updates.is_empty() {
                 return Ok(Publication::Unchanged);
             }
-            let mut snapshot = crate::lock(&live.snapshot, "Publish agent PR state")?;
-            Ok(self.apply(&mut snapshot, updates))
+            let mut facts = SavedFactsChange::default();
+            let changed = {
+                let mut snapshot = crate::lock(&live.snapshot, "Publish agent PR state")?;
+                for update in &updates {
+                    match update {
+                        Update::Row(id, row) => {
+                            let prior = snapshot.watch.prs.get(id);
+                            if match (row, prior) {
+                                (Some((_, row)), Some(prior)) => !rendered_pr_eq(row, prior),
+                                (None, None) => false,
+                                _ => true,
+                            } {
+                                facts.prs.insert(id.clone());
+                            }
+                        }
+                        Update::Plan(root, _) => {
+                            facts.plans.insert(root.clone());
+                        }
+                        Update::Fact(backend, id) => {
+                            facts.facts.insert((*backend, id.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                self.apply(&mut snapshot, updates)
+            };
+            if !facts.is_empty() {
+                let _ = live.facts_changes.send(Arc::new(facts));
+            }
+            Ok(changed)
         }
     }
 }
@@ -323,6 +358,12 @@ pub(super) fn start(live: LivePrs, link: Arc<dyn LocalAgentLink>, cx: &gpui::App
                         if complete {
                             let changed =
                                 projection.publish(&live, std::mem::take(&mut pages), replace)?;
+                            if replace {
+                                let _ = live.facts_changes.send(Arc::new(SavedFactsChange {
+                                    reset: true,
+                                    ..Default::default()
+                                }));
+                            }
                             cursor = Some(revision);
                             delay = Duration::from_secs(1);
                             let now = executor.now();

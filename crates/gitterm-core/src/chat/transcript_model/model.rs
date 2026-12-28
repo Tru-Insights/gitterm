@@ -424,6 +424,7 @@ pub struct ChatModel {
     recorded_time: Option<u64>,
     recorded_source_time: Option<placement::SourceTime>,
     delegation_rows: HashMap<String, usize>,
+    pub(super) external_rows: HashMap<String, usize>,
     delegation_anchors: HashMap<String, placement::HistoryPosition>,
     history_positions: Vec<placement::HistoryPosition>,
     #[cfg(test)]
@@ -680,10 +681,14 @@ impl ChatModel {
         }
         let body = literal(&body);
         let index = self
-            .rows
-            .iter()
-            .position(|row| row.roster_id.as_deref() == Some(&key))
-            .unwrap_or_else(|| self.push(RowKind::Delegation, "", title.clone(), body.clone()));
+            .external_rows
+            .get(&run.key)
+            .copied()
+            .unwrap_or_else(|| {
+                let index = self.push(RowKind::Delegation, "", title.clone(), body.clone());
+                self.external_rows.insert(run.key.clone(), index);
+                index
+            });
         self.rows[index].roster_id = Some(key);
         self.rows[index].external_run = Some(run.clone());
         self.rows[index].title = title;
@@ -1648,7 +1653,8 @@ impl ChatModel {
             HarnessEvent::RemoteChatRegistered { .. }
             | HarnessEvent::RemoteChatRecoveryRequired { .. }
             | HarnessEvent::RemoteChatOpenFailed { .. }
-            | HarnessEvent::CheckoutContext(_) => {}
+            | HarnessEvent::CheckoutContext(_)
+            | HarnessEvent::ExternalRuns(_) => {}
             // The unchanged Error that follows carries the visible text.
             HarnessEvent::SettingRejected { .. } | HarnessEvent::ReadOnly { .. } => {}
         }

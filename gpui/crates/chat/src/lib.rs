@@ -21,8 +21,9 @@ extern crate gpui_kit as gpui;
 mod view;
 #[cfg(target_os = "macos")]
 pub use view::{
-    ChatView, IntentCallback, OpenCheckout, TranscriptScrollerState, VisualFactory, VisualHost,
-    VisualMessage, VisualPlacement, VisualSurface, init, run, visual_link,
+    ChatView, ImageConnection, ImagePreparation, ImageRaster, ImageUpload, IntentCallback,
+    OpenCheckout, TranscriptScrollerState, VisualFactory, VisualHost, VisualMessage,
+    VisualPlacement, VisualSurface, init, run, visual_link,
 };
 
 pub mod pickers;

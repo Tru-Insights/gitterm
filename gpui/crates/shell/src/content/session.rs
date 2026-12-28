@@ -146,15 +146,23 @@ impl Shell {
             .or_else(|| saved_tab.as_ref().map(|tab| tab.dir.clone().into()))
             .or_else(|| self.data.terminal_cwd(workspace, cx));
         let task = self.session_task(id, cx);
-        let task_root = task
-            .as_ref()
-            .and_then(|id| {
-                self.task_records(cx)
-                    .into_iter()
-                    .find(|task| &task.task_id == id)
-            })
-            .and_then(|task| task.worktree.path)
-            .filter(|path| path.is_dir());
+        let task_root = task.as_ref().and_then(|id| {
+            if self.owner.read(cx).iced_workspace(workspace).is_some_and(|saved| {
+                matches!(saved.location, Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
+            }) {
+                return saved_tab.as_ref()
+                    .filter(|tab| tab.task_id.as_ref() == Some(id))
+                    .map(|tab| std::path::PathBuf::from(&tab.dir));
+            }
+            self.task_records(cx)
+                .into_iter()
+                .find(|task| &task.task_id == id)
+                .and_then(|task| {
+                    (self.task_presence.notice.is_some() || !self.task_presence.missing.borrow().contains(&task.task_id))
+                        .then_some(task.worktree.path)
+                        .flatten()
+                })
+        });
         if let Some(cwd) = cwd {
             let repo = saved_tab
                 .as_ref()
@@ -168,12 +176,14 @@ impl Shell {
                         cwd,
                         repo,
                         task_root: None,
+                        task_id: None,
                         task_context: false,
                         panel_repo: None,
                         follow: Default::default(),
                     }
                 });
                 tab.task_root = task_root;
+                tab.task_id = task.clone();
                 tab.task_context = task.is_some();
                 let root = tab.panel_root();
                 owner.dispatch(
@@ -338,7 +348,7 @@ impl Shell {
         self.selected_files.remove(&workspace);
         self.content.update(cx, |content, cx| {
             content.open_page(id.clone(), url, store, routes, origin, window, cx);
-            content.select(Some(id.clone()));
+            content.select(Some(id.clone()), cx);
             content.visits.insert(
                 workspace,
                 ViewerVisit {
@@ -719,13 +729,6 @@ impl Shell {
             crate::content_pane_id(event.workspace, &event.path),
             cx,
         );
-        let Some(state) = self
-            .workspaces
-            .iter_mut()
-            .find(|w| w.workspace.id == event.workspace)
-        else {
-            return;
-        };
         // Work roots may be outside the home checkout; validate against the
         // selected root, then let core enforce canonical containment/symlinks.
         let root = self
@@ -770,6 +773,18 @@ impl Shell {
         let Some(root) = root else {
             return;
         };
+        let local = remote
+            .is_none()
+            .then(|| self.viewer_target(event.workspace, &event.path, cx));
+        #[cfg(test)]
+        let local = if cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .is_some()
+        {
+            local
+        } else {
+            None
+        };
         let Ok(relative) = event.path.strip_prefix(&root) else {
             self.owner.update(cx, |owner, cx| {
                 owner.error = Some(format!(
@@ -778,6 +793,13 @@ impl Shell {
                 ));
                 cx.notify();
             });
+            return;
+        };
+        let Some(state) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace.id == event.workspace)
+        else {
             return;
         };
         if !state.panes.contains_key(&id) {
@@ -808,6 +830,7 @@ impl Shell {
                 id.clone(),
                 super::window::ContentRequest {
                     remote,
+                    local,
                     root: root.clone(),
                     relative: relative.to_owned(),
                     workspace: event.workspace.token(),
@@ -819,7 +842,7 @@ impl Shell {
             )
         });
         self.content
-            .update(cx, |content, _| content.select(Some(id.clone())));
+            .update(cx, |content, cx| content.select(Some(id.clone()), cx));
         self.show_workspace_pane(event.workspace, &id, window, cx);
     }
 
@@ -868,7 +891,7 @@ impl Shell {
             cx.emit(crate::files_view::FileViewerClosed(workspace))
         });
         self.content.update(cx, |content, cx| {
-            content.select(None);
+            content.select(None, cx);
             cx.notify();
         });
         cx.notify();
@@ -893,6 +916,12 @@ impl Shell {
         let is_review = review.is_some();
         let local_source = self.local && self.data.terminal_cwd(workspace, cx).is_some();
         let source = visit.and_then(|visit| self.content.read(cx).source(&visit.pane));
+        let browser_disabled =
+            visit.and_then(|visit| self.content.read(cx).action_reason(&visit.pane, cx));
+        let editor_disabled = browser_disabled.clone().or_else(|| {
+            (!local_source)
+                .then(|| std::sync::Arc::from("Open this file in an editor on its own Mac."))
+        });
         let page = visit.and_then(|visit| {
             let content = self.content.read(cx);
             content
@@ -979,11 +1008,16 @@ impl Shell {
                                     .debug_selector(|| "viewer-open-editor".into())
                                     .ghost()
                                     .label("Open in editor")
-                                    .tooltip(format!(
-                                        "Open in {}",
-                                        gitterm_core::editor::display_name(&self.editor)
+                                    .tooltip(editor_disabled.as_ref().map_or_else(
+                                        || {
+                                            format!(
+                                                "Open in {}",
+                                                gitterm_core::editor::display_name(&self.editor)
+                                            )
+                                        },
+                                        ToString::to_string,
                                     ))
-                                    .disabled(!local_source)
+                                    .disabled(editor_disabled.is_some())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_editor(
                                             super::actions::OpenEditor::configured(
@@ -1019,12 +1053,14 @@ impl Shell {
                                     } else {
                                         "Open in Browser"
                                     })
+                                    .disabled(browser_disabled.is_some())
+                                    .when_some(browser_disabled, |button, reason| {
+                                        button.tooltip(reason.to_string())
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let dark = gpui_component::Theme::global(cx).mode.is_dark();
                                         this.open_viewer_in_browser(
                                             browser_root.clone(),
                                             browser_relative.clone(),
-                                            dark,
                                             cx,
                                         );
                                     })),

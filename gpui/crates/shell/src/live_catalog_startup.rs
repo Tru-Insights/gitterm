@@ -12,6 +12,8 @@ use gitterm_core::remote::{
 use gpui::{AppContext as _, Context, IntoElement, Render, Window, WindowOptions, div, prelude::*};
 use gpui_component::{Disableable as _, button::Button};
 
+use crate::startup_retry::{self, Backoff};
+
 pub(crate) struct Prepared {
     pub backend: RemoteAgentBackend,
     pub document: CatalogDocument,
@@ -21,13 +23,28 @@ pub(crate) struct Prepared {
 pub(crate) struct Waiting {
     pub message: String,
     pub inactive: bool,
+    pub unavailable: bool,
+}
+
+impl Waiting {
+    fn failure(message: String) -> Self {
+        Self {
+            message,
+            inactive: false,
+            unavailable: false,
+        }
+    }
+
+    fn agent_unavailable(message: String) -> Self {
+        Self {
+            unavailable: true,
+            ..Self::failure(message)
+        }
+    }
 }
 
 fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, Waiting> {
-    let failure = |message: String| Waiting {
-        message,
-        inactive: false,
-    };
+    let failure = Waiting::failure;
     let home = dirs::home_dir()
         .ok_or_else(|| failure("Cannot resolve this Mac's home directory".into()))?;
     let agent = crate::local_agent::agent_under(&home).map_err(failure)?;
@@ -42,8 +59,14 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
             backend.handshake_from_local_desktop(),
         )
         .await
-        .map_err(|_| failure("This Mac's agent did not answer. Start or update it, then retry.".into()))?
-        .map_err(|error| failure(error.to_string()))?;
+        .map_err(|_| Waiting::agent_unavailable("This Mac's agent did not answer.".into()))?
+        .map_err(|error| {
+            if error.is_startup_unavailable() {
+                Waiting::agent_unavailable(error.to_string())
+            } else {
+                failure(error.to_string())
+            }
+        })?;
         let notice = if handshake.capabilities.iter().any(|cap| cap == LEGACY_WRITER_PRESENT) {
             Some("The older GitTerm still holds the historical workspace lock. Quit it normally.".into())
         } else if handshake.capabilities.iter().any(|cap| cap == SOURCE_CHANGED) {
@@ -61,7 +84,7 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
             }
             Err(error) => return Err(Waiting {
                 inactive: error.is_catalog_inactive(),
-                message: error.to_string(),
+                ..failure(error.to_string())
             }),
         };
         #[derive(serde::Deserialize)]
@@ -102,53 +125,177 @@ pub(crate) fn open(source: &Path) -> Result<Prepared, Waiting> {
 pub(crate) struct MovingWorkspaces {
     source: PathBuf,
     message: String,
+    waiting_line: Option<&'static str>,
     running: bool,
+    backoff: Backoff,
+    detection: Option<OpenDetected>,
+    preview_requested: bool,
+    agent_health: Option<gpui::Entity<crate::local_agent::lifecycle::HealthPanel>>,
+    #[cfg(test)]
+    fixture: Option<CatalogFixture>,
+}
+
+type OpenDetected = Box<dyn FnOnce(Option<crate::LiveStartup>, &mut gpui::App)>;
+#[cfg(test)]
+type CatalogFixture =
+    std::sync::Arc<dyn Fn(bool, bool) -> Result<Connected, Waiting> + Send + Sync>;
+
+enum Connected {
+    Restart,
+    Open(Box<crate::LiveStartup>),
+    Preview,
 }
 
 impl MovingWorkspaces {
-    fn retry(&mut self, last_saved: bool, cx: &mut Context<Self>) {
+    fn waiting(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        let Some(delay) = self.backoff.take_delay() else {
+            self.waiting_line = Some(startup_retry::RETRY);
+            return;
+        };
+        self.waiting_line = Some(startup_retry::WAITING);
+        let timer = cx.background_executor().timer(delay);
+        self.backoff.timer = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            _ = view.update(cx, |view, cx| view.retry(false, true, window, cx));
+        }));
+    }
+
+    fn retry(
+        &mut self,
+        last_saved: bool,
+        automatic: bool,
+        window: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
         if self.running {
             return;
         }
+        self.backoff.timer.take();
         self.running = true;
-        self.message = "Checking the saved workspaces and their backup…".into();
+        if self.waiting_line.is_none() {
+            self.message = "Checking the saved workspaces and their backup…".into();
+        }
+        let detection = self.detection.is_some();
+        let marker = automatic
+            .then(|| startup_retry::auto_restart_marker(cx))
+            .flatten();
         let source = self.source.clone();
+        #[cfg(test)]
+        let fixture = self.fixture.clone();
         let task = cx.background_executor().spawn(async move {
-            let prepared = connect(&source, true, last_saved)?;
+            #[cfg(test)]
+            if let Some(fixture) = fixture {
+                let result = fixture(last_saved, detection)?;
+                if matches!(result, Connected::Restart) {
+                    mark_restart(marker)?;
+                }
+                return Ok(result);
+            }
+            if detection {
+                return detection_result(crate::prepare_catalog(&source));
+            }
+            connect(&source, true, last_saved)?;
             // Before handoff D only: the restart must start Live once, so
             // that Live activates D. After that the floor chooses Live.
-            crate::live::remember_first_live_source(&source).map_err(|error| Waiting {
-                inactive: false,
-                message: format!("Save Live launch preference: {error:#}"),
+            crate::live::remember_first_live_source(&source).map_err(|error| {
+                Waiting::failure(format!("Save Live launch preference: {error:#}"))
             })?;
-            Ok::<_, Waiting>(prepared)
+            mark_restart(marker)?;
+            Ok(Connected::Restart)
         });
         cx.spawn(async move |view, cx| {
-            let result = task.await;
-            _ = view.update(cx, |view, cx| match result {
-                Ok(_) => cx.restart(),
+            let mut result = task.await;
+            if view
+                .update(cx, |view, _| view.preview_requested)
+                .unwrap_or(true)
+            {
+                // A prepared Live mount owns the GPUI root lease. Release it
+                // (and its runtime) before mounting Preview.
+                cx.background_executor()
+                    .spawn(async move { drop(result) })
+                    .await;
+                result = Ok(Connected::Preview);
+            }
+            let detected = view.update(cx, |view, cx| match result {
+                Ok(Connected::Restart) => {
+                    cx.restart();
+                    None
+                }
+                Ok(Connected::Open(ready)) => {
+                    view.detection.take().map(|open| (open, Some(*ready)))
+                }
+                Ok(Connected::Preview) => view.detection.take().map(|open| (open, None)),
                 Err(waiting) => {
                     eprintln!("[gpui-startup] {}", waiting.message);
                     view.running = false;
                     view.message = waiting.message;
+                    if waiting.unavailable {
+                        view.waiting(window, cx);
+                    } else {
+                        view.waiting_line = None;
+                        view.backoff.stop();
+                    }
                     cx.notify();
+                    None
                 }
             });
+            if let Ok(Some((open, ready))) = detected {
+                cx.update(|cx| finish_detection(window, open, ready, cx));
+            }
         })
         .detach();
         cx.notify();
     }
+
+    fn open_preview(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        if self.running {
+            self.backoff.stop();
+            self.preview_requested = true;
+            cx.notify();
+        } else if let Some(open) = self.detection.take() {
+            self.backoff.stop();
+            cx.defer(move |cx| finish_detection(window, open, None, cx));
+        }
+    }
+}
+
+fn detection_result(
+    result: anyhow::Result<Result<crate::LiveStartup, crate::StartupWait>>,
+) -> Result<Connected, Waiting> {
+    match result {
+        Ok(Ok(ready)) => Ok(Connected::Open(Box::new(ready))),
+        Ok(Err(waiting)) if waiting.unavailable() => {
+            Err(Waiting::agent_unavailable(waiting.to_string()))
+        }
+        _ => Ok(Connected::Preview),
+    }
+}
+
+fn mark_restart(marker: Option<PathBuf>) -> Result<(), Waiting> {
+    startup_retry::mark_restart(marker)
+        .map_err(|error| Waiting::failure(format!("Save automatic restart marker: {error}")))
 }
 
 impl Render for MovingWorkspaces {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let handle = window.window_handle();
+        let palette = crate::theme::Palette::current(cx);
         div()
+            .size_full()
+            .bg(gpui::rgb(palette.base))
+            .text_color(gpui::rgb(palette.text))
             .p_6()
             .flex()
             .flex_col()
             .gap_4()
-            .child(div().text_xl().child("Moving workspaces"))
+            .child(div().text_xl().child(if self.waiting_line.is_some() {
+                startup_retry::TITLE
+            } else {
+                "Moving workspaces"
+            }))
+            .children(self.waiting_line)
             .child(self.message.clone())
+            .children(self.agent_health.clone())
             .child(
                 div()
                     .flex()
@@ -157,14 +304,19 @@ impl Render for MovingWorkspaces {
                         Button::new("retry-workspace-move")
                             .label("Retry")
                             .disabled(self.running)
-                            .on_click(cx.listener(|view, _, _, cx| view.retry(false, cx))),
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.retry(false, false, handle, cx)
+                            })),
                     )
-                    .child(
-                        Button::new("use-last-saved-workspaces")
-                            .label("Use last saved workspaces…")
-                            .disabled(self.running)
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                let answer = window.prompt(
+                    .when(
+                        self.detection.is_none() && self.waiting_line.is_none(),
+                        |buttons| {
+                            buttons.child(
+                                Button::new("use-last-saved-workspaces")
+                                    .label("Use last saved workspaces…")
+                                    .disabled(self.running)
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        let answer = window.prompt(
                                     gpui::PromptLevel::Warning,
                                     "Use the last saved workspaces?",
                                     Some(
@@ -173,14 +325,30 @@ impl Render for MovingWorkspaces {
                                     &["Use last saved workspaces", "Cancel"],
                                     cx,
                                 );
-                                cx.spawn(async move |view, cx| {
-                                    if answer.await.ok() == Some(0) {
-                                        _ = view.update(cx, |view, cx| view.retry(true, cx));
-                                    }
-                                })
-                                .detach();
-                            })),
-                    ),
+                                        cx.spawn(async move |view, cx| {
+                                            if answer.await.ok() == Some(0) {
+                                                _ = view.update(cx, |view, cx| {
+                                                    view.retry(true, false, handle, cx)
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                        },
+                    )
+                    .when(self.detection.is_some(), |buttons| {
+                        buttons.child(
+                            Button::new("open-preview-while-waiting")
+                                .label("Open Preview")
+                                .disabled(self.preview_requested)
+                                .on_click(
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.open_preview(handle, cx)
+                                    }),
+                                ),
+                        )
+                    }),
             )
     }
 }
@@ -222,20 +390,70 @@ pub(crate) fn show_window(
     cx: &mut gpui::App,
 ) -> anyhow::Result<()> {
     eprintln!("[gpui-startup] {}", waiting.message);
-    cx.open_window(WindowOptions::default(), |_, cx| {
-        cx.new(|cx| {
+    cx.open_window(WindowOptions::default(), |window, cx| {
+        let handle = window.window_handle();
+        let view = cx.new(|cx| {
             let mut view = MovingWorkspaces {
                 source,
                 message: waiting.message,
+                waiting_line: None,
                 running: false,
+                backoff: Backoff::new(startup_retry::auto_restart_marker(cx).is_some()),
+                detection: None,
+                preview_requested: false,
+                agent_health: crate::local_agent::lifecycle::health_panel(cx, false),
+                #[cfg(test)]
+                fixture: None,
             };
-            if waiting.inactive {
-                view.retry(false, cx);
+            if waiting.inactive && !startup_retry::already_restarted(cx) {
+                view.retry(false, true, handle, cx);
+            } else if waiting.unavailable {
+                view.waiting(handle, cx);
             }
             view
-        })
+        });
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;
     Ok(())
+}
+
+pub(super) fn show_detection_window(
+    source: PathBuf,
+    waiting: crate::StartupWait,
+    open: impl FnOnce(Option<crate::LiveStartup>, &mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) -> anyhow::Result<()> {
+    cx.open_window(WindowOptions::default(), |window, cx| {
+        let handle = window.window_handle();
+        let view = cx.new(|cx| {
+            let mut view = MovingWorkspaces {
+                source,
+                message: waiting.to_string(),
+                waiting_line: None,
+                running: false,
+                backoff: Backoff::new(startup_retry::auto_restart_marker(cx).is_some()),
+                detection: Some(Box::new(open)),
+                preview_requested: false,
+                agent_health: crate::local_agent::lifecycle::health_panel(cx, false),
+                #[cfg(test)]
+                fixture: None,
+            };
+            view.waiting(handle, cx);
+            view
+        });
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
+    })?;
+    Ok(())
+}
+
+fn finish_detection(
+    window: gpui::AnyWindowHandle,
+    open: OpenDetected,
+    ready: Option<crate::LiveStartup>,
+    cx: &mut gpui::App,
+) {
+    open(ready, cx);
+    let _ = window.update(cx, |_, window, _| window.remove_window());
 }
 
 #[cfg(test)]
@@ -260,5 +478,307 @@ mod floor_tests {
                 .unwrap()
                 .starts_with(AGENT_UNAVAILABLE)
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    #[test]
+    fn startup_retry_automatic_detection_falls_back_on_an_inactive_catalog() {
+        let inactive = Waiting {
+            inactive: true,
+            ..Waiting::failure("fixture inactive catalog".into())
+        };
+        assert!(matches!(
+            detection_result(Ok(Err(crate::StartupWait::Catalog(inactive)))),
+            Ok(Connected::Preview)
+        ));
+    }
+
+    #[gpui::test]
+    fn startup_retry_open_preview_closes_the_automatic_detection_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let preview_opened = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let path = tempfile::tempdir().unwrap().path().join("fixture-marker");
+            cx.set_global(startup_retry::RestartChain(Some(path)));
+            let opened = preview_opened.clone();
+            show_detection_window(
+                "/fixture".into(),
+                unavailable_fixture(),
+                move |live, _| {
+                    assert!(live.is_none());
+                    opened.set(true);
+                },
+                cx,
+            )
+            .unwrap();
+            let window = cx.windows()[0];
+            window
+                .update(cx, |view, _, cx| {
+                    let frame = view.downcast::<gpui_component::Root>().unwrap();
+                    let view = frame
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<MovingWorkspaces>()
+                        .unwrap();
+                    view.update(cx, |view, cx| view.open_preview(window, cx));
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert!(preview_opened.get());
+        assert!(cx.read(|cx| cx.windows().is_empty()));
+    }
+
+    fn prepared_fixture(root: &Path, source: &Path) -> crate::LiveStartup {
+        use gitterm_core::{
+            desktop_store::DesktopStore,
+            preview::{Preview, ProtectedRoots, service::ServiceContext},
+        };
+        let protected = ProtectedRoots::new(&root.join("home"), []).unwrap();
+        let roots = Arc::new(Preview::validate(&root.join("gpui"), protected).unwrap());
+        let lifetime = crate::lifetime::Lifetime::check_live_startup(&roots).unwrap();
+        let desktop = DesktopStore::with_lock(lifetime.lock.clone()).unwrap();
+        let stage4 = crate::stage4_live::fake::live(
+            Arc::default(),
+            source,
+            roots.root(),
+            serde_json::json!({}),
+        );
+        crate::LiveStartup {
+            settings: Default::default(),
+            services: Arc::new(ServiceContext::preview(roots.clone()).unwrap()),
+            roots,
+            lifetime,
+            desktop,
+            workspaces: Default::default(),
+            notice: None,
+            stage4,
+        }
+    }
+
+    #[gpui::test]
+    fn startup_retry_open_preview_releases_the_in_flight_live_lease(cx: &mut gpui::TestAppContext) {
+        use gitterm_core::preview::{Preview, ProtectedRoots};
+
+        cx.update(gpui_component::init);
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let preview_opened = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            cx.set_global(startup_retry::RestartChain(Some(
+                root.join("fixture-marker"),
+            )));
+            let opened = preview_opened.clone();
+            let source = root.join("desktop");
+            let check_root = root.clone();
+            show_detection_window(
+                source.clone(),
+                unavailable_fixture(),
+                move |live, _| {
+                    assert!(live.is_none());
+                    let protected = ProtectedRoots::new(&check_root.join("home"), []).unwrap();
+                    let roots =
+                        Arc::new(Preview::validate(&check_root.join("gpui"), protected).unwrap());
+                    let _lease = crate::lifetime::Lifetime::check_live_startup(&roots).unwrap();
+                    opened.set(true);
+                },
+                cx,
+            )
+            .unwrap();
+            let window = cx.windows()[0];
+            window
+                .update(cx, |view, _, cx| {
+                    let frame = view.downcast::<gpui_component::Root>().unwrap();
+                    let view = frame
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<MovingWorkspaces>()
+                        .unwrap();
+                    view.update(cx, |view, cx| {
+                        view.fixture = Some(Arc::new(move |last_saved, detecting| {
+                            assert!(detecting && !last_saved);
+                            detection_result(Ok(Ok(prepared_fixture(&root, &source))))
+                        }));
+                        view.retry(false, true, window, cx);
+                        view.open_preview(window, cx);
+                    });
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert!(preview_opened.get());
+        assert!(cx.read(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui::test]
+    fn startup_retry_automatic_detection_mounts_live_when_the_agent_appears(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let source = root.join("desktop");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let live_opened = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            cx.set_global(startup_retry::RestartChain(Some(
+                root.join("fixture-marker"),
+            )));
+            let opened = live_opened.clone();
+            show_detection_window(
+                source.clone(),
+                unavailable_fixture(),
+                move |ready, _| {
+                    assert!(ready.is_some());
+                    opened.set(true);
+                },
+                cx,
+            )
+            .unwrap();
+            cx.windows()[0]
+                .update(cx, |view, _, cx| {
+                    let frame = view.downcast::<gpui_component::Root>().unwrap();
+                    let view = frame
+                        .read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<MovingWorkspaces>()
+                        .unwrap();
+                    view.update(cx, |view, _| {
+                        let calls = calls.clone();
+                        view.fixture = Some(Arc::new(move |last_saved, detecting| {
+                            assert!(detecting && !last_saved);
+                            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                                return Err(Waiting::agent_unavailable("fixture down".into()));
+                            }
+                            detection_result(Ok(Ok(prepared_fixture(&root, &source))))
+                        }));
+                    });
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        for delay in [1, 2] {
+            cx.background_executor
+                .advance_clock(Duration::from_secs(delay));
+            cx.run_until_parked();
+        }
+        assert!(live_opened.get());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(cx.read(|cx| cx.windows().is_empty()));
+    }
+
+    fn unavailable_fixture() -> crate::StartupWait {
+        crate::StartupWait::Catalog(Waiting::agent_unavailable("fixture down".into()))
+    }
+
+    fn open_fixture(cx: &mut gpui::TestAppContext, fixture: CatalogFixture) {
+        cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let handle = window.window_handle();
+                cx.new(|cx| {
+                    let mut view = MovingWorkspaces {
+                        source: "/fixture".into(),
+                        message: "fixture down".into(),
+                        waiting_line: None,
+                        running: false,
+                        backoff: Backoff::new(startup_retry::auto_restart_marker(cx).is_some()),
+                        detection: None,
+                        preview_requested: false,
+                        agent_health: None,
+                        fixture: Some(fixture),
+                    };
+                    view.waiting(handle, cx);
+                    view
+                })
+            })
+            .unwrap();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn startup_retry_moving_workspaces_restarts_once_then_stays_waiting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (chain, args) = startup_retry::configure_from(["--live".into()].into_iter());
+        let marker = chain.0.clone().unwrap();
+        let restarts = Rc::new(Cell::new(0));
+        let _restart = cx.update(|cx| {
+            cx.set_global(chain);
+            let restarts = restarts.clone();
+            cx.on_app_restart(move |_| restarts.set(restarts.get() + 1))
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fixture: CatalogFixture = {
+            let calls = calls.clone();
+            Arc::new(move |last_saved, detection| {
+                assert!(!last_saved && !detection);
+                match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => Ok(Connected::Restart),
+                    _ => Err(Waiting::agent_unavailable(
+                        "fixture agent unavailable".into(),
+                    )),
+                }
+            })
+        };
+        open_fixture(cx, fixture.clone());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(restarts.get(), 1);
+        assert!(marker.exists());
+        let (relaunch, _) = startup_retry::configure_from(args.into_iter());
+        assert!(!marker.exists());
+        assert!(fixture(false, false).is_err());
+        cx.update(|cx| cx.set_global(relaunch));
+        open_fixture(cx, fixture);
+        cx.background_executor
+            .advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(restarts.get(), 1);
+    }
+
+    #[gpui::test]
+    fn startup_retry_moving_workspaces_stops_after_refusal(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let root = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(startup_retry::RestartChain(Some(
+                root.path().join("marker"),
+            )))
+        });
+        open_fixture(cx, {
+            let calls = calls.clone();
+            Arc::new(move |last_saved, detection| {
+                assert!(!last_saved && !detection);
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err(Waiting::failure("fixture permission denied".into()))
+            })
+        });
+        for delay in [1, 2, 4, 60] {
+            cx.background_executor
+                .advance_clock(Duration::from_secs(delay));
+            cx.run_until_parked();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

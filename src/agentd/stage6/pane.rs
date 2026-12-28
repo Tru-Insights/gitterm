@@ -134,6 +134,14 @@ fn decode(bytes: Option<&[u8]>) -> Result<BTreeMap<String, PaneDeliveryResult>> 
     Ok(receipts)
 }
 
+pub(in crate::agentd) fn check_update_ledger(root: &Path) -> anyhow::Result<()> {
+    let input = state_handoff::read_source_file(&root.join(LEDGER))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    decode(input.as_ref().map(|(bytes, _)| bytes.as_slice()))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(())
+}
+
 pub(in crate::agentd) fn is_active(root: &Path) -> Result<bool> {
     state_handoff::read_optional::<HandoffReceipt>(&receipt::receipt_path(root, HANDOFF)).map(
         |saved| {

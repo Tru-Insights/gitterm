@@ -241,6 +241,8 @@ pub struct LocalHost {
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
+    snapshot_maintenance:
+        std::sync::OnceLock<mpsc::UnboundedSender<super::server::maintenance::ClosedChat>>,
     task_owner: std::sync::RwLock<Weak<super::task_host::AgentTaskHost>>,
     task_progress: Arc<super::task_host::progress::Inbox>,
     #[cfg(target_os = "macos")]
@@ -430,6 +432,7 @@ impl LocalHost {
             closed_path,
             closed: Mutex::new(closed),
             task_events: Mutex::default(),
+            snapshot_maintenance: Default::default(),
             #[cfg(target_os = "macos")]
             pane_receipts: tokio::sync::Notify::new(),
             pr_recipients: tokio::sync::watch::channel(0).0,
@@ -553,6 +556,38 @@ impl LocalHost {
         }))
     }
 
+    pub(super) fn install_snapshot_maintenance(
+        &self,
+        sender: mpsc::UnboundedSender<super::server::maintenance::ClosedChat>,
+    ) {
+        let _ = self.snapshot_maintenance.set(sender);
+    }
+
+    fn maintain_closed_snapshots(&self, chat_id: &str, start: &RemoteClaudeChatStart) {
+        let Some((sender, id)) = self.snapshot_maintenance.get().zip(start.resume.as_ref()) else {
+            return;
+        };
+        // A running recorder already cancels publication and performs its
+        // close cleanup. Cover saved and never-launched chats here.
+        if self
+            .chats
+            .upgrade()
+            .and_then(|chats| chats.get(chat_id))
+            .is_some_and(|chat| chat.has_live_process())
+        {
+            return;
+        }
+        if sender
+            .send(super::server::maintenance::ClosedChat {
+                id: id.clone(),
+                checkout: PathBuf::from(&start.cwd),
+            })
+            .is_err()
+        {
+            eprintln!("[turns] could not enqueue closed chat snapshot maintenance");
+        }
+    }
+
     fn record_tab_close(&self, uid: &str) -> Result<bool, String> {
         let mut closed = self.closed.lock().expect("requested closes poisoned");
         let now = close_time();
@@ -575,6 +610,15 @@ impl LocalHost {
             *closed = next;
         }
         Ok(inserted)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_closed_health_fixture(&self, count: usize) {
+        let now = close_time();
+        self.closed
+            .lock()
+            .unwrap()
+            .extend((0..count).map(|row| (format!("fixture-closed-{row}"), now)));
     }
 
     /// A close becomes visible after registry removal commits; startup finishes
@@ -756,6 +800,13 @@ impl LocalHost {
         self.pr_recipients_changed();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn watch_codex_sessions(&self, home: &Path) {
+        if let Some(chats) = self.chats.upgrade() {
+            chats.watch_codex_sessions(home);
+        }
+    }
+
     pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
         let Some(chats) = self.chats.upgrade() else {
             return Vec::new();
@@ -770,6 +821,15 @@ impl LocalHost {
                     .is_some_and(|r| r.start.gitterm_tools)
             })
             .collect()
+    }
+
+    pub(super) fn has_live_snapshot_chat(&self, id: &str) -> bool {
+        self.chats.upgrade().is_some_and(|chats| {
+            chats
+                .list_with_acp()
+                .iter()
+                .any(|chat| chat.claude_session_id.as_deref() == Some(id) || chat.session_uid == id)
+        })
     }
 
     pub(super) fn hosted_claude_sessions(&self) -> HashSet<String> {
@@ -2550,6 +2610,9 @@ impl ChatEventWatcher for LocalHost {
         }
         self.discard_task_progress(chat_id);
         drop(rows);
+        if record.is_durable() {
+            self.maintain_closed_snapshots(chat_id, &record.start);
+        }
         #[cfg(target_os = "macos")]
         if let Some(attention) = self.attention() {
             attention.close_chat(&record.start.session_uid);
@@ -3930,6 +3993,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_durable_claude_queues_snapshot_cleanup_only_without_a_live_process() {
+        for launch in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let checkout = root.path().canonicalize().unwrap();
+            let state = Arc::new(Mutex::new(Spawned::default()));
+            let chats = registry(&state);
+            let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+            chats.add_watcher(host.clone());
+            let (send, mut close_jobs) = mpsc::unbounded_channel();
+            host.install_snapshot_maintenance(send);
+            let mut start = start(&checkout);
+            start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
+            start.resume = Some("fixture-conversation".into());
+            let attached = host
+                .open_durable(start, None, None, launch, root.path(), true)
+                .unwrap();
+            assert_eq!(attached.chat.has_live_process(), launch);
+
+            attached.chat.send(HarnessCommand::CloseTab).unwrap();
+            if launch {
+                assert_eq!(state.lock().unwrap().commands, [HarnessCommand::Shutdown]);
+            } else {
+                let job = close_jobs.try_recv().unwrap();
+                assert_eq!(job.id, "fixture-conversation");
+                assert_eq!(job.checkout, checkout);
+            }
+            assert!(host.records.lock().unwrap().is_empty());
+            assert!(close_jobs.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn pending_close_is_recovered_before_restore_and_replayed() {
         let root = tempfile::tempdir().unwrap();
         let mut start = start(root.path());
@@ -4929,8 +5024,9 @@ mod tests {
         let options = WatchTasksRequest {
             pr_deltas: true,
             progress: true,
+            presence: None,
         };
-        let mut watch = owner.watch(options, phone.clone(), None);
+        let mut watch = owner.watch(options.clone(), phone.clone(), None);
         let initial = watch.next().await.unwrap().unwrap();
         assert!(initial.task_progress.unwrap().rows.is_empty());
         let bytes = std::fs::read(&path).unwrap();
@@ -5130,6 +5226,7 @@ mod tests {
             WatchTasksRequest {
                 pr_deltas: true,
                 progress: true,
+                presence: None,
             },
             phone,
             None,

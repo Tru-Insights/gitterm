@@ -1354,6 +1354,58 @@ fn preview_refuses_forged_bound_remember_before_any_writer() {
 }
 
 #[gpui::test]
+fn claude_exit_finishes_hidden_pending_codex_runs(cx: &mut gpui::TestAppContext) {
+    use gitterm_core::chat::external::{RunState, RunView};
+
+    let _app = crate::test_app::Cleanup::new(cx);
+    cx.update(gpui_component::init);
+    let (dir, preview) = fixture();
+    let saved = SavedChat {
+        uid: "fixture-chat".into(),
+        cwd: dir.path().to_owned(),
+        provider: preview.provider(),
+        session_id: None,
+        records: vec![],
+    };
+    let (pane, cx) = cx
+        .add_window_view(|window, cx| ChatPane::history(RuntimeShutdown::new(), saved, window, cx));
+    pane.update(cx, |pane, cx| {
+        pane.set_chat_visible(false, cx);
+        let source = pane
+            .controller
+            .adapter
+            .begin_runtime(pane.controller.target.clone());
+        pane.controller.source = source.clone();
+        let run: RunView = serde_json::from_value(serde_json::json!({
+            "key": "123-1000", "pid": 123, "state": "running", "started_at_ms": 1,
+            "add_dirs": [], "subagents": []
+        }))
+        .unwrap();
+        pane.receive_runtime_event(
+            &source,
+            RuntimeEvent::Harness(HarnessEvent::ExternalRuns(vec![run])),
+            cx,
+        );
+        assert_eq!(
+            pane.pending_external_runs["123-1000"].state,
+            RunState::Running
+        );
+        pane.receive_runtime_event(
+            &source,
+            RuntimeEvent::Harness(HarnessEvent::ProcessExited { code: Some(0) }),
+            cx,
+        );
+        let run = &pane.pending_external_runs["123-1000"];
+        assert_eq!(run.state, RunState::Finished);
+        assert_eq!(run.ended_at_ms, pane.hidden_external_runs_exit);
+        assert!(run.ended_at_ms.is_some());
+        pane.set_chat_visible(true, cx);
+        assert!(pane.pending_external_runs.is_empty());
+        assert!(pane.hidden_external_runs_exit.is_none());
+    });
+}
+
+#[gpui::test]
 fn shell_hookup_reports_chat_identity_and_actual_working_state(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.update(gpui_component::init);

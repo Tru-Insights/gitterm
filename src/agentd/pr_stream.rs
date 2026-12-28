@@ -11,7 +11,9 @@ use super::protocol::v6::{
     PrWatchStatus, PrWorkspace, WatchPrsEvent, WatchPrsRequest,
 };
 use gitterm_core::{
-    chat_facts::ChatFacts, merge_plan::MergePlan, prs::WatchedPr, work::pr_watch::Snapshot,
+    merge_plan::MergePlan,
+    prs::WatchedPr,
+    work::pr_watch::{FactInputs, Snapshot},
 };
 
 const HISTORY: usize = 64;
@@ -28,8 +30,7 @@ struct State {
     rows: BTreeMap<(u8, String), Arc<Change>>,
     prs: BTreeMap<String, WatchedPr>,
     plans: BTreeMap<String, MergePlan>,
-    facts: BTreeMap<(String, String), ChatFacts>,
-    facts_revision: u64,
+    facts: FactInputs,
     history: VecDeque<Arc<WatchPrsEvent>>,
 }
 
@@ -44,6 +45,26 @@ impl Default for PrStream {
 }
 
 impl PrStream {
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_revision(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_changed(
+        &self,
+        after: u64,
+        scope: &std::collections::HashSet<String>,
+    ) -> bool {
+        let state = self.state.lock().unwrap();
+        let revision = |event: &WatchPrsEvent| event.revision.as_ref().map_or(0, |rev| rev.seq);
+        state.history.front().is_some_and(|event| revision(event) > after.saturating_add(1))
+            || state.history.iter().filter(|event| revision(event) > after).any(|event| {
+                event.changes.iter().any(|row| {
+                    matches!(&row.change, Some(Change::FactsChanged(id)) if scope.contains(&id.conversation_id))
+                })
+            })
+    }
     pub fn publish(&self, snapshot: &Snapshot) -> Result<(), serde_json::Error> {
         let mut state = self.state.lock().unwrap();
         let mut rows = BTreeMap::new();
@@ -159,33 +180,19 @@ impl PrStream {
                     Change::Status(_) | Change::FactsChanged(_) => unreachable!("ephemeral PR row"),
                 }),
         );
-        if snapshot.facts_revision != state.facts_revision {
-            let facts: BTreeMap<_, _> = snapshot
-                .index
-                .iter()
-                .filter_map(|entry| {
-                    Some((
-                        (entry.backend.label().to_owned(), entry.id.clone()),
-                        entry.facts.clone()?,
-                    ))
-                })
-                .collect();
-            changes.extend(
-                facts
-                    .iter()
-                    .filter(|(id, fact)| state.facts.get(*id) != Some(*fact))
-                    .map(|(id, _)| id)
-                    .chain(state.facts.keys().filter(|id| !facts.contains_key(*id)))
-                    .map(|(provider, id)| {
-                        Change::FactsChanged(ChatFactId {
-                            provider: provider.clone(),
-                            conversation_id: id.clone(),
-                        })
-                    }),
-            );
-            state.facts = facts;
-            state.facts_revision = snapshot.facts_revision;
-        }
+        let mut facts: Vec<_> = snapshot
+            .fact_inputs
+            .changed(&state.facts)
+            .into_iter()
+            .collect();
+        facts.sort_unstable_by(|a, b| (a.0.label(), &a.1).cmp(&(b.0.label(), &b.1)));
+        changes.extend(facts.into_iter().map(|(backend, id)| {
+            Change::FactsChanged(ChatFactId {
+                provider: backend.label().into(),
+                conversation_id: id,
+            })
+        }));
+        state.facts = snapshot.fact_inputs.clone();
         if !changes.is_empty() {
             state.rows = rows;
             let seq = *self.revision.borrow() + 1;
@@ -321,52 +328,43 @@ mod tests {
 
     #[test]
     fn stage6_facts_changed_scoped() {
-        use gitterm_core::chats::{ChatBackend, ChatIndexEntry};
-        use std::time::SystemTime;
-        let stream = PrStream::default();
-        let entry = |backend, key: &str| ChatIndexEntry {
-            id: "same-chat".into(),
-            backend,
-            path: Default::default(),
-            cwd: Default::default(),
-            repo_root: None,
-            is_worktree: false,
-            branch: None,
-            title: "Example".into(),
-            latest: None,
-            mtime: SystemTime::UNIX_EPOCH,
-            size: 0,
-            dead_cwd: false,
-            facts: Some(ChatFacts {
-                issue_keys: vec![key.into()],
-                ..Default::default()
-            }),
-            root_id: None,
+        use gitterm_core::{
+            chat_facts, chats::ChatBackend, preview::service::ServiceContext,
+            work::pr_watch::LivePrs,
         };
-        let mut snapshot = Snapshot::default();
-        snapshot.facts_revision = 1;
-        snapshot.index = Arc::new(vec![
-            entry(ChatBackend::Claude, "TRU-150"),
-            entry(ChatBackend::Codex, "TRU-151"),
-        ]);
+        let root = tempfile::tempdir().unwrap();
+        let dir = chat_facts::facts_dir(root.path());
+        std::fs::create_dir(&dir).unwrap();
+        let claude = chat_facts::facts_path(&dir, ChatBackend::Claude, "same-chat").unwrap();
+        let codex = chat_facts::facts_path(&dir, ChatBackend::Codex, "same-chat").unwrap();
+        std::fs::write(&claude, "{}").unwrap();
+        std::fs::write(&codex, "{}").unwrap();
+        let owner = LivePrs::new(
+            root.path().into(),
+            root.path().join("tasks.json"),
+            Arc::new(ServiceContext::production(root.path(), "fixture").unwrap()),
+            None,
+            Arc::new(|| Err("GitHub offline".into())),
+        )
+        .with_catalog_source(|| Ok(Arc::new(Default::default())));
+        let stream = PrStream::default();
+        assert_eq!(owner.refresh().unwrap_err(), "GitHub offline");
+        let snapshot = owner.snapshot();
+        assert!(snapshot.index.is_empty());
         stream.publish(&snapshot).unwrap();
         let initial = stream.pending(None, 20);
-        snapshot.facts_revision += 1;
-        Arc::make_mut(&mut snapshot.index)[1]
-            .facts
-            .as_mut()
-            .unwrap()
-            .issue_keys
-            .push("TRU-152".into());
-        stream.publish(&snapshot).unwrap();
+        std::fs::remove_file(&codex).unwrap();
+        owner.request_refresh();
+        assert_eq!(owner.refresh().unwrap_err(), "GitHub offline");
+        stream.publish(&owner.snapshot()).unwrap();
         let changes = stream.pending(initial[0].revision.as_ref(), 20);
         assert_eq!(
             changes[0].changes,
             vec![PrChange {
                 change: Some(Change::FactsChanged(ChatFactId {
                     provider: "codex".into(),
-                    conversation_id: "same-chat".into()
-                },))
+                    conversation_id: "same-chat".into(),
+                })),
             }]
         );
     }

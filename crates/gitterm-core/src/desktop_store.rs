@@ -47,7 +47,10 @@ mod device_views;
 use crate::remote::{
     catalog::Mutation,
     client::RemoteAgentBackend,
-    protocol::v6::{CatalogDocument, CatalogMutationReceipt, CatalogWatchEvent},
+    protocol::v6::{
+        catalog_watch_event::Event as CatalogEvent, CatalogDocument, CatalogMutationReceipt,
+        CatalogRepoKey, CatalogRepoKeys, CatalogWatchEvent,
+    },
 };
 use catalog_owner::{owner_edit, CatalogOwner};
 use device_views::{host_only, DeviceViews};
@@ -56,6 +59,7 @@ enum WorkClaims<T> {
     None,
     Park(String),
     NewChats(fn(&T) -> usize),
+    OpenFolder(fn(&T) -> usize),
 }
 
 struct StoreState {
@@ -69,11 +73,247 @@ struct StoreState {
     device_views: Option<DeviceViews>,
     catalog_updates: Option<CatalogUpdates>,
     published_workspaces: Option<PublishedWorkspaces>,
+    repo_keys: Option<Arc<RepoKeys>>,
 }
 
 type CatalogUpdates = tokio::sync::watch::Sender<CatalogUpdate>;
 pub type CatalogUpdate = Result<Option<(u64, Arc<WorkspacesFile>)>, Arc<str>>;
 type PublishedWorkspaces = Arc<std::sync::RwLock<Result<Arc<WorkspacesFile>, String>>>;
+
+pub struct RepoKeys {
+    state: Mutex<RepoKeysState>,
+    changes: tokio::sync::broadcast::Sender<Arc<CatalogRepoKeys>>,
+}
+
+#[derive(Default)]
+struct RepoKeysState {
+    seeded: bool,
+    received_frame: bool,
+    values: std::collections::HashMap<String, Vec<u8>>,
+    revision: u64,
+    error: Option<String>,
+}
+
+const REPO_SETTINGS_UPDATE: &str = "Repo settings need an updated agent";
+
+impl RepoKeys {
+    fn new() -> Self {
+        Self {
+            state: Mutex::default(),
+            changes: tokio::sync::broadcast::channel(32).0,
+        }
+    }
+
+    fn catalog_snapshot(&self, revision: u64, repo_keys_follow: bool) {
+        let mut state = self.state.lock().unwrap();
+        if repo_keys_follow || state.received_frame {
+            return;
+        }
+        let error = REPO_SETTINGS_UPDATE;
+        if state.error.as_deref() != Some(error) {
+            let update = CatalogRepoKeys {
+                revision,
+                error: Some(error.into()),
+                ..Default::default()
+            };
+            state.error.clone_from(&update.error);
+            let _ = self.changes.send(Arc::new(update));
+        }
+    }
+
+    fn disconnected(&self, error: String) {
+        let update = CatalogRepoKeys {
+            error: Some(error),
+            ..Default::default()
+        };
+        let mut state = self.state.lock().unwrap();
+        state.received_frame = false;
+        state.error.clone_from(&update.error);
+        let _ = self.changes.send(Arc::new(update));
+    }
+
+    fn accept(&self, update: CatalogRepoKeys) {
+        let mut state = self.state.lock().unwrap();
+        state.received_frame = true;
+        if update.replace {
+            state.values.clear();
+            state.seeded = true;
+        }
+        if update.error.is_none() {
+            state.revision = update.revision;
+            for row in &update.rows {
+                if let Some(canonical) = &row.canonical_path {
+                    state
+                        .values
+                        .insert(row.configured_path.clone(), canonical.clone());
+                } else {
+                    state.values.remove(&row.configured_path);
+                }
+            }
+        }
+        state.error.clone_from(&update.error);
+        let _ = self.changes.send(Arc::new(update));
+    }
+
+    fn settings_error(&self, error: String) -> String {
+        if error == crate::workspace_settings::REPO_SETTINGS_PENDING
+            && self.state.lock().unwrap().error.as_deref() == Some(REPO_SETTINGS_UPDATE)
+        {
+            return REPO_SETTINGS_UPDATE.into();
+        }
+        error
+    }
+
+    pub fn canonical_path(&self, configured: &str) -> Option<std::path::PathBuf> {
+        let state = self.state.lock().unwrap();
+        let bytes = state.values.get(configured)?.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Some(std::ffi::OsString::from_vec(bytes).into())
+        }
+        #[cfg(not(unix))]
+        {
+            String::from_utf8(bytes).ok().map(Into::into)
+        }
+    }
+
+    pub fn subscribe(
+        &self,
+    ) -> (
+        CatalogRepoKeys,
+        tokio::sync::broadcast::Receiver<Arc<CatalogRepoKeys>>,
+    ) {
+        let state = self.state.lock().unwrap();
+        let snapshot = CatalogRepoKeys {
+            revision: state.revision,
+            replace: state.seeded,
+            rows: state
+                .values
+                .iter()
+                .map(|(path, canonical)| CatalogRepoKey {
+                    configured_path: path.clone(),
+                    canonical_path: Some(canonical.clone()),
+                })
+                .collect(),
+            error: state.error.clone(),
+        };
+        (snapshot, self.changes.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod repo_keys_tests {
+    use super::*;
+    use prost::Message as _;
+
+    #[cfg(unix)]
+    #[test]
+    fn published_repo_keys_normalize_aliases_and_leave_unanswered_folders_intact() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let main = root_path.join("Main");
+        let alias = root_path.join("alias");
+        let changed_case = root_path.join("main");
+        let old_name = root_path.join("before-rename");
+        let renamed = root_path.join("renamed");
+        let missing = root_path.join("missing");
+        std::fs::create_dir(&main).unwrap();
+        symlink(&main, &alias).unwrap();
+        std::fs::create_dir(&old_name).unwrap();
+        std::fs::rename(old_name, &renamed).unwrap();
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [
+                {"name": "Alias", "abbrev": "A", "color": "blue", "dir": alias, "tabs": []},
+                {"name": "Case", "abbrev": "C", "color": "blue", "dir": changed_case, "tabs": []},
+                {"name": "Renamed", "abbrev": "R", "color": "blue", "dir": renamed, "tabs": []},
+                {"name": "Missing", "abbrev": "M", "color": "blue", "dir": missing, "tabs": []}
+            ],
+            "repos": [{"dir": main, "env": {"KEY": "owner"}}]
+        }))
+        .unwrap();
+        let mut legacy = file.clone();
+        legacy.normalize_repos();
+        let keys = RepoKeys::new();
+        let row = |path: &Path| CatalogRepoKey {
+            configured_path: path.display().to_string(),
+            canonical_path: Some(
+                path.canonicalize()
+                    .unwrap_or_else(|_| path.to_owned())
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        };
+        keys.accept(CatalogRepoKeys {
+            rows: [&main, &alias, &changed_case, &renamed]
+                .into_iter()
+                .map(|path| row(path))
+                .collect(),
+            ..Default::default()
+        });
+        let pending = publishable(&file, &keys);
+        assert!(!pending
+            .repos
+            .iter()
+            .any(|repo| Path::new(&repo.dir) == missing));
+        assert_eq!(Path::new(pending.workspaces[3].home_dir()), missing);
+        keys.accept(CatalogRepoKeys {
+            rows: vec![row(&missing)],
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::to_value(&*publishable(&file, &keys)).unwrap(),
+            serde_json::to_value(&legacy).unwrap(),
+        );
+    }
+
+    #[test]
+    fn repo_keys_start_unseeded_without_an_update_notice() {
+        let keys = RepoKeys::new();
+        let (unseeded, mut changes) = keys.subscribe();
+        assert!(!unseeded.replace);
+        assert_eq!(unseeded.error, None);
+        keys.catalog_snapshot(1, true);
+        assert!(changes.try_recv().is_err());
+        keys.accept(CatalogRepoKeys {
+            replace: true,
+            revision: 1,
+            ..Default::default()
+        });
+        assert!(changes.try_recv().unwrap().replace);
+        assert!(keys.subscribe().0.replace);
+    }
+
+    #[test]
+    fn older_catalog_wire_snapshot_enables_the_repo_settings_notice() {
+        // A catalog snapshot produced with the previous schema has no
+        // field 5, even when the client opted in to repo keys.
+        let snapshot =
+            crate::remote::protocol::v6::CatalogDocument::decode(&b"\x0a\x07fixture\x10\x01"[..])
+                .unwrap();
+        let keys = RepoKeys::new();
+        let pending = crate::workspace_settings::REPO_SETTINGS_PENDING;
+        assert_eq!(keys.settings_error(pending.into()), pending);
+        let (_, mut changes) = keys.subscribe();
+        keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
+        assert_eq!(
+            changes.try_recv().unwrap().error.as_deref(),
+            Some("Repo settings need an updated agent")
+        );
+        assert_eq!(keys.settings_error(pending.into()), REPO_SETTINGS_UPDATE);
+        keys.accept(CatalogRepoKeys {
+            replace: true,
+            revision: 1,
+            ..Default::default()
+        });
+        assert_eq!(changes.try_recv().unwrap().error, None);
+        assert_eq!(keys.settings_error(pending.into()), pending);
+    }
+}
 
 impl std::ops::Deref for StoreState {
     type Target = Snapshot;
@@ -95,10 +335,21 @@ impl StoreState {
             Some(views) => views.project(host, order),
             None => host,
         };
-        if let Some(published) = &self.published_workspaces {
-            *published.write().unwrap() = Ok(publishable(&file));
-        }
         self.snapshot.workspaces = acknowledged(file);
+        self.publish_catalog(true);
+    }
+
+    fn publish_catalog(&self, recover: bool) {
+        if let (Some(published), Some(keys), LoadState::Valid(file)) = (
+            &self.published_workspaces,
+            &self.repo_keys,
+            &self.snapshot.workspaces.loaded,
+        ) {
+            if recover || published.read().unwrap().is_ok() {
+                let file = publishable(file, keys);
+                *published.write().unwrap() = Ok(file);
+            }
+        }
     }
 
     fn catalog_event(&mut self, event: Result<CatalogWatchEvent, String>) {
@@ -229,6 +480,10 @@ impl StoreState {
                                     edit.workspaces.iter().any(|row| &row.workspace_uid == uid)
                                 });
                         }
+                        WorkClaims::OpenFolder(row) => {
+                            edit.opened_folder =
+                                candidate.workspaces[row(&result)].workspace_uid.clone();
+                        }
                     }
                 }
                 self.catalog_mutation(operation)?;
@@ -318,9 +573,13 @@ fn acknowledged(file: WorkspacesFile) -> FileState<WorkspacesFile> {
     }
 }
 
-fn publishable(file: &WorkspacesFile) -> Arc<WorkspacesFile> {
+fn publishable(file: &WorkspacesFile, keys: &RepoKeys) -> Arc<WorkspacesFile> {
     let mut decoded = file.clone();
-    decoded.normalize_repos();
+    decoded.normalize_repos_with(|dir, location| {
+        crate::workspace_config::RepoKey::from_catalog(dir, location, |path| {
+            keys.canonical_path(path)
+        })
+    });
     Arc::new(decoded)
 }
 
@@ -350,12 +609,14 @@ enum Command {
     Run(Operation),
     WatchWorkspaceRecovery(UnboundedSender<String>),
     CatalogEvent,
+    RepoKeys,
     Stop,
 }
 struct Inner {
     root: PathBuf,
     catalog: bool,
     catalog_updates: Option<tokio::sync::watch::Receiver<CatalogUpdate>>,
+    repo_keys: Option<Arc<RepoKeys>>,
     published_workspaces: Option<PublishedWorkspaces>,
     _stop_catalog_watch: Option<tokio::sync::watch::Sender<bool>>,
     sender: mpsc::Sender<Command>,
@@ -460,10 +721,11 @@ impl DesktopStore {
     ) -> Result<Self, String> {
         let claim = Claim::new(lock.identity())?;
         let catalog = catalog_state.is_some();
-        let published_workspaces = match &snapshot.workspaces.loaded {
-            LoadState::Valid(file) if catalog => {
-                Some(Arc::new(std::sync::RwLock::new(Ok(publishable(file)))))
-            }
+        let repo_keys = catalog.then(|| Arc::new(RepoKeys::new()));
+        let published_workspaces = match (&snapshot.workspaces.loaded, &repo_keys) {
+            (LoadState::Valid(file), Some(keys)) => Some(Arc::new(std::sync::RwLock::new(Ok(
+                publishable(file, keys),
+            )))),
             _ => None,
         };
         let published_on_worker = published_workspaces.clone();
@@ -475,7 +737,29 @@ impl DesktopStore {
             let (updates, updates_rx) = tokio::sync::watch::channel(Ok(None));
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let events = sender.clone();
+            let keys = repo_keys.as_ref().unwrap().clone();
             catalog_owner::watch(backend, stopped, move |event| {
+                let event = match event {
+                    Ok(event) => {
+                        match event.event {
+                            Some(CatalogEvent::RepoKeys(update)) => {
+                                let changed = update.error.is_none()
+                                    && (update.replace || !update.rows.is_empty());
+                                keys.accept(update);
+                                return !changed || events.send(Command::RepoKeys).is_ok();
+                            }
+                            Some(CatalogEvent::Snapshot(ref snapshot)) => {
+                                keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
+                            }
+                            _ => {}
+                        }
+                        Ok(event)
+                    }
+                    Err(error) => {
+                        keys.disconnected(error.clone());
+                        Err(error)
+                    }
+                };
                 catalog_sender.send(event).is_ok() && events.send(Command::CatalogEvent).is_ok()
             })?;
             owner = Some(initial);
@@ -485,6 +769,7 @@ impl DesktopStore {
             stop_watch = Some(stop);
         }
         let catalog_revision = owner.as_ref().map_or(0, |owner| owner.revision);
+        let keys_on_worker = repo_keys.clone();
         let worker_root = root.clone();
         let worker = std::thread::Builder::new()
             .name("desktop-store".into())
@@ -499,6 +784,7 @@ impl DesktopStore {
                     device_views: views,
                     catalog_updates,
                     published_workspaces: published_on_worker,
+                    repo_keys: keys_on_worker,
                 };
                 let mut workspace_recovery = None;
                 while let Ok(command) = receiver.recv() {
@@ -510,6 +796,7 @@ impl DesktopStore {
                             workspace_recovery = Some(sender)
                         }
                         Command::CatalogEvent => state.drain_catalog_events(),
+                        Command::RepoKeys => state.publish_catalog(false),
                         Command::Stop => break,
                     }
                 }
@@ -519,6 +806,7 @@ impl DesktopStore {
             root,
             catalog,
             catalog_updates: update_receiver,
+            repo_keys,
             published_workspaces,
             _stop_catalog_watch: stop_watch,
             sender,
@@ -538,6 +826,10 @@ impl DesktopStore {
     /// the last acknowledged projection visible with an explicit error.
     pub fn watch_catalog(&self) -> Option<tokio::sync::watch::Receiver<CatalogUpdate>> {
         self.0.catalog_updates.clone()
+    }
+
+    pub fn repo_keys(&self) -> Option<Arc<RepoKeys>> {
+        self.0.repo_keys.clone()
     }
 
     /// The current projection read without waiting for the workspace writer.
@@ -790,6 +1082,7 @@ impl DesktopStore {
     pub fn transact_workspaces_parking<T: 'static, U: Send + 'static>(
         &self,
         work_park_claim: Option<String>,
+        opened_folder: Option<fn(&T) -> usize>,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<U> {
@@ -797,7 +1090,10 @@ impl DesktopStore {
             edit,
             move |file, result, _| publish(file, result),
             true,
-            work_park_claim.map_or(WorkClaims::None, WorkClaims::Park),
+            work_park_claim.map_or_else(
+                || opened_folder.map_or(WorkClaims::None, WorkClaims::OpenFolder),
+                WorkClaims::Park,
+            ),
         )
     }
 
@@ -958,19 +1254,30 @@ impl DesktopStore {
             });
         }
         let root = self.root().to_path_buf();
+        let keys = self.repo_keys();
         self.try_edit_workspaces(move |file| {
+            use crate::workspace_config::RepoKey;
+            let key_for =
+                |dir: &str, location: Option<&crate::remote::config::WorkspaceLocationConfig>| {
+                    let keys = keys.as_ref()?;
+                    RepoKey::from_catalog(dir, location, |path| keys.canonical_path(path))
+                };
+            let edit_env = |file: &mut WorkspacesFile, edit| {
+                file.edit_workspace_env_with(&target, edit, key_for)
+                    .map_err(|error| match &keys {
+                        Some(keys) => keys.settings_error(error),
+                        None => error,
+                    })
+            };
             let index = target.index(file)?;
             match edit {
-                Edit::Env(edit) => file.edit_workspace_env(&target, edit)?,
+                Edit::Env(edit) => edit_env(file, edit)?,
                 Edit::Profile(name) => {
                     // Like Iced, a profile that vanished between render and click is a no-op.
                     if let Some(profile) = crate::workspace_settings::load_profiles(&root)
                         .and_then(|mut profiles| profiles.remove(&name))
                     {
-                        file.edit_workspace_env(
-                            &target,
-                            crate::workspace_settings::EnvEdit::Profile(profile),
-                        )?;
+                        edit_env(file, crate::workspace_settings::EnvEdit::Profile(profile))?;
                     }
                 }
                 Edit::GuidelinesWorkspace(on) => file.workspaces[index].guidelines_off = !on,

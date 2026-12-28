@@ -144,12 +144,21 @@ for line in sys.stdin:
     );
     let service = GitTermAgentService {
         agent_name: "fixture".into(),
+        health_root: None,
+        updater: None,
+        #[cfg(target_os = "macos")]
+        repair_only: false,
+        #[cfg(target_os = "macos")]
+        artifacts: None,
+        #[cfg(target_os = "macos")]
+        terminal_logs: None,
         sessions: Arc::new(SessionManager::default()),
         claude_chats: chats.clone(),
         phone: None,
         phone_host: None,
         local: None,
         workspace_config_root: Some(config.clone()),
+        workspace_folders: Arc::default(),
         #[cfg(target_os = "macos")]
         catalog: None,
         #[cfg(target_os = "macos")]
@@ -169,9 +178,12 @@ for line in sys.stdin:
         transcript_fixture_home: None,
         task_status: Arc::default(),
         preview_session: None,
+        #[cfg(target_os = "macos")]
+        preview_supervisor: None,
         desktop: None,
         desktop_listener: Arc::default(),
         summary_reads: Arc::default(),
+        closed_chat_enumerations: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();

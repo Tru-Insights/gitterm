@@ -13,6 +13,8 @@ mod attach;
 mod desktop_install;
 #[cfg(unix)]
 mod install;
+#[cfg(target_os = "macos")]
+mod update;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8797";
 const AGENT_ADDR_ENV: &str = "GITTERM_V6_AGENT_ADDR";
@@ -46,6 +48,10 @@ fn main() {
 async fn agent_main() {
     if let Err(err) = run().await {
         eprintln!("gitterm-v6-agent: {err}");
+        #[cfg(target_os = "macos")]
+        if err.is::<update::UpdateNeedsRestart>() {
+            std::process::exit(update::UPDATE_NEEDS_RESTART);
+        }
         std::process::exit(1);
     }
 }
@@ -57,7 +63,88 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             println!("{}", gitterm::agentd::config::AGENT_VERSION);
             Ok(())
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        Some("--store-support") => {
+            if args.next().is_some() {
+                return Err("--store-support takes no arguments".into());
+            }
+            println!(
+                "{}",
+                serde_json::to_string(&gitterm::agentd::update::store_support())?
+            );
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("selfcheck") => {
+            let args: Vec<_> = args.collect();
+            let [root_flag, root, token_flag, token] = args.as_slice() else {
+                return Err("usage: selfcheck --root <root> --token-file <token>".into());
+            };
+            if root_flag != "--root" || token_flag != "--token-file" {
+                return Err("usage: selfcheck --root <root> --token-file <token>".into());
+            }
+            gitterm::agentd::update::selfcheck(
+                std::path::Path::new(root),
+                std::path::Path::new(token),
+            )
+            .await?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("launchd-plist") => {
+            use std::{io::Write as _, path::Path};
+            let arguments: Vec<_> = args.collect();
+            let [flag, root] = arguments.as_slice() else {
+                return Err("usage: launchd-plist --root <absolute path>".into());
+            };
+            let root = Path::new(root);
+            if flag != "--root" || !root.is_absolute() {
+                return Err("usage: launchd-plist --root <absolute path>".into());
+            }
+            let home = gitterm::agentd::update::files::account_home()?;
+            std::io::stdout().write_all(&install::launchd_plist(&home, root)?)?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("apply-update") => {
+            if args.next().is_some() {
+                return Err("apply-update takes no arguments".into());
+            }
+            tokio::task::spawn_blocking(gitterm::agentd::update::apply_update).await??;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("update-guard") => {
+            if args.next().is_some() {
+                return Err("update-guard takes no arguments".into());
+            }
+            tokio::task::spawn_blocking(gitterm::agentd::update::run_guard).await??;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("rollback") => {
+            let before_done = match args.next().as_deref() {
+                None => false,
+                Some("--before-done") if args.next().is_none() => true,
+                _ => return Err("usage: rollback [--before-done]".into()),
+            };
+            gitterm::agentd::update::rollback(before_done).await?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("update") => update::run(args, false).await,
+        #[cfg(target_os = "macos")]
+        Some("rollback-installed") => {
+            let before_done = match args.next().as_deref() {
+                None => false,
+                Some("--before-done") if args.next().is_none() => true,
+                _ => return Err("usage: rollback-installed [--before-done]".into()),
+            };
+            update::rollback_installed(before_done).await
+        }
+        #[cfg(target_os = "macos")]
+        Some("install") => update::run(args, true).await,
+        #[cfg(all(unix, not(target_os = "macos")))]
         Some("install") => {
             if args.next().is_some() {
                 return Err("install takes no arguments".into());
@@ -150,7 +237,9 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
             #[cfg(unix)]
-            if let Err(error) = gitterm_core::raise_open_file_limit() {
+            if let Err(error) =
+                gitterm_core::raise_open_file_limit_to(install::AGENT_SOFT_FILE_LIMIT)
+            {
                 eprintln!("Raise terminal open-file limit: {error}");
             }
             let args: Vec<_> = args.collect();

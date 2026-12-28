@@ -713,7 +713,9 @@ async fn stale_destructive_request_refused() {
 
 #[tokio::test]
 async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
-    use gitterm_core::task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation};
+    use gitterm_core::task_mcp::{
+        CreateTaskRequest, LaunchTaskSessionRequest, ListTasksRequest, TaskControlOperation,
+    };
     use pb::{repo_server::Repo, repo_worktree_action_request::Action};
 
     let mut fixture = Fixture::new().await;
@@ -789,7 +791,15 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
         .unwrap()
         .unwrap_err();
     assert!(conflict.contains("already pending"));
+    let activity = service.health_activity();
+    let mut work = activity.subscribe_task_work();
+    assert!(!super::super::update::driver::can_drain(
+        super::super::update::receipt::UpdatePolicy::WhenIdle,
+        &activity.current(),
+        work.borrow().count,
+    ));
     assert!(!removal.is_finished());
+
     release.send(()).unwrap();
     let receipt = timeout(Duration::from_secs(3), removal)
         .await
@@ -803,6 +813,20 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
         repo.worktree_action(remove()).await.unwrap().into_inner(),
         receipt
     );
+    work.wait_for(|state| state.count == 0).await.unwrap();
+    assert!(activity.close_for_update(false));
+    let rejected = host
+        .control(
+            None,
+            TaskControlOperation::LaunchSession(LaunchTaskSessionRequest {
+                task_id: "fixture".into(),
+                preset_name: None,
+                user_model_choice: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected, "Agent updating");
     host.shutdown().await.unwrap();
 }
 
@@ -1516,5 +1540,143 @@ async fn repo_feed_lists_untracked_remote_branches_for_review() {
     assert_eq!(
         head.checkout.as_deref().map(Path::new),
         Some(fixture.checkout.as_path())
+    );
+}
+
+#[tokio::test]
+async fn review_popover_context_comes_from_owner() {
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&[]);
+    git(&fixture.checkout, &["branch", "fixture-base"]);
+    git(&fixture.checkout, &["checkout", "-qb", "fixture-feature"]);
+    fixture.worktrees(&[]);
+    std::fs::write(
+        fixture.checkout.join("agent-workflow.config.json"),
+        r#"{"git":{"baseBranch":"fixture-base"}}"#,
+    )
+    .unwrap();
+    let request = pb::RepoReviewContextRequest {
+        workspace_uid: "repo-fixture".into(),
+        checkout: fixture.checkout.to_string_lossy().into_owned(),
+    };
+    let first = fixture
+        .client
+        .review_context(shared(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.base.as_deref(), Some("fixture-base"));
+    assert_eq!(first.base_source.as_deref(), Some("agent-workflow"));
+    assert_eq!(first.ahead, Some(1));
+    assert!(first.dirty && first.error.is_none());
+    assert!(first.head.is_some_and(|head| !head.is_empty()));
+
+    std::fs::remove_file(fixture.checkout.join("agent-workflow.config.json")).unwrap();
+    let reopened = fixture
+        .client
+        .review_context(shared(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reopened.dirty);
+    assert_ne!(reopened.base_source.as_deref(), Some("agent-workflow"));
+    let outside = pb::RepoReviewContextRequest {
+        checkout: fixture._temp.path().to_string_lossy().into_owned(),
+        ..request
+    };
+    assert!(fixture
+        .client
+        .review_context(shared(outside))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn pr_review_checkout_is_resolved_by_owner() {
+    use gitterm_core::merge_plan::PrKey;
+    let mut fixture = Fixture::new().await;
+    let paths = ["a-without-origin", "b-first-match", "c-second-match"]
+        .map(|name| fixture.checkout.join(name));
+    for path in &paths {
+        std::fs::create_dir(path).unwrap();
+        git(path, &["init", "-qb", "fixture-head"]);
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        );
+    }
+    for path in &paths[1..] {
+        git(
+            path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/Example-Org/Example-Repo.git",
+            ],
+        );
+    }
+    let mut branch_watch = fixture
+        .client
+        .watch_branches(shared(pb::RepoWatchBranchesRequest {
+            workspace_uid: "repo-fixture".into(),
+            branches: paths
+                .iter()
+                .rev()
+                .map(|path| pb::RepoWatchBranch {
+                    checkout: path.to_string_lossy().into_owned(),
+                    task_base: None,
+                })
+                .collect(),
+            from: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let event = timeout(Duration::from_secs(10), branch_watch.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.branches.len(), 3);
+    let scope = pb::PrReviewScope {
+        workspace_uid: "repo-fixture".into(),
+        branches: event.cursor,
+    };
+    let key = PrKey::new("example-org/example-repo", 1);
+    let head = Some("fixture-head".to_owned());
+    let resolve = || {
+        fixture
+            .service
+            .pr_review_checkout(scope.clone(), head.clone(), key.clone())
+    };
+    assert_eq!(resolve().await.unwrap(), Some(paths[1].clone()));
+    git(&paths[1], &["checkout", "-qb", "moved"]);
+    assert_eq!(resolve().await.unwrap(), Some(paths[2].clone()));
+    git(&paths[2], &["remote", "remove", "origin"]);
+    assert_eq!(resolve().await.unwrap(), None);
+    assert_eq!(
+        fixture
+            .service
+            .pr_review_checkout(
+                pb::PrReviewScope {
+                    branches: None,
+                    ..scope
+                },
+                head,
+                key
+            )
+            .await
+            .unwrap(),
+        None
     );
 }

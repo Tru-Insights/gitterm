@@ -4,7 +4,9 @@
 pub(super) mod actions;
 mod branches;
 pub(super) mod checkout;
+mod pr_review;
 mod reads;
+mod review_context;
 pub(super) mod wire;
 
 use std::{
@@ -123,6 +125,31 @@ const AUTHORITY_FIELDS: [&str; 4] = ["dir", "repos", "location", "remote_session
 
 fn authority_fields(row: &Value) -> impl Iterator<Item = &Value> {
     AUTHORITY_FIELDS.into_iter().map(|key| &row[key])
+}
+
+pub(super) fn document_worktrees(
+    path: &Path,
+) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
+    use gitterm_core::work::summary::WorktreeInfo;
+
+    let checkout = path
+        .canonicalize()
+        .map_err(|error| format!("Resolve {}: {error}", path.display()))?;
+    let mut rows: Vec<_> = wire::worktree_topology(&checkout)?
+        .worktrees
+        .into_iter()
+        .filter_map(|row| {
+            let path = PathBuf::from(row.path);
+            (!row.prunable && path.is_dir()).then(|| WorktreeInfo {
+                path,
+                branch: (!row.branch.is_empty()).then_some(row.branch),
+            })
+        })
+        .collect();
+    if rows.len() > 1 {
+        rows[1..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(rows)
 }
 
 impl RepoService {
@@ -484,6 +511,13 @@ impl Repo for RepoService {
             changes,
             move |tx| reads::review(tx, uid, status, request.revision, feeds),
         )))
+    }
+
+    async fn review_context(
+        &self,
+        request: Request<pb::RepoReviewContextRequest>,
+    ) -> Result<Response<pb::RepoReviewContext>, Status> {
+        self.popover_context(request).await
     }
 
     async fn aggregate_review(

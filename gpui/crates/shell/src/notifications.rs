@@ -1023,20 +1023,7 @@ impl WorkspaceOwner {
                 loop {
                     cx.background_executor().timer(PULSE_INTERVAL).await;
                     if !owner
-                        .update(cx, |owner, cx| {
-                            if !owner.has_input_attention(cx) {
-                                if let Some(state) = &mut owner.notifications {
-                                    state.pulse_task = None;
-                                }
-                                cx.emit(AttentionPulse);
-                                return false;
-                            }
-                            if let Some(state) = &mut owner.notifications {
-                                state.pulse_bright = !state.pulse_bright;
-                                cx.emit(AttentionPulse);
-                            }
-                            true
-                        })
+                        .update(cx, Self::tick_attention_pulse)
                         .unwrap_or(false)
                     {
                         break;
@@ -1044,6 +1031,21 @@ impl WorkspaceOwner {
                 }
             }));
         }
+    }
+
+    pub(super) fn tick_attention_pulse(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_input_attention(cx) {
+            if let Some(state) = &mut self.notifications {
+                state.pulse_task = None;
+            }
+            cx.emit(AttentionPulse);
+            return false;
+        }
+        if let Some(state) = &mut self.notifications {
+            state.pulse_bright = !state.pulse_bright;
+            cx.emit(AttentionPulse);
+        }
+        true
     }
 }
 

@@ -58,83 +58,99 @@ fn emit(shell: &Entity<Shell>, outcome: bottom_panel::Outcome, cx: &mut VisualTe
 }
 
 #[gpui::test]
-fn run_url_poll_notify_discovers_terminal_output(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
+fn run_url_uses_pty_event_without_scanning_panes(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = fixture(cx);
     emit(
         &shell,
         bottom_panel::Outcome::AddTerminal { repo: None },
         cx,
     );
-    let backend = gitterm_terminal::Backend::new(gitterm_terminal::BackendSettings {
-        program: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            "read -r ready; printf 'http://localhost:4567\\n'; read -r done".into(),
-        ],
-        working_directory: Some(root.path().into()),
-        ..Default::default()
-    })
-    .unwrap();
-    let terminal =
-        cx.new(|cx| gitterm_terminal::TerminalView::new(backend, Default::default(), cx));
-    let id = shell.update(cx, |shell, cx| {
+    let (workspace, session, terminal) = shell.update_in(cx, |shell, window, cx| {
         let state = shell.active(cx);
-        let id = bottom_pane_ids(state, cx)[0].clone();
-        state.panes[&id].update(cx, |pane, _| {
-            // No terminal-to-Shell output observer: exercise the poll's bare notify.
-            pane.content = pane::PaneContent::Terminal(terminal.clone());
-        });
+        let workspace = state.workspace.id;
+        let session = state.sessions.last().unwrap().id;
+        let pane = state.panes[&session_pane_id(session)].clone();
+        shell.launch_run_terminal(
+            &pane,
+            gitterm_terminal::TerminalLaunch {
+                cwd: Some(root.path().join("work")),
+                ..Default::default()
+            },
+            Some(session),
+            DockPlacement::Bottom,
+            window,
+            cx,
+        );
+        let pane::PaneContent::Terminal(terminal) = &pane.read(cx).content else {
+            panic!("run terminal was not mounted");
+        };
+        let terminal = terminal.clone();
         shell.run_tabs.insert(
-            id.clone(),
+            session_pane_id(session),
             bottom_panel::RunTab {
                 repo: gitterm_core::workspace_config::RepoKey::Local(root.path().join("work")),
                 command: "fixture server".into(),
                 detected_url: None,
-                next_url_scan: Instant::now() + std::time::Duration::from_secs(60),
             },
         );
         cx.notify();
-        id
+        (workspace, session, terminal)
     });
-    workspace_navigation::settle_slide(cx, 0);
-    assert!(terminal.read_with(cx, |view, _| view.write_input_bytes(b"ready\n")));
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !terminal.read_with(cx, |view, _| {
-        view.backend()
-            .get_all_text()
-            .is_some_and(|text| text.contains("http://localhost:4567"))
-    }) {
-        assert!(Instant::now() < deadline, "fixture terminal output");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-    }
-    shell.update(cx, |shell, _| {
-        assert!(shell.run_tabs[&id].detected_url.is_none());
-        shell.run_tabs.get_mut(&id).unwrap().next_url_scan = Instant::now();
+    draw(cx);
+    emit(&shell, bottom_panel::Outcome::Toggle, cx);
+    terminal.update_in(cx, |view, window, cx| {
+        view.backend().test_receive_run_url("http://localhost:4567");
+        view.process_events(window, cx);
     });
-    // run_url_poll redraws only for a found address; the scan marks no tracked
-    // inputs dirty, so its bare notify must still reach the panel.
     shell.update(cx, |shell, cx| {
-        assert!(shell.scan_run_urls(cx), "address found");
-        assert!(!shell.scan_run_urls(cx), "nothing new");
-        cx.notify();
+        assert!(!shell.bottom.read(cx).input.visible());
+        assert_eq!(
+            shell.run_tabs[&session_pane_id(session)]
+                .detected_url
+                .as_deref(),
+            Some("http://localhost:4567")
+        );
+        assert!(
+            shell
+                .bottom
+                .read(cx)
+                .input
+                .repos
+                .iter()
+                .all(|repo| repo.url.is_none())
+        );
     });
-    cx.run_until_parked();
-    let detected = shell.read_with(cx, |shell, cx| {
-        (
-            shell.run_tabs[&id].detected_url.clone(),
-            shell.bottom.read(cx).input.repos[0].url.clone(),
-        )
+    emit(&shell, bottom_panel::Outcome::Toggle, cx);
+    shell.update(cx, |shell, cx| {
+        assert_eq!(
+            shell.bottom.read(cx).input.repos[0].url.as_deref(),
+            Some("http://localhost:4567")
+        );
+        shell.run_url_changed(workspace, session, "http://localhost:4000", cx);
+        assert_eq!(
+            shell.bottom.read(cx).input.repos[0].url.as_deref(),
+            Some("http://localhost:4567")
+        );
+        shell.run_tabs.remove(&session_pane_id(session));
+        shell.run_url_changed(workspace, session, "http://localhost:5000", cx);
+        assert!(shell.run_tabs.is_empty());
+        shell.active(cx).panes[&session_pane_id(session)].update(cx, |pane, cx| {
+            pane.close_terminal(cx);
+        });
     });
-    terminal.update(cx, |terminal, _| terminal.backend_mut().cancel());
-    assert_eq!(
-        detected,
-        (
-            Some("http://localhost:4567".into()),
-            Some("http://localhost:4567".into())
-        )
-    );
+}
+
+#[test]
+fn run_url_desktop_source_has_no_pane_scan() {
+    let shell = include_str!("lib.rs");
+    let bottom = include_str!("bottom_panel.rs");
+    for retired in ["run_url_poll", "scan_run_urls", "next_url_scan"] {
+        assert!(
+            !shell.contains(retired) && !bottom.contains(retired),
+            "{retired}"
+        );
+    }
 }
 
 #[gpui::test]

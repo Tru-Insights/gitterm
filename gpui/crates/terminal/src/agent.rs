@@ -34,7 +34,7 @@ pub enum AgentTerminalSource {
     Start {
         workspace: String,
         catalog_workspace: bool,
-        launch: AgentSessionLaunch,
+        launch: Box<AgentSessionLaunch>,
         terminal_uid: String,
         reattach: bool,
     },
@@ -47,6 +47,7 @@ pub enum AgentTerminalSource {
 pub struct AgentTerminal {
     pub backend: Box<dyn FnOnce() -> Result<RemoteAgentBackend, String> + Send>,
     pub source: AgentTerminalSource,
+    pub log_placement: Option<gitterm_core::remote::protocol::v6::TerminalPlacement>,
 }
 
 pub(crate) fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
@@ -97,6 +98,7 @@ impl AgentTerminal {
             }
             source => (source, None),
         };
+        let placement = self.log_placement;
         let backend = tokio::task::spawn_blocking(self.backend)
             .await
             .map_err(|error| format!("Resolve terminal agent: {error}"))??;
@@ -142,8 +144,15 @@ impl AgentTerminal {
 
             let mut output_state = OutputState::default();
             let mut attachment = if fresh_start.as_ref().is_none_or(|start| start.3) {
-                attach_with_retry(&backend, &session_id, expected_launch.as_ref(), false, io)
-                    .await?
+                attach_with_retry(
+                    &backend,
+                    &session_id,
+                    expected_launch.as_ref(),
+                    false,
+                    placement.as_ref(),
+                    io,
+                )
+                .await?
             } else {
                 Attachment::Missing(None)
             };
@@ -159,14 +168,20 @@ impl AgentTerminal {
                 let launch = AgentSessionLaunch {
                     cols: size.num_cols,
                     rows: size.num_lines,
-                    ..launch
+                    ..*launch
                 };
                 if uid.starts_with("pty-") {
                     owns_session = true;
                 }
                 let info = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    backend.start_managed_terminal_for(workspace, launch, uid, catalog_workspace),
+                    backend.start_managed_terminal_placed(
+                        workspace,
+                        launch,
+                        uid,
+                        catalog_workspace,
+                        placement.clone(),
+                    ),
                 )
                 .await
                 .map_err(|_| "Timed out starting agent terminal".to_string())?
@@ -177,11 +192,14 @@ impl AgentTerminal {
                     return Ok(());
                 }
                 debug_assert_eq!(info.session_id, session_id);
+                events.report_launch_location(info.cwd, info.git_root);
                 if let Some(startup) = restored_startup {
                     events.report_restored_startup(startup);
                 }
                 owns_session = true;
-                attachment = attach_with_retry(&backend, &session_id, None, true, io).await?;
+                attachment =
+                    attach_with_retry(&backend, &session_id, None, true, placement.as_ref(), io)
+                        .await?;
             }
 
             while !io.stopped() {
@@ -227,6 +245,7 @@ impl AgentTerminal {
                     &session_id,
                     expected_launch.as_ref(),
                     false,
+                    placement.as_ref(),
                     io,
                 )
                 .await
@@ -275,17 +294,20 @@ async fn attach_with_retry(
     session_id: &str,
     expected_launch: Option<&TerminalLaunchIdentity>,
     live_from_start: bool,
+    placement: Option<&gitterm_core::remote::protocol::v6::TerminalPlacement>,
     io: &IoControl,
 ) -> Result<Attachment, String> {
     let channels = terminal_channels();
     let mut missing = 0;
     let mut delay = Duration::from_millis(100);
     loop {
-        let connect = backend.attach_terminal_replay(
+        let connect = backend.attach_terminal_replay_placed(
             channels,
             session_id.to_owned(),
             expected_launch.cloned(),
             live_from_start,
+            placement.cloned(),
+            true,
         );
         let result = tokio::select! {
             _ = stopped(io) => return Ok(Attachment::Stopped),
@@ -406,6 +428,7 @@ fn restore_history(terminal: &mut Term<EventProxy>, mut primary: Grid<Cell>) {
 
 #[derive(Default)]
 struct OutputState {
+    run_url_seen: bool,
     instance: Option<String>,
     position: Option<TerminalOutputPosition>,
     parser: Processor,
@@ -620,6 +643,18 @@ async fn drive(
                         } else {
                             state.position = None;
                         }
+                    }
+                }
+                Some(Ok(TerminalRecv::Folder(folder))) => {
+                    if folder.initial {
+                        events.report_launch_location(folder.cwd, folder.git_root);
+                    } else {
+                        events.report_cwd(folder.cwd.into());
+                    }
+                }
+                Some(Ok(TerminalRecv::RunUrl(url))) => {
+                    if !std::mem::replace(&mut state.run_url_seen, true) {
+                        events.report_run_url(url);
                     }
                 }
                 Some(Ok(TerminalRecv::Exited(code))) => {

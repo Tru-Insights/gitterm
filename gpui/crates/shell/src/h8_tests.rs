@@ -392,8 +392,7 @@ fn tru274_late_non_primary_repo_worker_has_card_and_roster_row(cx: &mut TestAppC
     document.tasks.push(task);
     document.delegations.push(worker);
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(15));
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
     click(cx, "chat-roster-toggle");
     assert!(cx.debug_bounds("roster-dlg:late-worker").is_some());
@@ -411,8 +410,7 @@ fn tru274_late_non_primary_repo_worker_has_card_and_roster_row(cx: &mut TestAppC
     // Try Iced's history-identity fallback as well as the exact parent tab UID.
     document.delegations.last_mut().unwrap().parent.session_uid = "closed-parent".into();
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(15));
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
     assert!(cx.debug_bounds("roster-dlg:late-worker").is_some());
     chat.read_with(cx, |chat, _| {
@@ -580,7 +578,7 @@ fn tru274_restored_gpui_parent_keeps_saved_uid_and_delegations(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn roster_periodic_read_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestAppContext) {
+fn roster_refresh_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (fixture, shell, cx) = fixture(cx, false);
     let path = fixture.source.join("tasks.json");
@@ -597,8 +595,7 @@ fn roster_periodic_read_finds_new_workers_and_preserves_local_dismissal(cx: &mut
     task.worktree.state = TaskWorktreeState::Ready;
     task.worktree.path = Some(fixture.root.path().join("worker-worktree"));
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(15));
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
     click(cx, "chat-roster-toggle");
     assert!(cx.debug_bounds("roster-dlg:new-worker").is_some());
@@ -626,13 +623,11 @@ fn roster_periodic_read_finds_new_workers_and_preserves_local_dismissal(cx: &mut
     }
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     let before = snapshot(&fixture.source);
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(15));
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
     click(cx, "roster-dismiss-dlg:new-worker");
     assert!(cx.debug_bounds("roster-dlg:new-worker").is_none());
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(15));
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
     assert!(cx.debug_bounds("roster-dlg:new-worker").is_none());
     assert_eq!(snapshot(&fixture.source), before);

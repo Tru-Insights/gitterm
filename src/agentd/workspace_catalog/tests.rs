@@ -64,6 +64,87 @@ fn patch(id: &str, chat: &str) -> TabMetadata {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn repo_edits_resolve_aliases_and_project_commands_in_the_owner() {
+    use gitterm_core::workspace_config::RepoEdit;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("project");
+    let alias = root.join("alias");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "").unwrap();
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    let mut document = fixture();
+    document.get_mut("workspaces").unwrap()[0]["dir"] = json!(root);
+    let snapshot = initialize(&root, activation(&root), document).unwrap();
+    let writer = CatalogWriter::start(root.clone()).await.unwrap();
+    let mutate = |revision, edit| {
+        writer.mutate(
+            Some(snapshot.catalog_id.clone()),
+            "local-owner".into(),
+            uuid::Uuid::new_v4().to_string(),
+            revision,
+            Mutation::EditRepo {
+                workspace_uid: "row-0".into(),
+                edit,
+            },
+        )
+    };
+    let add = mutate(
+        snapshot.revision,
+        RepoEdit::Add {
+            dir: alias.clone(),
+            detected_command: Some("caller cannot choose the detected command".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let saved = writer.snapshot().unwrap();
+    let work = &saved.document["workspaces"][0];
+    assert_eq!(work["repos"][1], json!(repo));
+    assert_eq!(work["opaque_row"], json!(true));
+    assert_eq!(work["tabs"][0]["opaque_tab"]["history"], json!([1, 2, 3]));
+    assert!(saved.document["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| { row["dir"] == json!(repo) && row["run_command"] == "cargo run" }));
+    let edit = mutate(
+        add.revision,
+        RepoEdit::RunCommand {
+            dir: alias.clone(),
+            draft: "custom run".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(writer.snapshot().unwrap().document["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| { row["dir"] == json!(repo) && row["run_command"] == "custom run" }));
+    let remove = mutate(edit.revision, RepoEdit::Remove(vec![alias]))
+        .await
+        .unwrap();
+    assert!(remove.revision > edit.revision);
+    assert_eq!(
+        writer.snapshot().unwrap().document["workspaces"][0]["repos"],
+        json!([root])
+    );
+    assert!(mutate(
+        remove.revision,
+        RepoEdit::Add {
+            dir: root.join("missing"),
+            detected_command: None,
+        }
+    )
+    .await
+    .is_err());
+    assert_eq!(writer.snapshot().unwrap().revision, remove.revision);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn stage6_k1_fields_dropped_after_p() {
@@ -647,6 +728,7 @@ async fn a_run_command_edit_updates_the_shared_repo_and_its_legacy_home_copies()
         revision: before.revision,
         document_json: serde_json::to_vec(&before.document).unwrap(),
         activation_json: vec![],
+        repo_keys_follow: false,
     })
     .unwrap();
     let writer = CatalogWriter::start(root.path().into()).await.unwrap();

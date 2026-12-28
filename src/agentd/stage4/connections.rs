@@ -400,3 +400,11 @@ impl ConnectionsStore {
         Ok(())
     }
 }
+
+pub(super) fn check_update_store(root: &Path) -> anyhow::Result<()> {
+    let path = root.join(FILE);
+    state_handoff::read_optional::<Data>(&path)
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .ok_or_else(|| anyhow::anyhow!("missing connections store {}", path.display()))?;
+    Ok(())
+}

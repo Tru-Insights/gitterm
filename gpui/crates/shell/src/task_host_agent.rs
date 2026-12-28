@@ -1,8 +1,6 @@
 //! Agent registrations are link-scoped authority.
 use super::*;
-#[cfg(test)]
-use crate::local_agent::LocalAgentLink;
-use crate::local_agent::{Command, Connection, Event};
+use crate::local_agent::{Command, Connection, Event, LocalAgentLink};
 use gitterm_core::tasks::AgentDeliveryRecipient;
 use std::collections::HashMap;
 
@@ -56,6 +54,19 @@ impl TaskHostOwner {
         self.agent.registrations.get(uid).is_some_and(|r| r.busy)
     }
 
+    pub(crate) fn snapshot_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
+        #[cfg(test)]
+        if self.mirror.is_none()
+            && self.agent.linked()
+            && let Some(binding) = &self.agent.binding
+        {
+            return Ok(Arc::new(crate::local_agent::FixtureLink(
+                binding.agent.clone(),
+            )));
+        }
+        self.mirror_link()
+    }
+
     #[cfg(test)]
     pub(crate) fn start_agent_link(
         &self,
@@ -65,7 +76,7 @@ impl TaskHostOwner {
         if !self.is_live() || crate::safe_mode::active(cx) {
             return None;
         }
-        self.servers.as_ref()?;
+        self.runtime.as_ref()?;
         let hello = super::mirror::hello();
         Some(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
             let mut backoff = Duration::from_secs(1);
@@ -346,6 +357,7 @@ impl TaskHostOwner {
                         binding.clone(),
                         commands,
                     ));
+                    cx.emit(super::AgentReady);
                 }
                 if self.mirror.is_some() {
                     self.notice = self.agent_task_failure.clone();
@@ -422,13 +434,23 @@ impl TaskHostOwner {
             return Err("Agent chat must name one current local workspace".into());
         }
         let workspace = candidates[0];
-        let cwd = cwd
-            .canonicalize()
-            .map_err(|error| format!("Resolve agent chat cwd {}: {error}", cwd.display()))?;
+        // Registrations carry the host's cwd. Configured roots can retain
+        // aliases, so also use the canonical keys already published by the catalog.
+        let keys = cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .and_then(|store| store.0.repo_keys());
         let roots = std::iter::once(&workspace.dir).chain(workspace.repos.iter());
-        if !roots
-            .filter_map(|root| Path::new(root).canonicalize().ok())
-            .any(|root| cwd.starts_with(root))
+        if !cwd.is_absolute()
+            || cwd
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !roots.into_iter().any(|root| {
+                cwd.starts_with(root)
+                    || keys
+                        .as_ref()
+                        .and_then(|keys| keys.canonical_path(root))
+                        .is_some_and(|canonical| cwd.starts_with(canonical))
+            })
         {
             return Err("Agent chat cwd is outside its registered workspace".into());
         }

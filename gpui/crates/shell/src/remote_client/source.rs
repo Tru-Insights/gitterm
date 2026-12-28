@@ -27,6 +27,8 @@ impl Spec {
 pub(crate) struct RemoteSource {
     pub spec: Spec,
     pub client: Arc<dyn RemoteClient>,
+    pub content: Option<Arc<crate::content::client::RemoteContent>>,
+    pub task_checkout: Option<(String, std::path::PathBuf)>,
 }
 #[cfg(test)]
 impl RemoteSource {

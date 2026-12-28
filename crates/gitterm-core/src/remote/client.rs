@@ -147,13 +147,13 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
 /// P3 task API DTOs. JSON responses retain the task MCP result shape.
 /// These contracts are available before the agent advertises `task_host`.
 pub use super::protocol::v6::{
-    host_action_request::Action as HostAction, publish_task_action, ArchiveTaskAction,
-    CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction, DismissDelegationAction,
-    HostActionRequest, HostActionResponse, IndexOlderChatsAction, LaunchFromUiAction,
-    PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction, ResumeTaskWorkerAction,
-    SendDelegationAction, SetRoutingPinAction, StopTaskAction, TaskControlRequest,
-    TaskControlResponse, TaskProgressRow, TaskProgressUpdate, TaskWorkerRow, WatchTasksEvent,
-    WatchTasksRequest,
+    host_action_request::Action as HostAction, publish_task_action, ArchiveFinishedTasksAction,
+    ArchiveTaskAction, CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction,
+    DismissDelegationAction, HostActionRequest, HostActionResponse, IndexOlderChatsAction,
+    LaunchFromUiAction, PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction,
+    ResumeTaskWorkerAction, SendDelegationAction, SetRoutingPinAction, StopTaskAction,
+    TaskControlRequest, TaskControlResponse, TaskPresenceUpdate, TaskProgressRow,
+    TaskProgressUpdate, TaskWorkerRow, TaskWorkspaceScope, WatchTasksEvent, WatchTasksRequest,
 };
 
 pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";
@@ -231,6 +231,7 @@ pub struct RemoteAgentSession {
     pub kind: String,
     pub command: String,
     pub cwd: String,
+    pub git_root: Option<String>,
     pub running: bool,
     pub exit_code: i32,
     pub created_unix_secs: u64,
@@ -270,6 +271,8 @@ pub enum TerminalRecv {
         position: Option<super::protocol::v6::TerminalOutputPosition>,
     },
     Exited(i32),
+    RunUrl(String),
+    Folder(super::protocol::v6::TerminalFolder),
 }
 
 /// Share one terminal connection per endpoint on the caller's I/O runtime.
@@ -315,6 +318,7 @@ pub struct RemoteAgentBackend {
 enum BackendTransport {
     Direct(fn(&str) -> Result<String, RemoteAgentClientError>),
     OwnerRoot(std::path::PathBuf),
+    OwnerChannel(Channel),
     Enrolled {
         session: super::stage4_client::Stage4Session,
         relay: bool,
@@ -456,6 +460,19 @@ impl RemoteAgentBackend {
         }
     }
 
+    pub fn from_owner_channel(channel: Channel, client_version: &'static str) -> Self {
+        Self {
+            config: RemoteAgentClientConfig {
+                remote_id: String::new(),
+                name: "This Mac".into(),
+                endpoint: String::new(),
+                token_ref: String::new(),
+            },
+            transport: BackendTransport::OwnerChannel(channel),
+            client_version,
+        }
+    }
+
     pub(super) fn enrolled(
         mut config: RemoteAgentClientConfig,
         session: super::stage4_client::Stage4Session,
@@ -483,10 +500,12 @@ impl RemoteAgentBackend {
             BackendTransport::Direct(_) => connect_channel(&self.config.endpoint).await,
             BackendTransport::OwnerRoot(root) => super::local_owner::channel_at_root(root, None)
                 .await
-                .map_err(|_| RemoteAgentClientError {
+                .map_err(|error| RemoteAgentClientError {
                     transport_unavailable: true,
+                    startup_unavailable: super::local_owner::transport_unavailable(&error),
                     ..RemoteAgentClientError::new("This Mac's agent is unavailable")
                 }),
+            BackendTransport::OwnerChannel(channel) => Ok(channel.clone()),
             BackendTransport::Enrolled { session, .. } => Ok(session.channel()),
         }
     }
@@ -561,24 +580,7 @@ impl RemoteAgentBackend {
         let channel = self.channel().await?;
         let mut client = GitTermAgentClient::new(channel);
         if let Some(pid) = desktop_pid {
-            request.metadata_mut().insert(
-                crate::remote::catalog::LOCAL_DESKTOP_PID,
-                pid.to_string()
-                    .parse()
-                    .expect("PID is valid ASCII metadata"),
-            );
-            // Name the Stage 4 stores this build has cut over to; the agent
-            // refuses a local desktop that misses an active one.
-            request.metadata_mut().insert(
-                crate::stage4::REQUEST_CAPABILITY,
-                tonic::metadata::MetadataValue::from_static(crate::stage4::REQUEST_VERSION),
-            );
-            request.metadata_mut().insert(
-                crate::stage4::STORES_HEADER,
-                crate::stage4::stores_header_value(crate::stage4::CLIENT_STORES)
-                    .parse()
-                    .expect("handoff names are valid ASCII metadata"),
-            );
+            local_desktop_headers(&mut request, pid);
         }
 
         let response = client
@@ -623,6 +625,7 @@ impl RemoteAgentBackend {
             root,
             current_dir,
             show_hidden,
+            ..Default::default()
         });
 
         self.authorize_route(&mut request)?;
@@ -664,6 +667,7 @@ impl RemoteAgentBackend {
             root,
             path: path.clone(),
             max_bytes,
+            ..Default::default()
         });
 
         self.authorize_route(&mut request)?;
@@ -851,12 +855,15 @@ impl RemoteAgentBackend {
         &self,
         action: HostAction,
     ) -> Result<HostActionResponse, RemoteAgentClientError> {
-        let backfill = matches!(action, HostAction::IndexOlderChats(_));
+        let internal_job = matches!(
+            action,
+            HostAction::IndexOlderChats(_) | HostAction::SnapshotMaintenance(_)
+        );
         let mut request = Request::new(HostActionRequest {
             action: Some(action),
         });
         self.authorize(&mut request)?;
-        let channel = if backfill {
+        let channel = if internal_job {
             self.stream_channel(None).await?
         } else {
             self.channel().await?
@@ -1124,6 +1131,8 @@ impl RemoteAgentBackend {
                 rows,
                 adopt_codex_session_id: None,
                 local_browser: false,
+                ensure_workspace_docs: false,
+                preparation: None,
             },
             false,
         )
@@ -1142,11 +1151,24 @@ impl RemoteAgentBackend {
     async fn start_unmanaged_terminal(
         &self,
         workspace_id: String,
-        launch: super::launch::AgentSessionLaunch,
+        mut launch: super::launch::AgentSessionLaunch,
         use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        let fallback = if launch.preparation.is_some()
+            && !self
+                .handshake()
+                .await?
+                .capabilities
+                .iter()
+                .any(|capability| capability == super::launch::TERMINAL_PREPARATION_CAPABILITY)
+        {
+            legacy_terminal_launch(&mut launch)?
+        } else {
+            None
+        };
         self.start_terminal_request(
             StartSessionRequest {
+                placement: None,
                 workspace_id,
                 cwd: launch.cwd,
                 kind: launch.kind,
@@ -1161,8 +1183,11 @@ impl RemoteAgentBackend {
                 terminal_uid: String::new(),
                 adopt_codex_session_id: None,
                 local_browser: false,
+                ensure_workspace_docs: false,
+                preparation: launch.preparation,
             },
             use_workspace_uid,
+            fallback,
         )
         .await
     }
@@ -1184,6 +1209,24 @@ impl RemoteAgentBackend {
         terminal_uid: String,
         use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_managed_terminal_placed(
+            workspace_id,
+            launch,
+            terminal_uid,
+            use_workspace_uid,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_managed_terminal_placed(
+        &self,
+        workspace_id: String,
+        mut launch: super::launch::AgentSessionLaunch,
+        terminal_uid: String,
+        use_workspace_uid: bool,
+        placement: Option<super::protocol::v6::TerminalPlacement>,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
         let capabilities = self.handshake().await?.capabilities;
         if !capabilities
             .iter()
@@ -1202,8 +1245,17 @@ impl RemoteAgentBackend {
                 super::launch::ICED_PROBE_ERROR_NOTICE,
             ));
         }
+        let legacy_fallback = if capabilities
+            .iter()
+            .any(|capability| capability == super::launch::TERMINAL_PREPARATION_CAPABILITY)
+        {
+            None
+        } else {
+            legacy_terminal_launch(&mut launch)?
+        };
         self.start_terminal_request(
             StartSessionRequest {
+                placement: self.owner_placement(placement),
                 workspace_id,
                 cwd: launch.cwd,
                 kind: launch.kind,
@@ -1218,29 +1270,46 @@ impl RemoteAgentBackend {
                 terminal_uid,
                 adopt_codex_session_id: launch.adopt_codex_session_id,
                 local_browser: launch.local_browser,
+                ensure_workspace_docs: launch.ensure_workspace_docs,
+                preparation: launch.preparation,
             },
             use_workspace_uid,
+            legacy_fallback,
         )
         .await
     }
 
     async fn start_terminal_request(
         &self,
-        request: StartSessionRequest,
+        mut input: StartSessionRequest,
         use_workspace_uid: bool,
+        fallback: Option<String>,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        let mut request = Request::new(request);
-        self.authorize(&mut request)?;
-        if use_workspace_uid {
-            request.metadata_mut().insert(
-                crate::remote::catalog::WORKSPACE_UID_SELECTOR,
-                tonic::metadata::MetadataValue::from_static("1"),
-            );
-        }
         let channel = self.channel().await?;
-        let response = GitTermAgentClient::new(channel)
-            .start_session(request)
-            .await
+        let mut client = GitTermAgentClient::new(channel);
+        let request = |input| {
+            let mut request = Request::new(input);
+            self.authorize(&mut request)?;
+            if use_workspace_uid {
+                request.metadata_mut().insert(
+                    crate::remote::catalog::WORKSPACE_UID_SELECTOR,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+            }
+            Ok::<_, RemoteAgentClientError>(request)
+        };
+        let result = if let Some(fallback) = fallback.filter(|cwd| cwd != &input.cwd) {
+            match client.start_session(request(input.clone())?).await {
+                Err(status) if terminal_folder_refused(&status) => {
+                    input.cwd = fallback;
+                    client.start_session(request(input)?).await
+                }
+                result => result,
+            }
+        } else {
+            client.start_session(request(input)?).await
+        };
+        let response = result
             .map_err(|err| workspace_rpc_failed("start_session", err, &self.config.name))?
             .into_inner();
         Ok(session_from_proto(response))
@@ -1275,12 +1344,14 @@ impl RemoteAgentBackend {
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         self.attach_terminal_inner(
             AttachRequest {
+                placement: None,
                 session_id,
                 cols: cols.into(),
                 rows: rows.into(),
                 safe_replay: false,
                 expected_launch: None,
                 live_from_start: false,
+                folder_events: false,
             },
             None,
         )
@@ -1294,14 +1365,36 @@ impl RemoteAgentBackend {
         expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
         live_from_start: bool,
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
+        self.attach_terminal_replay_placed(
+            channels,
+            session_id,
+            expected_launch,
+            live_from_start,
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn attach_terminal_replay_placed(
+        &self,
+        channels: &TerminalChannels,
+        session_id: String,
+        expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
+        live_from_start: bool,
+        placement: Option<super::protocol::v6::TerminalPlacement>,
+        folder_events: bool,
+    ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         self.attach_terminal_inner(
             AttachRequest {
+                placement: self.owner_placement(placement),
                 session_id,
                 cols: 0,
                 rows: 0,
                 safe_replay: true,
                 expected_launch,
                 live_from_start,
+                folder_events,
             },
             if matches!(self.transport, BackendTransport::Direct(_)) {
                 Some(channels.channel(&self.config.endpoint)?)
@@ -1310,6 +1403,36 @@ impl RemoteAgentBackend {
             },
         )
         .await
+    }
+
+    fn owner_placement(
+        &self,
+        placement: Option<super::protocol::v6::TerminalPlacement>,
+    ) -> Option<super::protocol::v6::TerminalPlacement> {
+        match &self.transport {
+            BackendTransport::OwnerRoot(_)
+            | BackendTransport::OwnerChannel(_)
+            | BackendTransport::Enrolled { relay: false, .. } => placement,
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the status from the owner RPC.
+    pub async fn open_terminal_logs(&self) -> Result<String, tonic::Status> {
+        use super::protocol::v6::{
+            terminal_logs_client::TerminalLogsClient, OpenTerminalLogsRequest,
+        };
+        let mut request = Request::new(OpenTerminalLogsRequest {});
+        self.authorize_route(&mut request)
+            .map_err(|_| tonic::Status::unavailable("This Mac’s agent is unavailable."))?;
+        let channel = self
+            .channel()
+            .await
+            .map_err(|_| tonic::Status::unavailable("This Mac’s agent is unavailable."))?;
+        TerminalLogsClient::new(channel)
+            .open_terminal_logs(request)
+            .await
+            .map(|response| response.into_inner().url)
     }
 
     async fn attach_terminal_inner(
@@ -1391,6 +1514,8 @@ impl RemoteAgentBackend {
                         agent_instance: replay.agent_instance,
                         position: replay.position,
                     },
+                    Some(terminal_output::Output::RunUrl(url)) => TerminalRecv::RunUrl(url),
+                    Some(terminal_output::Output::Folder(folder)) => TerminalRecv::Folder(folder),
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });
@@ -1546,6 +1671,12 @@ impl RemoteAgentBackend {
         let mut request = Request::new(outbound);
         self.authorize(&mut request)?;
         let mut client = GitTermAgentClient::new(channel);
+        if !acp {
+            request.metadata_mut().insert(
+                super::metadata::CHAT_EXTERNAL_RUNS_HEADER,
+                "1".parse().unwrap(),
+            );
+        }
         let (operation, response) = if acp {
             ("acp_chat", client.acp_chat(request).await)
         } else {
@@ -1686,7 +1817,10 @@ impl RemoteAgentBackend {
             })
     }
 
-    fn authorize_route<T>(&self, request: &mut Request<T>) -> Result<(), RemoteAgentClientError> {
+    pub(super) fn authorize_route<T>(
+        &self,
+        request: &mut Request<T>,
+    ) -> Result<(), RemoteAgentClientError> {
         use super::metadata::{AUTHORIZATION, CONNECTION};
         match &self.transport {
             BackendTransport::Direct(resolve) => {
@@ -1697,9 +1831,8 @@ impl RemoteAgentBackend {
                 bearer.set_sensitive(true);
                 request.metadata_mut().insert(AUTHORIZATION, bearer);
             }
-            BackendTransport::OwnerRoot(_) => {
-                super::stage4_client::Stage4Headers::new(crate::stage4::CLIENT_STORES, None)
-                    .apply_to(request);
+            BackendTransport::OwnerRoot(_) | BackendTransport::OwnerChannel(_) => {
+                local_owner_headers(request);
             }
             BackendTransport::Enrolled { session, relay } => {
                 session.authorize(request);
@@ -1736,6 +1869,20 @@ impl RemoteAgentBackend {
     }
 }
 
+pub fn local_owner_headers<T>(request: &mut Request<T>) {
+    super::stage4_client::Stage4Headers::new(crate::stage4::CLIENT_STORES, None).apply_to(request);
+}
+
+pub fn local_desktop_headers<T>(request: &mut Request<T>, pid: u32) {
+    local_owner_headers(request);
+    request.metadata_mut().insert(
+        super::catalog::LOCAL_DESKTOP_PID,
+        pid.to_string()
+            .parse()
+            .expect("PID is valid ASCII metadata"),
+    );
+}
+
 /// Decode a wire chat entry. Entries with an unknown backend label
 /// (from a newer agent) are skipped rather than failing the whole list.
 pub(super) fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::ChatIndexEntry> {
@@ -1762,6 +1909,42 @@ pub(super) fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::Ch
     })
 }
 
+fn legacy_terminal_launch(
+    launch: &mut super::launch::AgentSessionLaunch,
+) -> Result<Option<String>, RemoteAgentClientError> {
+    let Some(preparation) = launch.preparation.take() else {
+        return Ok(None);
+    };
+    if let Some(shell) = preparation.shell {
+        if shell
+            .startup_command
+            .as_ref()
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            return Err(RemoteAgentClientError::new(super::content::UPDATE_AGENT));
+        }
+        if let Some(shell) = shell.shell {
+            launch.command = vec![shell, "-l".into()];
+        }
+        if let Some(lang) = shell.lang {
+            launch.env.push(("LANG".into(), lang));
+        }
+    }
+    Ok(preparation.fallback_cwd)
+}
+
+fn terminal_folder_refused(status: &tonic::Status) -> bool {
+    use tonic::Code;
+    let message = status.message();
+    matches!(status.code(), Code::NotFound | Code::InvalidArgument)
+        && (message.starts_with("could not resolve cwd")
+            || message.starts_with("could not resolve root")
+            || message.starts_with("cwd must be")
+            || message.starts_with("cwd is not a directory")
+            || message.starts_with("root is not a directory")
+            || (message.starts_with("cwd ") && message.ends_with("is not a directory")))
+}
+
 fn session_from_proto(session: super::protocol::v6::Session) -> RemoteAgentSession {
     RemoteAgentSession {
         session_id: session.session_id,
@@ -1769,6 +1952,7 @@ fn session_from_proto(session: super::protocol::v6::Session) -> RemoteAgentSessi
         kind: session.kind,
         command: session.command,
         cwd: session.cwd,
+        git_root: (!session.git_root.is_empty()).then_some(session.git_root),
         running: session.running,
         exit_code: session.exit_code,
         created_unix_secs: session.created_unix_secs,
@@ -1854,6 +2038,8 @@ pub struct RemoteAgentClientError {
     workspace_required: bool,
     catalog_inactive: bool,
     transport_unavailable: bool,
+    timed_out: bool,
+    startup_unavailable: bool,
     authentication: bool,
     terminal_instance: Option<String>,
 }
@@ -1883,6 +2069,10 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         && status.details() == super::catalog::INACTIVE_STATUS.as_bytes();
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
+    error.timed_out = status.code() == tonic::Code::DeadlineExceeded
+        || (status.code() == tonic::Code::Cancelled && status.message() == "Timeout expired");
+    error.startup_unavailable =
+        error.transport_unavailable && status.message() != crate::stage4::AGENT_UNAVAILABLE;
     error
 }
 
@@ -1931,6 +2121,8 @@ impl RemoteAgentClientError {
             workspace_required: false,
             catalog_inactive: false,
             transport_unavailable: false,
+            timed_out: false,
+            startup_unavailable: false,
             authentication: false,
             terminal_instance: None,
         }
@@ -1944,6 +2136,8 @@ impl RemoteAgentClientError {
             workspace_required: false,
             catalog_inactive: false,
             transport_unavailable: false,
+            timed_out: false,
+            startup_unavailable: false,
             authentication: false,
             terminal_instance: None,
         }
@@ -1952,6 +2146,14 @@ impl RemoteAgentClientError {
     /// The pinned service could not be reached or is currently unavailable.
     pub fn is_transport_unavailable(&self) -> bool {
         self.transport_unavailable
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    pub fn is_startup_unavailable(&self) -> bool {
+        self.startup_unavailable
     }
 
     pub fn is_unauthenticated(&self) -> bool {
@@ -1989,6 +2191,47 @@ impl Error for RemoteAgentClientError {}
 #[cfg(test)]
 mod ownership_error_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_retry_owner_channel_distinguishes_absence_from_invalid_config() {
+        let root = tempfile::tempdir().unwrap();
+        let result = || async {
+            super::super::local_owner::channel_at_root(root.path(), None)
+                .await
+                .unwrap_err()
+        };
+        assert!(super::super::local_owner::transport_unavailable(
+            &result().await
+        ));
+        let address_file = root.path().join(super::super::local_owner::ADDRESS_FILE);
+        std::fs::write(&address_file, "malformed").unwrap();
+        assert!(!super::super::local_owner::transport_unavailable(
+            &result().await
+        ));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(&address_file, socket.local_addr().unwrap().to_string()).unwrap();
+        std::fs::write(root.path().join("token"), "fixture-token").unwrap();
+        drop(socket);
+        assert!(super::super::local_owner::transport_unavailable(
+            &result().await
+        ));
+        assert!(
+            rpc_failed("handshake", tonic::Status::unavailable("fixture")).is_startup_unavailable()
+        );
+        assert!(!rpc_failed(
+            "handshake",
+            tonic::Status::unavailable(crate::stage4::AGENT_UNAVAILABLE),
+        )
+        .is_startup_unavailable());
+        assert!(
+            !rpc_failed("handshake", tonic::Status::permission_denied("fixture"))
+                .is_startup_unavailable()
+        );
+        assert!(
+            !rpc_failed("handshake", tonic::Status::failed_precondition("fixture"))
+                .is_startup_unavailable()
+        );
+    }
 
     #[test]
     fn workspace_required_names_the_configured_mac() {
@@ -2029,5 +2272,65 @@ mod ownership_error_tests {
             !rpc_failed("task_host_link", tonic::Status::unavailable("offline"))
                 .is_failed_precondition()
         );
+    }
+}
+
+#[cfg(test)]
+mod terminal_preparation_tests {
+    use super::*;
+    use crate::remote::{
+        launch::AgentSessionLaunch,
+        protocol::v6::{TerminalPreparation, TerminalShell},
+    };
+
+    #[test]
+    fn older_agent_opens_plain_shell_and_refuses_to_drop_startup_command() {
+        let launch = AgentSessionLaunch {
+            kind: "shell".into(),
+            cwd: "/fixture/saved".into(),
+            command: vec![],
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            adopt_codex_session_id: None,
+            local_browser: false,
+            ensure_workspace_docs: false,
+            preparation: Some(TerminalPreparation {
+                fallback_cwd: Some("/fixture/repo".into()),
+                shell: Some(TerminalShell {
+                    shell: Some("/bin/zsh".into()),
+                    lang: Some("en_US.UTF-8".into()),
+                    ..Default::default()
+                }),
+            }),
+        };
+        let mut plain = launch.clone();
+        assert_eq!(
+            legacy_terminal_launch(&mut plain).unwrap().as_deref(),
+            Some("/fixture/repo")
+        );
+        assert_eq!(plain.command, ["/bin/zsh", "-l"]);
+        assert!(plain.preparation.is_none());
+        let mut scripted = launch;
+        scripted
+            .preparation
+            .as_mut()
+            .unwrap()
+            .shell
+            .as_mut()
+            .unwrap()
+            .startup_command = Some("printf hello".into());
+        assert_eq!(
+            legacy_terminal_launch(&mut scripted)
+                .unwrap_err()
+                .to_string(),
+            super::super::content::UPDATE_AGENT
+        );
+        assert!(terminal_folder_refused(&tonic::Status::not_found(
+            "could not resolve cwd"
+        )));
+        assert!(!terminal_folder_refused(&tonic::Status::unavailable(
+            "agent offline"
+        )));
     }
 }

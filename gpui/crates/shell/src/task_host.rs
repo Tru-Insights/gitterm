@@ -31,6 +31,7 @@ pub(crate) type TerminalSpecHook =
 mod agent;
 #[path = "task_host_mirror.rs"]
 mod mirror;
+pub(crate) use mirror::{DurableStoreChanged, MirrorWorkersChanged};
 pub(crate) use mirror::{RECONNECT_AGENT, actions_offline};
 #[path = "task_host_preview.rs"]
 mod preview_child;
@@ -43,6 +44,9 @@ mod launch;
 pub(crate) use launch::restore_claude_terminal;
 #[path = "task_host_panel.rs"]
 mod panel;
+
+pub(crate) struct AgentReady;
+impl gpui::EventEmitter<AgentReady> for TaskHostOwner {}
 
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
@@ -232,12 +236,6 @@ pub(crate) enum Reseed {
     Failed,
 }
 
-struct Servers {
-    log: gitterm_core::log_server::ServerState,
-    jobs: Vec<tokio::task::JoinHandle<()>>,
-    runtime: tokio::runtime::Runtime,
-}
-
 /// One shell pane holding a task session, as Iced's `task_control_value`
 /// lists a tab of the task (src/main.rs `task_control_value`). The shell
 /// pushes every such pane in Iced's tab order ([`TaskHostOwner::set_panes`]).
@@ -251,10 +249,10 @@ pub(crate) struct TaskHostOwner {
     host: TaskHost,
     mirror: Option<mirror::Mirror>,
     _mirror_poll: Option<Task<()>>,
+    preview_agent: Option<preview_child::Agent>,
     agent: agent::AgentHost,
     #[cfg(test)]
     _agent_link: Option<Task<()>>,
-    _agent_lifecycle: Option<Task<()>>,
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
@@ -272,7 +270,7 @@ pub(crate) struct TaskHostOwner {
     /// The latest seed problem, shown until a seed succeeds.
     pub(crate) notice: Option<String>,
     pub(super) agent_task_failure: Option<String>,
-    servers: Option<Servers>,
+    runtime: Option<tokio::runtime::Runtime>,
     /// Dropped after the servers and their runtime on quit.
     lock: Option<Arc<HostLock>>,
     reaped: Option<std::sync::mpsc::Receiver<Result<()>>>,
@@ -292,6 +290,7 @@ pub(crate) struct TaskHostOwner {
 }
 
 impl TaskHostOwner {
+    #[cfg(test)]
     fn workspace_document(
         &self,
     ) -> Result<Arc<gitterm_core::workspace_config::WorkspacesFile>, String> {
@@ -330,7 +329,6 @@ impl TaskHostOwner {
             None,
             None,
             mirror::Startup {
-                ephemeral: true,
                 seeded_fixture: true,
                 ..Default::default()
             },
@@ -344,12 +342,11 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            ephemeral: true,
-            decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
+            decision: mirror::Decision::ReadOnly(
+                crate::preview_launch::Status::default().message().into(),
+            ),
             ..Default::default()
         };
-        let roots = config.roots.clone();
-        let source = config.iced_config.clone();
         let owner = Self::start_with(config, Some(lock), None, startup, cx)?;
         if crate::safe_mode::active(cx) {
             owner.update(cx, |owner, cx| {
@@ -357,37 +354,95 @@ impl TaskHostOwner {
             });
             return Ok(owner);
         }
-        let (supervisor, shutdown) = std::sync::mpsc::sync_channel(1);
-        cx.global::<crate::lifetime::Barrier>()
-            .register("preview-task-agent", move || match shutdown.recv() {
-                Ok(child) => preview_child::Child::finish(child),
-                Err(_) => Ok(()),
-            });
-        // Start on the background executor before quit can wait on the barrier.
-        let start = cx.background_executor().spawn(async move {
-            let (child, link) = preview_child::start(&roots, &source)?;
-            supervisor
-                .send(child)
-                .map_err(|_| anyhow::anyhow!("Preview is closing"))?;
-            Ok::<_, anyhow::Error>(link)
-        });
-        owner.update(cx, |_, cx| {
-            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                let started = start.await;
-                _ = owner.update(cx, |owner, cx| match started {
-                    Ok(link) if !owner.is_shut_down() => {
-                        owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
-                        owner._mirror_poll = owner.start_task_mirror(None, cx);
-                    }
-                    Err(error) if !owner.is_shut_down() => {
-                        owner.raise(format!("Preview tasks: {error:#}"), cx)
-                    }
-                    _ => {}
-                });
-            })
-            .detach();
+        owner.update(cx, |owner, cx| {
+            owner.preview_agent = Some(preview_child::Agent::new(
+                cx.global::<crate::lifetime::Barrier>(),
+            ));
+            owner.start_preview_tasks(false, cx);
         });
         Ok(owner)
+    }
+
+    pub(crate) fn use_preview_tasks(&mut self, cx: &mut Context<Self>) {
+        self.start_preview_tasks(true, cx);
+    }
+
+    fn start_preview_tasks(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        if self.is_shut_down() {
+            return;
+        }
+        let Some(agent) = &mut self.preview_agent else {
+            return;
+        };
+        if agent.attempt.is_some() {
+            agent.opened_tasks |= explicit;
+            return;
+        }
+        let start = agent.start(
+            crate::preview_launch::Launcher::current(cx),
+            self.roots.clone(),
+            self.iced_config.clone(),
+            explicit,
+            cx,
+        );
+        if explicit {
+            self.raise("Starting the Preview task agent".into(), cx);
+        }
+        let attempt = cx.spawn(async move |owner, cx| {
+            let started = start.await;
+            let ended = owner.update(cx, |owner, cx| {
+                if owner.is_shut_down() {
+                    return None;
+                }
+                match started {
+                    Ok(Some((link, ended))) => {
+                        owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
+                        owner._mirror_poll = owner.start_task_mirror(None, cx);
+                        Some(ended)
+                    }
+                    Ok(None) => {
+                        let agent = owner.preview_agent.as_mut()?;
+                        agent.attempt.take();
+                        if std::mem::take(&mut agent.opened_tasks) {
+                            owner.start_preview_tasks(true, cx);
+                        }
+                        None
+                    }
+                    Err(error) => {
+                        if let Some(agent) = &mut owner.preview_agent {
+                            agent.attempt.take();
+                            agent.opened_tasks = false;
+                        }
+                        owner.raise(format!("Preview tasks: {error:#}"), cx);
+                        None
+                    }
+                }
+            });
+            if let Ok(Some(ended)) = ended {
+                let _ = ended.await;
+                let _ = owner.update(cx, |owner, cx| {
+                    owner._mirror_poll = None;
+                    owner.agent_disconnected(cx);
+                    owner.mirror = None;
+                    owner.raise(
+                        "Preview task agent stopped. Open Tasks to start it again.".into(),
+                        cx,
+                    );
+                    if let Some(agent) = &mut owner.preview_agent {
+                        agent.attempt.take();
+                        agent.opened_tasks = false;
+                    }
+                });
+            }
+        });
+        self.preview_agent.as_mut().unwrap().attempt = Some(attempt);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_attempt_pending(&self) -> bool {
+        self.preview_agent
+            .as_ref()
+            .is_some_and(|agent| agent.attempt.is_some())
     }
 
     pub(crate) fn start_live(
@@ -427,7 +482,6 @@ impl TaskHostOwner {
             Some(lock),
             Some(services),
             mirror::Startup {
-                ephemeral: true,
                 load_fixture_snapshot: true,
                 ..Default::default()
             },
@@ -450,6 +504,7 @@ impl TaskHostOwner {
         !self.host.services().is_preview()
     }
 
+    #[cfg(test)]
     pub(super) fn process_root(&self) -> &Path {
         if self.is_live() {
             self.host.services().state_root()
@@ -468,12 +523,12 @@ impl TaskHostOwner {
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut decision = startup.decision;
         let agent_task_failure = startup.agent_task_failure;
-        let ephemeral_listeners = startup.ephemeral;
         let HostConfig {
             roots,
             iced_config,
             ingress,
         } = config;
+        #[cfg(test)]
         let live = live_services.is_some();
         let workspace_catalog = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
@@ -501,6 +556,7 @@ impl TaskHostOwner {
             );
             (lock, services)
         } else {
+            // STAGE9-FLOOR: Standalone Preview task-host lease.
             roots.create_private_dir(roots.root())?;
             roots.scoped(&roots.root().join(gitterm_core::state_lock::LOCK_FILE))?;
             let lock = match lock {
@@ -548,47 +604,6 @@ impl TaskHostOwner {
                 }
             }
         }
-        let log = gitterm_core::log_server::ServerState::new();
-        // Establish the log listener before publishing the host or starting MCP
-        // dispatch. Production retains its existing V6 port selection.
-        let log_job = runtime.spawn({
-            let log = log.clone();
-            let instance = services.task_mcp().instance_id().to_owned();
-            async move {
-                if live && !ephemeral_listeners {
-                    gitterm_core::log_server::start_server(log, &instance).await;
-                } else if let Err(error) =
-                    gitterm_core::log_server::start_ephemeral_server(log).await
-                {
-                    eprintln!("preview log server: {error}");
-                }
-            }
-        });
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if log
-                        .bound_port
-                        .lock()
-                        .map_err(|error| {
-                            eprintln!("Read GPUI log listener port: {error}");
-                            anyhow::anyhow!("Read GPUI log listener port: {error}")
-                        })?
-                        .is_some()
-                    {
-                        return Ok(());
-                    }
-                    anyhow::ensure!(
-                        !log_job.is_finished(),
-                        "GPUI log listener failed before startup"
-                    );
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .context("bind GPUI log listener timed out")?
-        })?;
-        let jobs = vec![log_job];
         let (reap_reply, reaped) = std::sync::mpsc::channel();
         let barrier = cx.try_global::<crate::lifetime::Barrier>().cloned();
         let reaped = if let Some(barrier) = barrier {
@@ -666,10 +681,10 @@ impl TaskHostOwner {
                 host,
                 mirror: decision.into_mirror(),
                 _mirror_poll: None,
+                preview_agent: None,
                 agent: agent::AgentHost::default(),
                 #[cfg(test)]
                 _agent_link: None,
-                _agent_lifecycle: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
                 roots,
@@ -683,7 +698,7 @@ impl TaskHostOwner {
                 seeded_fixture: startup.seeded_fixture,
                 notice,
                 agent_task_failure,
-                servers: Some(Servers { log, jobs, runtime }),
+                runtime: Some(runtime),
                 lock: Some(lock),
                 reaped,
                 reap_reply: Some(reap_reply),
@@ -697,17 +712,6 @@ impl TaskHostOwner {
                 _reseed: reseed,
                 _quit: quit,
             };
-            if owner.is_live()
-                && !cfg!(test)
-                && !crate::safe_mode::active(cx)
-                && std::env::var_os(crate::local_agent::AGENT_ROOT_ENV).is_none()
-                && crate::local_agent::lifecycle::manages_root(
-                    owner.host.services().state_root(),
-                    dirs::home_dir().as_deref(),
-                )
-            {
-                owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
-            }
             owner._mirror_poll = owner.start_task_mirror(mirror_connection, cx);
             owner
         }))
@@ -734,13 +738,13 @@ impl TaskHostOwner {
 
     /// The chrome uses exactly the MCP host's context, engine and runtime.
     pub(crate) fn browser_host(&self) -> Option<crate::browser::Host> {
-        let servers = self.servers.as_ref()?;
+        let runtime = self.runtime.as_ref()?;
         if let Some(mirror) = &self.mirror {
             return self.agent.linked().then(|| crate::browser::Host::Agent {
                 link: mirror.link.clone(),
                 generation: self.agent.generation,
                 link_generation: mirror.link_generation.clone(),
-                runtime: servers.runtime.handle().clone(),
+                runtime: runtime.handle().clone(),
                 callers: self
                     .terminal_callers
                     .iter()
@@ -764,24 +768,6 @@ impl TaskHostOwner {
     }
     pub(crate) fn host_mut(&mut self) -> &mut TaskHost {
         &mut self.host
-    }
-    pub(crate) fn log_state(&self) -> Option<&gitterm_core::log_server::ServerState> {
-        self.servers.as_ref().map(|servers| &servers.log)
-    }
-    #[cfg(test)]
-    pub(crate) fn server_tasks(&self) -> Vec<tokio::task::AbortHandle> {
-        self.servers
-            .as_ref()
-            .unwrap()
-            .jobs
-            .iter()
-            .map(tokio::task::JoinHandle::abort_handle)
-            .collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn log_port(&self) -> Option<u16> {
-        let servers = self.servers.as_ref()?;
-        *servers.log.bound_port.lock().unwrap()
     }
     #[cfg(test)]
     pub(crate) fn has_browser_listener(&self) -> bool {
@@ -868,37 +854,22 @@ impl TaskHostOwner {
             self._agent_link = None;
         }
         self._mirror_poll = None;
+        if let Some(agent) = &mut self.preview_agent {
+            agent.close();
+        }
         for uid in self.agent.registrations.keys() {
             self.host.revoke_caller(uid);
         }
         self.agent = Default::default();
         self.host.shutdown();
-        if let Some(Servers {
-            log, jobs, runtime, ..
-        }) = self.servers.take()
-        {
-            log.shutdown.notify_one();
+        if let Some(runtime) = self.runtime.take() {
             let lock = self.lock.take();
             let reply = self.reap_reply.take();
-            let instance_dir = self.process_root().join(format!(
-                "instance-{}",
-                self.host.services().task_mcp().instance_id()
-            ));
             let reap = move || {
                 // Retain standalone host ownership until every shutdown phase
                 // completes. Production also has the shell's outer lock guard.
                 let retained_lock = lock;
                 let result = (|| -> Result<()> {
-                    runtime.block_on(async {
-                        tokio::time::timeout(SERVER_DRAIN, async {
-                            for job in jobs {
-                                job.await.context("join preview server")?;
-                            }
-                            Ok::<_, anyhow::Error>(())
-                        })
-                        .await
-                        .context("shutdown phase task-host-servers: timeout")?
-                    })?;
                     let closing = terminals
                         .into_iter()
                         .filter_map(|mut terminal| terminal.close_for_shutdown())
@@ -911,15 +882,6 @@ impl TaskHostOwner {
                             )
                             .context("close unpublished terminal before shutdown")?
                             .map_err(anyhow::Error::msg)?;
-                    }
-                    match std::fs::remove_dir_all(&instance_dir) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("remove instance {}", instance_dir.display())
-                            });
-                        }
                     }
                     Ok(())
                 })();
@@ -951,7 +913,7 @@ impl TaskHostOwner {
 
     /// After stop admission is closed; completion may still be reaping.
     pub(crate) fn is_shut_down(&self) -> bool {
-        self.servers.is_none()
+        self.runtime.is_none()
     }
 }
 

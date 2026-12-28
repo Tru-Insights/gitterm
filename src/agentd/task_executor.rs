@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+use futures_util::FutureExt as _;
 use gitterm_core::{
     codex_runner::{CodexRunEvent, CodexStop},
     preview::service::classify_operation,
@@ -125,27 +126,29 @@ impl LaunchInputs {
 pub(super) enum RunEvent {
     Progress(String, CodexRunEvent),
     Finished(String, Outcome),
+    Panicked(String),
 }
 struct Run {
     stop: Option<CodexStop>,
     task: tokio::task::JoinHandle<()>,
 }
 pub(super) struct Runs {
+    activity: super::lifecycle::Activity,
     jobs: HashMap<String, Run>,
     sender: mpsc::UnboundedSender<RunEvent>,
     pub events: mpsc::UnboundedReceiver<RunEvent>,
 }
-impl Default for Runs {
-    fn default() -> Self {
+impl Runs {
+    pub(super) fn new(activity: super::lifecycle::Activity) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
         Self {
+            activity,
             jobs: HashMap::new(),
             sender,
             events,
         }
     }
-}
-impl Runs {
+
     async fn drive(
         &mut self,
         exec: &mut AgentExecutor,
@@ -233,7 +236,12 @@ impl Runs {
                     let stop = environment.stop.clone();
                     let task = tokio::spawn(async move {
                         let (progress, mut events) = mpsc::unbounded_channel();
-                        let future = AgentExecutor::run_codex(run, environment, progress);
+                        let future = std::panic::AssertUnwindSafe(AgentExecutor::run_codex(
+                            run,
+                            environment,
+                            progress,
+                        ))
+                        .catch_unwind();
                         tokio::pin!(future);
                         let outcome = loop {
                             tokio::select! {
@@ -245,9 +253,14 @@ impl Runs {
                         while let Ok(event) = events.try_recv() {
                             let _ = sender.send(RunEvent::Progress(run_id.clone(), event));
                         }
-                        let _ = sender.send(RunEvent::Finished(run_id, outcome));
+                        let finished = match outcome {
+                            Ok(outcome) => RunEvent::Finished(run_id, outcome),
+                            Err(_) => RunEvent::Panicked(run_id),
+                        };
+                        let _ = sender.send(finished);
                     });
                     self.jobs.insert(id, Run { stop, task });
+                    self.activity.runs_changed(self.jobs.len());
                 }
             }
             effects.extend(exec.take_effects());
@@ -267,6 +280,18 @@ impl Runs {
                 }
                 let effects = exec.finish_run(&id, outcome).await;
                 self.drive(exec, effects, inputs, None).await;
+                self.activity.runs_changed(self.jobs.len());
+            }
+            RunEvent::Panicked(id) => {
+                if let Some(run) = self.jobs.remove(&id) {
+                    report_join(run.task.await);
+                    let failure = gitterm_core::delegations::RunFailure::Failed(
+                        "delegation run panicked".into(),
+                    );
+                    let effects = exec.finish_run(&id, Err(failure)).await;
+                    self.drive(exec, effects, inputs, None).await;
+                    self.activity.runs_changed(self.jobs.len());
+                }
             }
         }
     }
@@ -276,9 +301,18 @@ impl Runs {
                 stop.stop();
             }
         }
+        let mut remaining = self.jobs.len();
         for (_, run) in self.jobs.drain() {
             report_join(run.task.await);
+            remaining -= 1;
+            self.activity.runs_changed(remaining);
         }
+    }
+
+    pub(super) async fn shutdown_for_update(&mut self) -> Vec<String> {
+        let ids = self.jobs.keys().cloned().collect();
+        self.shutdown().await;
+        ids
     }
 }
 fn report_join(result: Result<(), tokio::task::JoinError>) {
@@ -473,6 +507,9 @@ pub(super) async fn action(
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
+        Action::ArchiveFinishedTasks(_) => {
+            return Err("Archive Finished requires the blocking task runner".into())
+        }
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
         Action::CleanupTaskWorktree(_)
         | Action::InspectTaskWorktree(_)
@@ -505,7 +542,7 @@ pub(super) async fn action(
                 .map(ActionResult::Ready)
                 .map_err(|e| format!("Encode saved plan limits: {e}"));
         }
-        Action::PrWatch(_) | Action::IndexOlderChats(_) => {
+        Action::PrWatch(_) | Action::IndexOlderChats(_) | Action::SnapshotMaintenance(_) => {
             return Err("Host action must bypass the task executor queue".into());
         }
         Action::SendDelegation(action) => {

@@ -24,10 +24,15 @@ pub(super) mod review_marks_rpc;
 pub mod rpc;
 pub mod settings_split;
 pub mod store;
+mod work_documents;
 mod work_jobs;
 mod work_notes_jobs;
 pub(super) mod work_rpc;
 pub mod writer;
+
+pub(super) fn check_update_connections(root: &std::path::Path) -> anyhow::Result<()> {
+    connections::check_update_store(&root.join(connections::STORE))
+}
 
 /// The Stage 4 writer lock in the agent root; every handoff and store
 /// write runs under it.

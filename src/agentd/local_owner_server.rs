@@ -172,6 +172,7 @@ pub async fn serve(
     owner_token: Arc<String>,
     bound: Bound,
 ) -> Result<(), String> {
+    let endpoint = bound.local_addr().map_err(|error| error.to_string())?;
     let Bound { listener, tls } = bound;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<LocalOwnerIo, std::io::Error>>(8);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PROOFS));
@@ -259,6 +260,8 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let repo = service.repo_service();
     #[cfg(target_os = "macos")]
+    let worktree_changes = service.repo_feeds().worktree_changes.clone();
+    #[cfg(target_os = "macos")]
     let find = service.find_service(false);
     #[cfg(target_os = "macos")]
     let attention = service.attention_service(false);
@@ -267,6 +270,26 @@ pub async fn serve(
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT));
     #[cfg(target_os = "macos")]
     let catalog = service.workspace_catalog_rpc();
+    let health = service.health_service(Some(endpoint), false).map(|health| {
+        super::protocol::v6::lifecycle_server::LifecycleServer::with_interceptor(health, owner_only)
+    });
+    #[cfg(target_os = "macos")]
+    let artifacts = service.artifact_service(false).map(|artifacts| {
+        let server = super::protocol::v6::artifacts_server::ArtifactsServer::new(artifacts)
+            .max_decoding_message_size(super::server::artifacts::MESSAGE_LIMIT);
+        let server = tonic::service::interceptor::InterceptedService::new(server, owner_only);
+        super::stage4::relay::Relayed::new(server, stage4.clone())
+    });
+    #[cfg(target_os = "macos")]
+    let logs = service.terminal_log_service(false).map(|logs| {
+        super::protocol::v6::terminal_logs_server::TerminalLogsServer::with_interceptor(
+            logs, owner_only,
+        )
+    });
+    #[cfg(target_os = "macos")]
+    let preview = service.preview_supervisor.clone().map(|preview| {
+        super::protocol::v6::preview_server::PreviewServer::with_interceptor(preview, owner_only)
+    });
     let agent = GitTermAgentServer::with_interceptor(service, owner_only);
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
@@ -274,10 +297,16 @@ pub async fn serve(
         .initial_connection_window_size(gitterm_core::remote::metadata::RELAY_CONNECTION_WINDOW)
         .initial_stream_window_size(gitterm_core::remote::metadata::RELAY_STREAM_WINDOW)
         .add_service(agent)
+        .add_optional_service(health)
         .add_service(DesktopIdentityServer::with_interceptor(
             DesktopIdentityService { identity },
             owner_only,
         ));
+    #[cfg(target_os = "macos")]
+    let router = router
+        .add_optional_service(artifacts)
+        .add_optional_service(logs)
+        .add_optional_service(preview);
     // Stage 4 services: owner-only, like everything on this listener.
     #[cfg(target_os = "macos")]
     let router = {
@@ -343,11 +372,9 @@ pub async fn serve(
                     owner_only,
                 )
             }))
-            .add_optional_service(
-                stage4
-                    .clone()
-                    .map(|services| WorkServer::with_interceptor(WorkRpc(services), owner_only)),
-            )
+            .add_optional_service(stage4.clone().map(|services| {
+                WorkServer::with_interceptor(WorkRpc(services, worktree_changes), owner_only)
+            }))
             .add_optional_service(stage4.map(|services| {
                 Stage4ActivationServer::with_interceptor(Stage4ActivationRpc(services), owner_only)
             }))

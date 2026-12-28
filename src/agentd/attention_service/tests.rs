@@ -1920,6 +1920,8 @@ fn terminal_launch(app: &Desktop) -> AgentSessionLaunch {
         rows: 24,
         adopt_codex_session_id: None,
         local_browser: false,
+        ensure_workspace_docs: false,
+        preparation: None,
     }
 }
 
@@ -1930,7 +1932,15 @@ async fn permanently_closed_terminal_releases_retained_attention_before_exit() {
     manager.install_attention(app.hub.clone());
     let mut viewer = app.watch(VIEWER, false, None, 0);
     let terminal = manager
-        .start_managed_terminal(WS.into(), terminal_launch(&app), SESSION, true, None)
+        .start_managed_terminal(
+            WS.into(),
+            terminal_launch(&app),
+            SESSION,
+            true,
+            None,
+            None,
+            |_, _| Ok(None),
+        )
         .unwrap();
     let frame = tokio::time::timeout(Duration::from_secs(3), viewer.events.recv())
         .await
@@ -1967,7 +1977,15 @@ async fn spawned_terminal_titles_use_saved_session_and_worker_ids() {
 
     let launch = terminal_launch(&app);
     let terminal = manager
-        .start_managed_terminal(WS.into(), launch.clone(), SESSION, true, None)
+        .start_managed_terminal(
+            WS.into(),
+            launch.clone(),
+            SESSION,
+            true,
+            None,
+            None,
+            |_, _| Ok(None),
+        )
         .unwrap();
     assert_ne!(terminal.session_id, SESSION);
 
@@ -2048,7 +2066,9 @@ async fn finishing_a_parked_terminal_emits_notice_after_catalog_wake() {
     let mut launch = terminal_launch(&app);
     launch.command[2] = "read line".into();
     let terminal = manager
-        .start_managed_terminal(WS.into(), launch, SESSION, true, None)
+        .start_managed_terminal(WS.into(), launch, SESSION, true, None, None, |_, _| {
+            Ok(None)
+        })
         .unwrap();
 
     let snapshot = catalog.snapshot().unwrap();

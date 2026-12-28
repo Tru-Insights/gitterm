@@ -8,7 +8,6 @@ use gitterm_core::remote::client::{
 
 #[derive(Default)]
 pub(super) struct Startup {
-    pub ephemeral: bool,
     pub decision: Decision,
     pub agent_task_failure: Option<String>,
     #[cfg(test)]
@@ -52,7 +51,6 @@ impl Startup {
             }
         };
         Self {
-            ephemeral: true,
             decision,
             agent_task_failure,
             load_fixture_snapshot: true,
@@ -117,6 +115,13 @@ struct PendingSnapshot {
     store: Option<TaskStore>,
     recovered_notice: Option<String>,
 }
+
+pub(crate) struct DurableStoreChanged(
+    pub(crate) Option<gitterm_core::remote::protocol::v6::TaskDurableChanges>,
+);
+impl gpui::EventEmitter<DurableStoreChanged> for TaskHostOwner {}
+pub(crate) struct MirrorWorkersChanged;
+impl gpui::EventEmitter<MirrorWorkersChanged> for TaskHostOwner {}
 
 pub(super) fn hello() -> Hello {
     Hello {
@@ -283,6 +288,7 @@ impl TaskHostOwner {
                 let mut watch_error = None;
                 let mut watch_retry = None;
                 let mut store_revision = None;
+                let mut missed_store_revision = false;
                 let mut pending_snapshot = None;
                 let mut ready = false;
                 let ready_deadline = cx.background_executor().timer(Duration::from_secs(15));
@@ -375,7 +381,9 @@ impl TaskHostOwner {
                                 result => {
                                     let error = result.and_then(Result::err);
                                     let _ = owner.update(cx, |owner, cx| {
-                                        owner.clear_worker_snapshot();
+                                        if owner.clear_worker_snapshot() {
+                                            cx.emit(MirrorWorkersChanged);
+                                        }
                                         owner.clear_progress(cx);
                                         if let Some(error) = &error {
                                             owner.raise(error.clone(), cx);
@@ -423,10 +431,14 @@ impl TaskHostOwner {
                                     .await
                                 {
                                     Ok(store) => {
+                                        if std::mem::take(&mut missed_store_revision) {
+                                            snapshot.durable_changes = None;
+                                        }
                                         store_revision = Some(snapshot.store_revision);
                                         Some(store)
                                     }
                                     Err(error) => {
+                                        missed_store_revision = true;
                                         let _ = owner.update(cx, |owner, cx| {
                                             owner.raise(error.to_string(), cx)
                                         });
@@ -532,25 +544,33 @@ impl TaskHostOwner {
         if agent_session_id.is_empty() {
             return Err("Agent worker has no attachable terminal".into());
         }
-        let terminal = crate::terminal_setup::remote_pty(
-            gitterm_terminal::AgentTerminalSource::Attach {
-                session_id: agent_session_id.to_owned(),
-                stop_on_close: false,
-            },
-            self.agent.config()?.clone(),
-            std::sync::Arc::new(crate::remote_client::AgentClient::for_app(cx)),
-        );
-        let cwd = PathBuf::from(&tab.dir);
-        let mut launched = self.open_remote_terminal(tab, cwd, terminal, cx)?;
-        launched.target.task_id = tab.task_id.clone();
-        launched.target.task_session_id = tab.task_session_id.clone();
-        launched.worker_attach = true;
-        launched.title = self
+        let source = gitterm_terminal::AgentTerminalSource::Attach {
+            session_id: agent_session_id.to_owned(),
+            stop_on_close: false,
+        };
+        let terminal = if cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .is_some_and(|live| live.agent_session().is_some())
+        {
+            crate::terminal_setup::local_pty(source, cx)
+        } else {
+            crate::terminal_setup::remote_pty(
+                source,
+                self.agent.config()?.clone(),
+                std::sync::Arc::new(crate::remote_client::AgentClient::for_app(cx)),
+            )
+        };
+        let title = self
             .host
             .store()
             .as_ref()
             .and_then(|store| store.get(tab.task_id.as_deref()?))
             .map_or_else(|| "Worker".into(), |task| task.title.clone());
+        let cwd = PathBuf::from(&tab.dir);
+        let mut launched = self.open_attached_terminal(tab, cwd, terminal, title, cx)?;
+        launched.target.task_id = tab.task_id.clone();
+        launched.target.task_session_id = tab.task_session_id.clone();
+        launched.worker_attach = true;
         Ok(launched)
     }
 
@@ -571,14 +591,16 @@ impl TaskHostOwner {
 
     #[cfg(test)]
     pub(crate) fn test_clear_worker_snapshot(&mut self) {
-        self.clear_worker_snapshot();
+        let _ = self.clear_worker_snapshot();
     }
 
-    pub(super) fn clear_worker_snapshot(&mut self) {
-        if let Some(mirror) = &mut self.mirror {
+    pub(super) fn clear_worker_snapshot(&mut self) -> bool {
+        self.mirror.as_mut().is_some_and(|mirror| {
+            let had_workers = !mirror.workers.is_empty();
             mirror.workers.clear();
             mirror.revision = None;
-        }
+            had_workers
+        })
     }
     pub(crate) fn mirror_worker_rows(&self) -> Option<&[TaskWorkerRow]> {
         self.mirror.as_ref().map(|mirror| mirror.workers.as_slice())
@@ -620,6 +642,12 @@ impl TaskHostOwner {
         }
         if let Some(update) = snapshot.task_progress.take() {
             self.progress_update(update, cx);
+        }
+        if store_changed {
+            cx.emit(DurableStoreChanged(snapshot.durable_changes));
+        }
+        if workers_changed {
+            cx.emit(MirrorWorkersChanged);
         }
         if workers_changed || store_changed || mcp_ready_changed {
             cx.notify();
@@ -701,7 +729,9 @@ impl TaskHostOwner {
             live.mirror_unavailable("Agent disconnected; PR state may be stale".into());
             cx.refresh_windows();
         }
-        self.clear_worker_snapshot();
+        if self.clear_worker_snapshot() {
+            cx.emit(MirrorWorkersChanged);
+        }
         self.clear_progress(cx);
         if let Some(mirror) = &mut self.mirror {
             mirror.mcp_ready = false;

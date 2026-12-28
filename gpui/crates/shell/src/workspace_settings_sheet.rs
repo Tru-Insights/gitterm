@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::Path};
 use gitterm_core::{
     checkout_name::repo_name,
     settings::WorkspaceColor,
-    workspace_config::{RepoConfig, WorkspaceConfig, WorkspaceTabConfig, WorkspaceTarget},
+    workspace_config::{RepoConfig, RepoKey, WorkspaceConfig, WorkspaceTabConfig, WorkspaceTarget},
     workspace_settings::{Edit, EnvEdit},
 };
 use gpui::{
@@ -62,6 +62,7 @@ pub struct SheetModel {
     pub guidelines_workspace: bool,
     /// The active tab's repo and whether the guidelines are on for it.
     pub guidelines_repo: Option<(String, bool)>,
+    guidelines_path: Option<std::path::PathBuf>,
     pub chrome: bool,
     pub decisions: String,
     pub decisions_choices: Vec<(Option<String>, String)>,
@@ -70,23 +71,41 @@ pub struct SheetModel {
 impl SheetModel {
     /// Reads like Iced's `view_workspace_settings_modal`. `repos` is the
     /// catalog's repo list (for repo env); `config_dir` is Iced's config dir.
+    #[cfg(test)]
     pub fn read(
         ws: &WorkspaceConfig,
         repos: &[RepoConfig],
         config_dir: &Path,
         current_tab: Option<&WorkspaceTabConfig>,
     ) -> Self {
+        Self::read_catalog(ws, repos, config_dir, current_tab, |dir, location| {
+            Some(RepoKey::of_config(dir, location))
+        })
+    }
+
+    fn read_catalog(
+        ws: &WorkspaceConfig,
+        repos: &[RepoConfig],
+        config_dir: &Path,
+        current_tab: Option<&WorkspaceTabConfig>,
+        key_for: impl Fn(
+            &str,
+            Option<&gitterm_core::remote::config::WorkspaceLocationConfig>,
+        ) -> Option<RepoKey>,
+    ) -> Self {
         let home = ws.home_dir();
         // A legacy remote workspace keeps its settings in its own fields.
         let base: HashMap<String, String> = if ws.is_legacy_remote() {
             ws.env.clone()
         } else {
-            let key = ws.repo_key(home);
-            repos
-                .iter()
-                .find(|repo| Some(repo.key()) == key)
+            key_for(home, ws.location.as_ref())
+                .and_then(|key| {
+                    repos.iter().find(|repo| {
+                        key_for(&repo.dir, repo.location.as_ref()).as_ref() == Some(&key)
+                    })
+                })
                 .map(|repo| repo.env.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|| ws.env.clone())
         };
         let env_map = gitterm_core::workspace_config::layered_env(&base, &ws.env_overrides);
         let mut env: Vec<_> = env_map
@@ -99,14 +118,10 @@ impl SheetModel {
             ws.location,
             None | Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. })
         ) && !ws.is_legacy_remote();
-        let guidelines_repo = local
+        let guidelines_path = local
             .then(|| {
                 let tab = current_tab?;
-                let repo = gitterm_core::guidelines::repo_key(Path::new(
-                    tab.repo_dir.as_deref().unwrap_or(&tab.dir),
-                ));
-                let off = guidelines.repo_is_off(&repo);
-                Some((repo.display().to_string(), !off))
+                Some(tab.repo_dir.as_deref().unwrap_or(&tab.dir).into())
             })
             .flatten();
         Self {
@@ -116,7 +131,8 @@ impl SheetModel {
             env,
             guidelines_enabled: guidelines.enabled,
             guidelines_workspace: !ws.guidelines_off,
-            guidelines_repo,
+            guidelines_repo: None,
+            guidelines_path,
             chrome: ws.claude_in_chrome,
             decisions: decisions_label(ws),
             decisions_choices: {
@@ -201,6 +217,9 @@ impl SelectItem for DecisionsChoice {
 pub struct WorkspaceSettingsSheet {
     pub(crate) workspace_id: Option<crate::WorkspaceId>,
     model: SheetModel,
+    guidelines_facts: Option<gitterm_core::remote::protocol::v6::FolderGuidelines>,
+    guidelines_task: Option<gpui::Task<()>>,
+    guidelines_issue: Option<String>,
     focus: FocusHandle,
     key: Entity<InputState>,
     value: Entity<InputState>,
@@ -214,6 +233,7 @@ pub struct WorkspaceSettingsSheet {
     notice: Option<String>,
     save_pending: bool,
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
+    agent_health: Option<Entity<crate::local_agent::lifecycle::HealthPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -275,13 +295,37 @@ impl WorkspaceSettingsSheet {
             let SelectEvent::Confirm(dir) = event;
             this.edit("Decisions repo", Edit::Decisions(dir.clone().flatten()), cx);
         }));
-        subscriptions
-            .push(cx.observe_global::<crate::local_agent::lifecycle::State>(|_, cx| cx.notify()));
+        let agent_health = crate::local_agent::lifecycle::health_panel(cx, true);
+        if model.guidelines_path.is_some()
+            && let Some((health, mut states)) = crate::local_agent::lifecycle::action_watch(cx)
+        {
+            states.borrow_and_update();
+            // Publish the settings row in the same GPUI update as the health panel.
+            subscriptions.push(cx.observe(&health, move |sheet, _, cx| {
+                if !states.has_changed().unwrap_or(false) || sheet.model.guidelines_path.is_none() {
+                    return;
+                }
+                let state = states.borrow_and_update().clone();
+                match state.reason.as_deref() {
+                    None | Some(gitterm_core::remote::content::UPDATE_AGENT) => {
+                        sheet.read_repo_guidelines(cx);
+                    }
+                    Some(reason) => {
+                        sheet.guidelines_task = None;
+                        sheet.finish_repo_guidelines(Err(reason.into()));
+                    }
+                }
+                cx.notify();
+            }));
+        }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
             workspace_id: None,
             model,
+            guidelines_facts: None,
+            guidelines_task: None,
+            guidelines_issue: None,
             focus,
             key,
             value,
@@ -295,7 +339,53 @@ impl WorkspaceSettingsSheet {
             notice: None,
             save_pending: false,
             decisions,
+            agent_health,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn read_repo_guidelines(&mut self, cx: &mut Context<Self>) {
+        self.guidelines_facts = None;
+        self.guidelines_task = None;
+        self.guidelines_issue = None;
+        self.model.guidelines_repo = None;
+        let Some(path) = self.model.guidelines_path.clone() else {
+            return;
+        };
+        let query = match crate::content::client::FolderQuery::for_app(cx) {
+            Ok(query) => query,
+            Err(error) => {
+                self.finish_repo_guidelines(Err(error));
+                return;
+            }
+        };
+        self.guidelines_task = Some(cx.spawn(async move |sheet, cx| {
+            let result = query.repo_guidelines(path).await;
+            _ = sheet.update(cx, |sheet, cx| {
+                sheet.guidelines_task = None;
+                sheet.finish_repo_guidelines(result);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn finish_repo_guidelines(
+        &mut self,
+        result: Result<gitterm_core::remote::protocol::v6::FolderGuidelines, String>,
+    ) {
+        self.model.guidelines_repo = result
+            .as_ref()
+            .ok()
+            .map(|facts| (facts.repo_path.clone(), !facts.off));
+        match result {
+            Ok(facts) => {
+                self.guidelines_facts = Some(facts);
+                self.guidelines_issue = None;
+            }
+            Err(error) => {
+                self.guidelines_facts = None;
+                self.guidelines_issue = Some(error);
+            }
         }
     }
 
@@ -731,6 +821,18 @@ impl Render for WorkspaceSettingsSheet {
                 },
                 cx,
             ));
+        } else if model.guidelines_path.is_some() {
+            guidelines = guidelines.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .id("settings-guidelines-repo-status")
+                    .debug_selector(|| "settings-guidelines-repo-status".into())
+                    .child(self.guidelines_issue.as_ref().map_or_else(
+                        || "Loading guidelines for this repo…".into(),
+                        |issue| format!("Use them in this repo: {issue}"),
+                    )),
+            );
         }
 
         let chrome = div()
@@ -938,7 +1040,7 @@ impl Render for WorkspaceSettingsSheet {
             .child(spacer(16.))
             .child(chrome)
             .child(spacer(16.))
-            .children(crate::local_agent::lifecycle::panel(cx, true))
+            .children(self.agent_health.clone())
             .children(ranking)
             .child(spacer(16.))
             .child(decisions)
@@ -998,11 +1100,22 @@ impl crate::Shell {
             .find(|state| state.workspace.id == id)
             .and_then(|state| state.active_session)
             .and_then(|session| self.session_tab(session, cx));
-        Some(SheetModel::read(
+        Some(SheetModel::read_catalog(
             ws,
             &catalog.repos,
             &catalog.source,
             current_tab,
+            |dir, location| {
+                #[cfg(test)]
+                if self.repo_paths.is_empty()
+                    && !cx
+                        .try_global::<crate::workspace_config::LiveWorkspaces>()
+                        .is_some_and(|live| live.0.uses_agent_catalog())
+                {
+                    return Some(RepoKey::of_config(dir, location));
+                }
+                RepoKey::from_catalog(dir, location, |dir| self.repo_paths.get(dir).cloned())
+            },
         ))
     }
 
@@ -1051,6 +1164,7 @@ impl crate::Shell {
             sheet.save_pending = self.owner.read(cx).workspace_save_pending;
             sheet.ranking_executor = ranking_executor;
             sheet.read_ranking_status(window, cx);
+            sheet.read_repo_guidelines(cx);
             sheet
         });
         self.settings_subscription = Some(cx.subscribe_in(
@@ -1097,7 +1211,13 @@ impl crate::Shell {
         }
         // Stage 4: the guidelines switches are the agent's `guidelines`
         // group; there is no local writer for them.
-        let guidelines = crate::stage4_live::save_guidelines_edit(cx, &edit);
+        let guidelines = crate::stage4_live::save_guidelines_edit(
+            cx,
+            &edit,
+            self.settings_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.read(cx).guidelines_facts.as_ref()),
+        );
         if guidelines.is_none()
             && matches!(
                 edit,
@@ -1172,6 +1292,7 @@ impl crate::Shell {
                                         select.set_selected_value(&selected, window, cx);
                                     });
                                     sheet.model = model;
+                                    sheet.read_repo_guidelines(cx);
                                 }
                                 if let Some((key, value)) = &draft
                                     && sheet.key.read(cx).value().as_ref() == key
@@ -1231,86 +1352,70 @@ impl crate::Shell {
         cx.notify();
     }
 
-    /// Live uses Iced's guidelines creator; Preview only opens existing files.
     fn edit_guidelines(
         &mut self,
         workspace: crate::data::WorkspaceId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = self
-            .owner
-            .read(cx)
-            .iced_catalog()
-            .map(|catalog| gitterm_core::guidelines::guidelines_path(&catalog.source));
-        let path = if Self::live_preferences(cx) {
-            path.and_then(|path| {
-                match gitterm_core::guidelines::ensure_guidelines_file(
-                    path.parent().expect("guidelines parent"),
-                ) {
-                    Ok(path) => Some(path),
-                    Err(error) => {
-                        self.owner.update(cx, |owner, cx| {
-                            owner.error = Some(format!("Cannot open the guidelines: {error}"));
-                            cx.notify();
-                        });
-                        None
-                    }
-                }
-            })
-        } else {
-            path.filter(|path| path.is_file())
-        };
-        let Some(path) = path else {
-            if let Some(sheet) = &self.settings_sheet {
-                sheet.update(cx, |sheet, cx| sheet.unavailable("Edit guidelines", cx));
-            }
+        use crate::content::client::{self, OwnerAgent};
+        let owner = self.owner.read(cx);
+        let Some(catalog) = owner.iced_catalog() else {
             return;
         };
-        self.close_settings_sheet(window, cx);
-        self.open_file_viewer(
-            &crate::owner::FileOpen {
-                workspace,
-                path,
-                changed: None,
-                from_files: true,
-            },
-            window,
-            cx,
-        );
+        let path = gitterm_core::guidelines::guidelines_path(&catalog.source);
+        let event = crate::owner::FileOpen {
+            workspace,
+            path,
+            changed: None,
+            from_files: true,
+        };
+        let Some(sheet) = self.settings_sheet.clone() else {
+            return;
+        };
+        let live = Self::live_preferences(cx);
+        let target = client::local_target(owner, workspace, &event.path);
+        let agent = OwnerAgent::for_app(cx);
+        let runtime = owner.repo_executor();
+        cx.spawn_in(window, async move |shell, cx| {
+            let result = async {
+                let agent = agent?;
+                let target = target?;
+                let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+                client::run(runtime.handle(), async move {
+                    let agent = agent.connect().await?;
+                    if live {
+                        agent.ensure_guidelines(target.workspace_uid).await
+                    } else {
+                        agent.preview_guidelines(target).await
+                    }
+                })
+                .await
+            }
+            .await;
+            _ = shell.update_in(cx, |shell, window, cx| {
+                if shell.settings_sheet.as_ref() != Some(&sheet) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        shell.close_settings_sheet(window, cx);
+                        shell.open_file_viewer(&event, window, cx);
+                    }
+                    Err(error) => sheet.update(cx, |sheet, cx| {
+                        sheet.notice = Some(error);
+                        cx.notify();
+                    }),
+                }
+            });
+        })
+        .detach();
     }
 }
 
 #[cfg(test)]
 #[path = "workspace_settings_sheet_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod w6b_tests {
-    use ::core::prelude::v1::test;
-    #[gpui::test]
-    fn w6b_ev168_edit_creates_missing_guidelines_with_iced_bytes(cx: &mut gpui::TestAppContext) {
-        let _test_app = crate::test_app::Cleanup::new(cx);
-        let (root, shell, cx) = crate::h5_tests::fixture(cx);
-        let source = root.path().join("iced");
-        let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
-        cx.update(|_, cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
-        let workspace = shell.read_with(cx, |shell, cx| shell.active_workspace(cx).unwrap());
-        cx.update(|window, cx| {
-            shell.update(cx, |shell, cx| shell.edit_guidelines(workspace, window, cx))
-        });
-        cx.run_until_parked();
-        let path = gitterm_core::guidelines::guidelines_path(&source);
-        assert!(path.is_file());
-        let expected =
-            gitterm_core::guidelines::ensure_guidelines_file(&root.path().join("iced-writer"))
-                .unwrap();
-        assert_eq!(
-            std::fs::read(path).unwrap(),
-            std::fs::read(expected).unwrap()
-        );
-    }
-}
 
 #[cfg(test)]
 #[test]
@@ -1363,6 +1468,7 @@ fn render_ranking_settings_offscreen() {
                         guidelines_enabled: true,
                         guidelines_workspace: true,
                         guidelines_repo: None,
+                        guidelines_path: None,
                         chrome: false,
                         decisions: "None".into(),
                         decisions_choices: vec![(None, "None".into())],
@@ -1383,4 +1489,94 @@ fn render_ranking_settings_offscreen() {
         .unwrap()
         .save(path)
         .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "exports light and dark settings sheets from the headless renderer"]
+fn render_guidelines_settings_offscreen() {
+    use gpui::{HeadlessAppContext, size};
+    use gpui_apple::{AppleTextSystem, metal_renderer::MetalHeadlessRenderer};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let output =
+        std::path::PathBuf::from(std::env::var_os("GITTERM_STAGE8_VIEWER_RENDER_DIR").unwrap());
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        let state = root.path().join(theme);
+        std::fs::create_dir(&state).unwrap();
+        let stop = runtime.block_on(crate::local_agent::lifecycle::agent_without_folder_facts(
+            &state,
+        ));
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(AppleTextSystem::new()),
+            Arc::new(()),
+            || Ok(Some(Box::new(MetalHeadlessRenderer::new()?))),
+        );
+        cx.update(gpui_component::init);
+        cx.update(|cx| {
+            crate::theme::apply(dark, None, cx);
+            cx.set_global(crate::local_agent::lifecycle::HealthHub::fixture(
+                runtime.handle().clone(),
+                state,
+            ));
+        });
+        let mut sheet = None;
+        let window = cx
+            .open_window(size(px(760.), px(880.)), |window, cx| {
+                let entity = cx.new(|cx| {
+                    let mut sheet = WorkspaceSettingsSheet::new(
+                        SheetModel {
+                            name: "Project".into(),
+                            color: WorkspaceColor::Blue,
+                            profiles: None,
+                            env: vec![],
+                            guidelines_enabled: true,
+                            guidelines_workspace: true,
+                            guidelines_repo: None,
+                            guidelines_path: Some(root.path().join("repo")),
+                            chrome: false,
+                            decisions: "None".into(),
+                            decisions_choices: vec![(None, "None".into())],
+                        },
+                        window,
+                        cx,
+                    );
+                    sheet.read_repo_guidelines(cx);
+                    sheet
+                });
+                sheet = Some(entity.clone());
+                cx.new(|cx| gpui_component::Root::new(entity, window, cx))
+            })
+            .unwrap();
+        let sheet = sheet.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            let ready = cx.update(|cx| {
+                sheet.read(cx).guidelines_issue.as_deref()
+                    == Some(gitterm_core::remote::content::UPDATE_AGENT)
+            });
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "older-agent row did not arrive");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(output.join(format!("{theme}-settings-older-agent.png")))
+            .unwrap();
+        runtime.block_on(stop);
+    }
 }

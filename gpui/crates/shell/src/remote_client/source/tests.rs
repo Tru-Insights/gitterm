@@ -251,6 +251,7 @@ fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext
                 "remote".into(),
                 crate::content::window::ContentRequest {
                     remote: Some(source),
+                    local: None,
                     root: ROOT.into(),
                     relative: "src/example.rs".into(),
                     workspace: 1,
@@ -260,7 +261,7 @@ fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext
                 window,
                 cx,
             );
-            content.select(Some("remote".into()));
+            content.select(Some("remote".into()), cx);
         })
     });
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -289,13 +290,8 @@ fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext
             content.source("remote"),
             Some((ROOT.into(), "src/example.rs".into()))
         );
-        assert!(
-            content
-                .remote_html(Path::new(ROOT), Path::new("src/example.rs"))
-                .unwrap()
-                .unwrap()
-                .contains("remote_example")
-        );
+        let browser = content.browser_content(Path::new(ROOT), Path::new("src/example.rs")).unwrap();
+        assert!(matches!(browser, crate::content::window::BrowserContent::Rendered { document, local: false } if document.html().contains("remote_example")));
         assert!(
             content
                 .displayed_text(Path::new(ROOT), Path::new("src/example.rs"))
