@@ -539,9 +539,11 @@ impl Backend {
         {
             selection.update(point, Side::Right);
         }
+        // Even a no-op scroll emits MouseCursorDirty and queues another paint.
         if self
             .pending_bottom
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && (term.grid().display_offset() != 0 || term.mode().contains(TermMode::VI))
         {
             term.scroll_display(Scroll::Bottom);
         }
