@@ -582,9 +582,7 @@ fn tru150_startup_attach_uses_ready_link_after_durable_receipt(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn tru150_startup_failed_history_waits_for_selection_even_on_replacement_ready(
-    cx: &mut TestAppContext,
-) {
+fn tru150_startup_failed_history_retries_on_replacement_ready(cx: &mut TestAppContext) {
     use crate::remote_client::SavedHistoryError;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -627,10 +625,6 @@ fn tru150_startup_failed_history_waits_for_selection_even_on_replacement_ready(
     publish_ready(&host, &f.agent, client(None, new_reads.clone()), cx);
     cx.run_until_parked();
     assert_eq!(old_reads.load(Relaxed), 1);
-    assert_eq!(new_reads.load(Relaxed), 0);
-    assert!(f.fake.local_opens.lock().unwrap().is_empty());
-    select_saved_tab(&shell, cx);
-    cx.run_until_parked();
     assert_eq!(new_reads.load(Relaxed), 1);
     assert_eq!(
         *f.fake.local_opens.lock().unwrap(),
@@ -812,6 +806,44 @@ fn tru150_startup_replacement_ready_cancels_same_ready_history_retry(cx: &mut Te
 
     assert_eq!(old.reads.load(Relaxed), 1);
     assert_eq!(new.reads.load(Relaxed), 1);
+    assert_eq!(
+        *f.fake.local_opens.lock().unwrap(),
+        vec![Some("startup-saved-handle".into())]
+    );
+    pane.update(cx, |pane, cx| pane.quit_runtime(cx));
+}
+
+#[gpui::test]
+fn tru150_startup_hide_cancels_history_retry_after_attach_starts(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, host, shell, cx) = startup_shell(cx, false, true, true);
+    let pane = selected_pane(&shell, cx);
+    let client = unavailable_history(&f, 1);
+    publish_ready(&host, &f.agent, client.clone(), cx);
+    cx.run_until_parked();
+    assert_eq!(client.reads.load(Relaxed), 1);
+
+    pane.update(cx, |pane, cx| {
+        assert!(pane.history_loading);
+        assert!(pane.controller.runtime.is_none());
+        pane.attach_running_remote(cx);
+        assert!(pane.controller.runtime.is_some());
+        pane.set_chat_visible(false, cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(client.reads.load(Relaxed), 1);
+    pane.read_with(cx, |pane, _| assert!(!pane.history_loading));
+
+    pane.update(cx, |pane, cx| {
+        pane.set_chat_visible(true, cx);
+        pane.select_saved_history(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(client.reads.load(Relaxed), 2);
     assert_eq!(
         *f.fake.local_opens.lock().unwrap(),
         vec![Some("startup-saved-handle".into())]

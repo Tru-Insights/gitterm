@@ -515,13 +515,14 @@ struct DeferredLive {
 }
 
 enum SavedLocalOpen {
-    RetryingHistory {
-        access: Arc<crate::local_agent::ReadyAccess>,
-        ticket: gitterm_core::chat::state::HistoryTicket,
-    },
     Attaching(Arc<crate::local_agent::ReadyAccess>),
     Failed(Arc<crate::local_agent::ReadyAccess>),
-    HistoryRejected,
+}
+
+// An attach can change SavedLocalOpen while the history task is waiting.
+struct SavedHistoryRetry {
+    access: Arc<crate::local_agent::ReadyAccess>,
+    ticket: gitterm_core::chat::state::HistoryTicket,
 }
 
 pub(crate) struct ChatPane {
@@ -551,6 +552,7 @@ pub(crate) struct ChatPane {
     failed_agent_open: Option<String>,
     awaiting_resume: bool,
     history_loading: bool,
+    saved_history_retry: Option<SavedHistoryRetry>,
     saved_local_open: Option<SavedLocalOpen>,
     deferred_history: Option<gitterm_core::chat::types::AgentBackendConfig>,
     defaults_loading: bool,
@@ -832,6 +834,7 @@ impl ChatPane {
             failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
+            saved_history_retry: None,
             saved_local_open: None,
             deferred_history: None,
             defaults_loading: false,
@@ -1343,6 +1346,7 @@ impl ChatPane {
             failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
+            saved_history_retry: None,
             saved_local_open: None,
             deferred_history: None,
             defaults_loading: false,
@@ -1707,6 +1711,7 @@ impl ChatPane {
         self.deferred_live = None;
         self.deferred_history = None;
         self.saved_local_open = None;
+        self.saved_history_retry = None;
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
@@ -1725,6 +1730,7 @@ impl ChatPane {
         }
         self._history_load = None;
         self.history_loading = false;
+        self.saved_history_retry = None;
         self.deferred_live = None;
         self.deferred_history = None;
         self.saved_local_open = None;

@@ -1458,9 +1458,10 @@ impl RemoteAgentBackend {
 
         let mut request = Request::new(outbound);
         self.authorize_route(&mut request)?;
-        let channel = match &shared {
-            Some(channel) => Channel::clone(channel),
-            None => self.stream_channel(Some(1024 * 1024)).await?,
+        let channel = match (&self.transport, &shared) {
+            (BackendTransport::OwnerRoot(root), _) => root.terminal_channel().await?,
+            (_, Some(channel)) => Channel::clone(channel),
+            (_, None) => self.stream_channel(Some(1024 * 1024)).await?,
         };
 
         let stream = GitTermAgentClient::new(channel)

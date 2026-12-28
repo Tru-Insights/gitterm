@@ -152,6 +152,68 @@ async fn startup_burst_keeps_history_and_other_local_calls_available() {
 }
 
 #[tokio::test]
+async fn stalled_proof_shares_one_failure_with_all_waiting_callers() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_root = root.path().join("agent");
+    fs::create_dir(&agent_root).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::write(
+        agent_root.join(ADDRESS_FILE),
+        listener.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    fs::write(agent_root.join("token"), "fixture-token").unwrap();
+
+    let client = backend(root.path());
+    let started = tokio::time::Instant::now();
+    let callers = tokio::spawn({
+        let client = client.clone();
+        async move {
+            futures_util::future::join_all((0..STARTUP_CALLS).map(|_| client.handshake())).await
+        }
+    });
+    let _stalled = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (terminal, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client.attach_terminal("fixture".into(), 80, 24), async {
+            drop(listener.accept().await.unwrap());
+        })
+    })
+    .await
+    .expect("a terminal attachment can open while a general proof is stalled");
+    assert!(terminal.is_err());
+
+    let results = tokio::time::timeout_at(
+        started + local_owner::PROOF_TIMEOUT + Duration::from_secs(2),
+        callers,
+    )
+    .await
+    .expect("all callers see the same proof timeout")
+    .unwrap();
+    eprintln!("40 waiting callers completed in {:?}", started.elapsed());
+    let failure = results[0].as_ref().unwrap_err();
+    assert!(results
+        .iter()
+        .all(|result| result.as_ref().err() == Some(failure)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let (next, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client.handshake(), async {
+            drop(listener.accept().await.unwrap());
+        })
+    })
+    .await
+    .expect("a later caller starts a new connection attempt");
+    assert!(next.is_err());
+}
+
+#[tokio::test]
 async fn owner_transport_outlives_callers_and_recovers_after_agent_restart() {
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let agent_root = root.path().join("agent");

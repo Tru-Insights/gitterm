@@ -211,6 +211,7 @@ impl ChatPane {
         live.tab
             .extra
             .insert("agent_chat_ended".into(), true.into());
+        self.cancel_saved_history_retry();
         self._history_load = None;
         self.history_loading = false;
         self.detach_remote_runtime();
@@ -576,6 +577,7 @@ impl ChatPane {
             if self.saved.session_id.is_none() {
                 return;
             }
+            self.cancel_saved_history_retry();
             self.pending.clear();
             self.pending.push(self.controller.adapter.reset_history());
         }
