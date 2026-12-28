@@ -66,6 +66,9 @@ pub(super) struct Chrome {
     browser_evidence: Entity<ChromeView>,
     task_rail: Entity<ChromeView>,
     attention: RefCell<Option<Rc<notifications::AttentionSnapshot>>>,
+    spine_age_due: std::cell::Cell<Option<std::time::SystemTime>>,
+    spine_usage_hint: RefCell<String>,
+    spine_tasks: RefCell<Option<SpineTasks>>,
     bar_input: RefCell<Option<Rc<workspace_bar::Input>>>,
     task_input: RefCell<Option<Rc<task_panel::Inputs>>>,
     task_rail_visible: std::cell::Cell<bool>,
@@ -86,6 +89,9 @@ impl Chrome {
             browser_evidence: view(Region::BrowserEvidence),
             task_rail: view(Region::TaskRail),
             attention: RefCell::new(None),
+            spine_age_due: std::cell::Cell::new(None),
+            spine_usage_hint: RefCell::default(),
+            spine_tasks: RefCell::default(),
             bar_input: RefCell::new(None),
             task_input: RefCell::new(None),
             task_rail_visible: std::cell::Cell::new(false),
@@ -182,12 +188,181 @@ impl Chrome {
             .get_or_insert_with(|| Rc::new(shell.task_inputs(cx)))
             .clone()
     }
-    pub(super) fn tick(&self, cx: &mut App) {
-        self.attention.borrow_mut().take();
+    pub(super) fn spine_tasks(
+        &self,
+        shell: &Shell,
+        cx: &App,
+        suppressed: &HashSet<String>,
+        now: std::time::SystemTime,
+    ) -> Vec<spine::AttentionRow> {
+        use gitterm_core::tasks::{TaskRecord, TaskStore, WorkspaceLocationIdentity};
+        use std::sync::Arc;
+
+        let roster = shell.roster_facts.as_ref();
+        let store = task_panel::host(cx).and_then(|host| host.store().as_ref());
+        let locations = shell.workspaces.iter().map(|state| {
+            let id = state.workspace.id;
+            let sidebar = if roster.is_some_and(|facts| facts.workspace_tasks.contains_key(&id)) {
+                None
+            } else {
+                shell.work_sidebars.get(&id)
+            };
+            SpineTaskLocation {
+                id,
+                root: shell.data.terminal_cwd(id, cx),
+                sidebar: sidebar
+                    .map(|sidebar| (sidebar.entity_id(), sidebar.read(cx).shell_inputs().0)),
+            }
+        });
+        let mut cache = self.spine_tasks.borrow_mut();
+
+        let rebuild = cache.as_ref().is_none_or(|previous| {
+            previous.suppressed != *suppressed
+                || previous.locations.iter().cloned().ne(locations.clone())
+                || match (previous.roster_revision.as_ref(), roster) {
+                    (Some(old), Some(new)) => !Arc::ptr_eq(old, &new.task_revision),
+                    (None, None) => false,
+                    _ => true,
+                }
+                || {
+                    #[cfg(test)]
+                    {
+                        // Fixtures also replace roster fields directly.
+                        match (previous.fixture_roster.as_ref(), roster) {
+                            (Some(old), Some(new)) => old.as_ptr() != Arc::as_ptr(new),
+                            _ => false,
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                }
+                || match (previous.store.as_deref(), store) {
+                    (Some(old), Some(new)) => {
+                        old.revision() != new.revision() && old.tasks() != new.tasks()
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
+        });
+
+        if rebuild {
+            let locations: Vec<_> = locations.collect();
+            let mut dates = HashMap::new();
+            let mut rows = Vec::new();
+            let source = store
+                .map(TaskStore::tasks)
+                .or_else(|| roster.map(|facts| facts.tasks.as_slice()))
+                .unwrap_or_default();
+            let tasks_by_directory = roster.map(|_| {
+                #[cfg(test)]
+                crate::idle_redraw_tests::IDLE_TASK_VISITS
+                    .set(crate::idle_redraw_tests::IDLE_TASK_VISITS.get() + source.len());
+                let mut by_directory = HashMap::<_, Vec<_>>::new();
+                for task in source {
+                    if let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
+                    {
+                        by_directory
+                            .entry(directory.as_path())
+                            .or_default()
+                            .push(task);
+                    }
+                }
+                by_directory
+            });
+            for location in &locations {
+                let members = roster.and_then(|facts| facts.workspace_tasks.get(&location.id));
+                let from_roster = members
+                    .zip(tasks_by_directory.as_ref())
+                    .into_iter()
+                    .flat_map(|(members, by_directory)| {
+                        location
+                            .root
+                            .as_deref()
+                            .and_then(|root| by_directory.get(root))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|task| members.contains(&task.task_id))
+                    });
+                let from_sidebar: &[TaskRecord] = location
+                    .sidebar
+                    .and_then(|_| {
+                        shell
+                            .work_sidebars
+                            .get(&location.id)
+                            .map(|sidebar| sidebar.read(cx).tasks())
+                    })
+                    .unwrap_or_default();
+                #[cfg(test)]
+                crate::idle_redraw_tests::IDLE_TASK_VISITS
+                    .set(crate::idle_redraw_tests::IDLE_TASK_VISITS.get() + from_sidebar.len());
+                let candidates = from_roster.chain(from_sidebar.iter()).filter(|task| {
+                    !suppressed.contains(&task.task_id)
+                        && matches!(&task.workspace.location, WorkspaceLocationIdentity::Local { directory }
+                            if location.root.as_ref() == Some(directory))
+                });
+                rows.extend(spine::task_rows_with_dates(
+                    location.id,
+                    candidates,
+                    &mut dates,
+                ));
+            }
+            *cache = Some(SpineTasks {
+                roster_revision: roster.map(|facts| facts.task_revision.clone()),
+                #[cfg(test)]
+                fixture_roster: roster.map(Arc::downgrade),
+                store: store.map(TaskStore::shared_committed_view),
+                locations,
+                suppressed: suppressed.clone(),
+                rows,
+            });
+        }
+        let previous = cache.as_mut().expect("task rows populated");
+        // Keep the newest source identities even if a worker-only update
+        // published an equivalent task set, so the next frame compares cheaply.
+        if previous.store.as_ref().map(|store| store.revision()) != store.map(TaskStore::revision) {
+            previous.store = store.map(TaskStore::shared_committed_view);
+        }
+        previous
+            .rows
+            .iter()
+            .cloned()
+            .map(|row| row.with_age(now))
+            .collect()
+    }
+
+    pub(super) fn note_spine_clock(
+        &self,
+        now: std::time::SystemTime,
+        next_age_change: Option<std::time::Duration>,
+        usage_hint: String,
+    ) {
+        self.spine_age_due
+            .set(next_age_change.and_then(|delay| now.checked_add(delay)));
+        *self.spine_usage_hint.borrow_mut() = usage_hint;
+    }
+
+    pub(super) fn tick(&self, shell: &Shell, cx: &mut App) {
         #[cfg(test)]
         crate::idle_redraw_tests::SPINE_CLOCK_TICKS
             .set(crate::idle_redraw_tests::SPINE_CLOCK_TICKS.get() + 1);
-        self.spine.update(cx, |_, cx| cx.notify());
+        let age_changed = self
+            .spine_age_due
+            .get()
+            .is_some_and(|due| Shell::spine_now() >= due);
+        let limits = &shell.usage_input.plan_limits;
+        let usage_changed = !shell.usage_input.limits_unavailable
+            && limits.readings().next().is_some()
+            && gitterm_core::plan_limits::usage_tooltip(
+                limits,
+                chrono::Utc::now().timestamp(),
+                &chrono::Local,
+            ) != *self.spine_usage_hint.borrow();
+        if age_changed || usage_changed {
+            self.spine.update(cx, |_, cx| cx.notify());
+        }
     }
     pub(super) fn task_rail(&self) -> impl IntoElement + use<> {
         self.task_rail
@@ -218,6 +393,23 @@ impl Chrome {
                 .flex_none(),
         )
     }
+}
+
+struct SpineTasks {
+    roster_revision: Option<std::sync::Arc<()>>,
+    #[cfg(test)]
+    fixture_roster: Option<std::sync::Weak<data::RosterFacts>>,
+    store: Option<std::sync::Arc<gitterm_core::tasks::TaskStore>>,
+    locations: Vec<SpineTaskLocation>,
+    suppressed: HashSet<String>,
+    rows: Vec<spine::AttentionRow>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SpineTaskLocation {
+    id: WorkspaceId,
+    root: Option<std::path::PathBuf>,
+    sidebar: Option<(gpui::EntityId, u64)>,
 }
 
 /// Repo-scoped identities and run settings. Resolve at startup/on repo edits,

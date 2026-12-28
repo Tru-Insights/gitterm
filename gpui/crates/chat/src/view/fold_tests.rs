@@ -357,9 +357,10 @@ fn subagent_roster_updates_background_state_reveals_and_dismisses_locally(cx: &m
             "host roster refresh preserves the chat's agent"
         );
         assert_eq!(view.roster[0].state, roster::WorkerState::Running);
-        assert!(view.activity_tick.is_some());
+        assert!(view.activity_tick.is_none());
     });
     click("chat-roster-toggle".into(), cx);
+    chat.read_with(cx, |view, _| assert!(view.activity_tick.is_some()));
     assert!(bounds("roster-sub:agent".into(), cx).is_some());
     assert!(bounds("roster-dismiss-sub:agent".into(), cx).is_none());
     chat.update(cx, |view, cx| {

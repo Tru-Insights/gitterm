@@ -53,6 +53,7 @@ pub struct AttentionRow {
     pub icon: String,
     pub label: String,
     pub waiting: Duration,
+    pub(crate) raised: Option<std::time::SystemTime>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Urgency {
@@ -209,20 +210,21 @@ pub(crate) fn task_rows<'a>(
     tasks: impl Iterator<Item = &'a gitterm_core::tasks::TaskRecord>,
     now: std::time::SystemTime,
 ) -> Vec<AttentionRow> {
-    task_rows_with_dates(workspace, tasks, now, &mut std::collections::HashMap::new())
+    task_rows_with_dates(workspace, tasks, &mut std::collections::HashMap::new())
+        .into_iter()
+        .map(|row| row.with_age(now))
+        .collect()
 }
 
 pub(crate) fn task_rows_with_dates<'a>(
     workspace: WorkspaceId,
     tasks: impl Iterator<Item = &'a gitterm_core::tasks::TaskRecord>,
-    now: std::time::SystemTime,
-    dates: &mut std::collections::HashMap<String, Duration>,
+    dates: &mut std::collections::HashMap<String, Option<std::time::SystemTime>>,
 ) -> Vec<AttentionRow> {
     use gitterm_core::tasks::{TaskAttentionReason as R, TaskLifecycle};
     use objc2_foundation::{NSISO8601DateFormatOptions as O, NSISO8601DateFormatter, NSString};
-    // Foundation is already a shell dependency; keep the formatter local to
-    // this projection instead of introducing another date dependency or cache.
-    // Creating one is slow, and most workspaces have no date to read.
+    // Foundation is already a shell dependency. Only initialize a formatter
+    // on a task projection update that has a date to parse.
     let formatter = std::cell::LazyCell::new(NSISO8601DateFormatter::new);
     tasks
         .filter(|task| task.lifecycle != TaskLifecycle::Archived)
@@ -235,7 +237,7 @@ pub(crate) fn task_rows_with_dates<'a>(
                 R::CompletedUnread | R::ReadyForReview => (3, "✓", "Ready to review"),
             };
             let raised = task.attention.since.as_deref().unwrap_or(&task.updated_at);
-            let waiting = *dates.entry(raised.to_owned()).or_insert_with(|| {
+            let raised = *dates.entry(raised.to_owned()).or_insert_with(|| {
                 let options = O::WithInternetDateTime
                     | if raised.contains('.') {
                         O::WithFractionalSeconds
@@ -243,21 +245,15 @@ pub(crate) fn task_rows_with_dates<'a>(
                         O::empty()
                     };
                 formatter.setFormatOptions(options);
-                // Iced also gives malformed/future timestamps age zero; saved records
-                // predating `since` use updated_at above.
-                formatter
-                    .dateFromString(&NSString::from_str(raised))
-                    .and_then(|date| {
-                        now.duration_since(std::time::UNIX_EPOCH)
-                            .ok()
-                            .and_then(|now| {
-                                Duration::try_from_secs_f64(
-                                    now.as_secs_f64() - date.timeIntervalSince1970(),
-                                )
-                                .ok()
-                            })
-                    })
-                    .unwrap_or_default()
+                let date = formatter.dateFromString(&NSString::from_str(raised))?;
+                let timestamp = date.timeIntervalSince1970();
+                let offset = Duration::try_from_secs_f64(timestamp.abs()).ok()?;
+                let epoch = std::time::SystemTime::UNIX_EPOCH;
+                if timestamp < 0. {
+                    epoch.checked_sub(offset)
+                } else {
+                    epoch.checked_add(offset)
+                }
             });
             Some(AttentionRow {
                 workspace,
@@ -269,7 +265,8 @@ pub(crate) fn task_rows_with_dates<'a>(
                 priority,
                 icon: icon.into(),
                 label: label.into(),
-                waiting,
+                waiting: Duration::ZERO,
+                raised,
             })
         })
         .collect()
@@ -284,6 +281,37 @@ pub fn age(waiting: Duration) -> String {
         _ => format!("{}d", secs / 86400),
     }
 }
+impl AttentionRow {
+    pub(crate) fn with_age(mut self, now: std::time::SystemTime) -> Self {
+        self.waiting = self
+            .raised
+            .and_then(|raised| now.duration_since(raised).ok())
+            .unwrap_or_default();
+        self
+    }
+
+    fn next_age(&self, now: std::time::SystemTime) -> Option<Duration> {
+        if matches!(self.target, Target::Task(_)) {
+            let raised = self.raised?;
+            if let Ok(until) = raised.duration_since(now) {
+                return until.checked_add(Duration::from_secs(60));
+            }
+        } else if self.waiting.is_zero() {
+            return None;
+        }
+        Some(next_age(self.waiting))
+    }
+}
+
+fn next_age(waiting: Duration) -> Duration {
+    let step = match waiting.as_secs() {
+        0..3600 => 60,
+        3600..86400 => 3600,
+        _ => 86400,
+    };
+    Duration::from_secs((waiting.as_secs() / step + 1) * step) - waiting
+}
+
 fn tooltip(model: &Dot, c: Colors, pulse: bool) -> gpui::Div {
     let mut card = div()
         .flex()
@@ -325,9 +353,24 @@ fn tooltip(model: &Dot, c: Colors, pulse: bool) -> gpui::Div {
     card
 }
 
-pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Stateful<gpui::Div> {
+pub fn render(
+    input: &Input,
+    now: std::time::SystemTime,
+    c: Colors,
+    emit: Handler<Outcome>,
+) -> (gpui::Stateful<gpui::Div>, Option<Duration>) {
     let mut dots = div().flex().flex_col().items_center().gap(px(8.));
+    let mut next_age_change: Option<Duration> = None;
     for model in input.dots(c) {
+        if let Some(next) = model
+            .rows
+            .iter()
+            .take(5)
+            .filter_map(|row| row.next_age(now))
+            .min()
+        {
+            next_age_change = Some(next_age_change.map_or(next, |previous| previous.min(next)));
+        }
         let id = model.workspace;
         let on_click = emit.clone();
         let glyph = dot(model.color, model.width, model.height);
@@ -404,7 +447,7 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
                 .build(window, cx)
         })
         .on_click(move |_, window, cx| emit(Outcome::ToggleUsage, window, cx));
-    div()
+    let rail = div()
         .id("pstrip-spine")
         .debug_selector(|| "pstrip-spine".into())
         .flex()
@@ -426,7 +469,8 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
                 .overflow_y_hidden()
                 .child(dots),
         )
-        .child(usage)
+        .child(usage);
+    (rail, next_age_change)
 }
 
 #[cfg(test)]
@@ -445,6 +489,7 @@ mod tests {
             icon: "●".into(),
             label: "Input or approval needed".into(),
             waiting: Duration::from_secs(seconds),
+            raised: None,
         }
     }
     fn input() -> Input {
@@ -639,9 +684,11 @@ mod tests {
             let events = self.events.clone();
             render(
                 &self.input,
+                std::time::SystemTime::now(),
                 Colors::new(true),
                 Rc::new(move |outcome, _, _| events.borrow_mut().push(outcome)),
             )
+            .0
         }
     }
     #[gpui::test]

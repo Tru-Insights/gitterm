@@ -724,6 +724,9 @@ impl RosterDelta {
                 };
             }
         }
+        if changed {
+            roster.task_revision = Default::default();
+        }
         for (slot, worker) in self.delegations {
             if slot == roster.workers.len() {
                 roster.workers.insert(0, worker);

@@ -1484,6 +1484,25 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn running_roster_clock_is_armed_only_while_the_roster_is_visible(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    chat.update(cx, |view, cx| {
+        let mut row = roster_entry("clock-worker", roster::WorkerState::Running);
+        row.ended_at_ms = None;
+        view.set_roster(vec![row], cx);
+        assert!(view.activity_tick.is_none());
+        view.toggle_roster(cx);
+        assert!(view.activity_tick.is_some());
+        view.set_external_runs_visible(false, cx);
+        assert!(view.activity_tick.is_none());
+        view.set_external_runs_visible(true, cx);
+        assert!(view.activity_tick.is_some());
+        view.toggle_roster(cx);
+        assert!(view.activity_tick.is_none());
+    });
+}
+
+#[gpui::test]
 fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
     cx: &mut TestAppContext,
 ) {

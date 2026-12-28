@@ -32,6 +32,7 @@ struct Fake {
     calls: mpsc::Sender<Call>,
     history: Mutex<Vec<AgentEvent>>,
     history_replay: Mutex<Option<gitterm_core::chat::history::HistoryReplay>>,
+    attach_error: Mutex<Option<(mpsc::Receiver<()>, RemoteAgentClientError)>>,
     running: Mutex<Option<String>>,
     local_opens: Mutex<Vec<Option<String>>>,
 }
@@ -71,6 +72,11 @@ impl RemoteChatTransport for Transport {
         open: ClaudeChatOpen,
         commands: channel::UnboundedReceiver<String>,
     ) -> std::result::Result<ClaudeChatFrameStream, RemoteAgentClientError> {
+        let failure = self.attach_error.lock().unwrap().take();
+        if let Some((release, error)) = failure {
+            release.recv().unwrap();
+            return Err(error);
+        }
         let (frames, rx) = channel::unbounded_channel();
         self.calls
             .send(Call {
@@ -284,6 +290,7 @@ impl Fixture {
                 calls,
                 history: Mutex::new(vec![]),
                 history_replay: Mutex::new(None),
+                attach_error: Mutex::new(None),
                 running: Mutex::new(None),
                 local_opens: Mutex::new(vec![]),
             }),

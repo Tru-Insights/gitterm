@@ -946,7 +946,7 @@ impl Shell {
                         .try_global::<local_agent::Access>()
                         .is_some_and(|access| access.0.is_some())
                 {
-                    shell.load_active_iced_history(window, cx);
+                    shell.load_active_iced_history(false, window, cx);
                     if shell.usage_open && shell.usage_input.error.is_some() {
                         shell.request_usage_scan(cx);
                     }
@@ -1094,7 +1094,7 @@ impl Shell {
                         if safe_mode::active(cx) {
                             return;
                         }
-                        shell.chrome.tick(cx);
+                        shell.chrome.tick(shell, cx);
                     })
                     .is_err()
                 {
@@ -1187,7 +1187,7 @@ impl Shell {
                 shell.restore_live_workspace(workspace, false, window, cx);
             }
         }
-        shell.load_active_iced_history(window, cx);
+        shell.load_active_iced_history(false, window, cx);
         shell.sync_chat_visibility(true, cx);
         shell.watch_chat_background(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
@@ -1824,7 +1824,7 @@ impl Shell {
             .active_session
             .and_then(|id| self.session_task(id, cx));
         self.remember_context(self.selected_task.clone());
-        self.load_active_iced_history(window, cx);
+        self.load_active_iced_history(true, window, cx);
         self.persist_live_selection(id, None, cx);
         self.sync_git_visibility(false, cx);
         self.sync_content_selection(cx);
@@ -1887,7 +1887,7 @@ impl Shell {
         if let Some(pane) = self.session_viewer_pane(workspace, cx) {
             self.show_workspace_pane(workspace, &pane, window, cx);
         }
-        self.load_active_iced_history(window, cx);
+        self.load_active_iced_history(true, window, cx);
         if self.active_chat_pane(cx).is_some() {
             self.focus_active_chat_composer(window, cx);
         }
@@ -3436,7 +3436,8 @@ fn adopt_view(
 ) -> Subscription {
     let (title_pane, exit_pane, cwd_pane) = (pane.downgrade(), pane.downgrade(), pane.downgrade());
     let (title_target, exit_target, cwd_target) = (target.clone(), target.clone(), target.clone());
-    view.update(cx, |view, _| {
+    view.update(cx, |view, cx| {
+        view.bind_window(window, cx);
         view.add_title_callback(move |_, cx, title| {
             _ = title_pane.update(cx, |pane, cx| {
                 if pane.session.as_ref() == Some(&title_target) {
@@ -4324,12 +4325,20 @@ impl Shell {
     fn spine_input(&self, cx: &App) -> spine::Input {
         self.spine_input_with_attention(cx, &self.attention_snapshot(cx))
     }
+    fn spine_now() -> std::time::SystemTime {
+        #[cfg(test)]
+        if let Some(now) = typing_redraw_tests::NOW.get() {
+            return now;
+        }
+        std::time::SystemTime::now()
+    }
+
     fn spine_input_with_attention(
         &self,
         cx: &App,
         attention: &notifications::AttentionSnapshot,
     ) -> spine::Input {
-        let dates = RefCell::new(HashMap::new());
+        let now = Self::spine_now();
         let tab_attention: Vec<_> = self
             .workspaces
             .iter()
@@ -4376,6 +4385,7 @@ impl Shell {
                             )
                             .into(),
                         waiting: self.session_waiting_age(state, session.id, cx, &facts),
+                        raised: None,
                     })
                 })
             })
@@ -4395,52 +4405,7 @@ impl Shell {
             repos_on_bar: self.repos_on_bar(cx),
             attention: tab_attention
                 .into_iter()
-                .chain(self.workspaces.iter().flat_map(|state| {
-                    let root = self.data.terminal_cwd(state.workspace.id, cx);
-                    spine::task_rows_with_dates(
-                        state.workspace.id,
-                        self.workspace_tasks(state.workspace.id, cx)
-                            .into_iter()
-                            .filter(|task| {
-                                #[cfg(test)]
-                                let suppressed = if typing_redraw_tests::LEGACY_PROJECTION.get() {
-                                    self.workspaces.iter().any(|state| {
-                                        state.sessions.iter().any(|session| {
-                                            self.session_task(session.id, cx).as_deref()
-                                                == Some(&task.task_id)
-                                                && self
-                                                    .session_attention(state, session.id, cx)
-                                                    .kind
-                                                    .is_some()
-                                        })
-                                    })
-                                } else {
-                                    attention.task_sessions.contains(&task.task_id)
-                                };
-                                #[cfg(not(test))]
-                                let suppressed = attention.task_sessions.contains(&task.task_id);
-                                if suppressed {
-                                    return false;
-                                }
-                                match &task.workspace.location {
-                                    gitterm_core::tasks::WorkspaceLocationIdentity::Local {
-                                        directory,
-                                    } => root.as_ref() == Some(directory),
-                                    _ => false,
-                                }
-                            }),
-                        {
-                            #[cfg(test)]
-                            let now = typing_redraw_tests::NOW
-                                .get()
-                                .unwrap_or_else(std::time::SystemTime::now);
-                            #[cfg(not(test))]
-                            let now = std::time::SystemTime::now();
-                            now
-                        },
-                        &mut dates.borrow_mut(),
-                    )
-                }))
+                .chain(self.spine_task_rows(cx, attention, now))
                 .collect(),
             frontmost: self
                 .workspaces
@@ -4469,6 +4434,47 @@ impl Shell {
         #[cfg(test)]
         typing_redraw_tests::ROWS.with_borrow_mut(|rows| *rows = input.attention.clone());
         input
+    }
+    fn spine_task_rows(
+        &self,
+        cx: &App,
+        attention: &notifications::AttentionSnapshot,
+        now: std::time::SystemTime,
+    ) -> Vec<spine::AttentionRow> {
+        #[cfg(test)]
+        if typing_redraw_tests::LEGACY_PROJECTION.get() {
+            let mut dates = HashMap::new();
+            return self
+                .workspaces
+                .iter()
+                .flat_map(|state| {
+                    let root = self.data.terminal_cwd(state.workspace.id, cx);
+                    let tasks = self.workspace_tasks(state.workspace.id, cx);
+                    spine::task_rows_with_dates(
+                        state.workspace.id,
+                        tasks.into_iter().filter(|task| {
+                            !self.workspaces.iter().any(|state| {
+                                state.sessions.iter().any(|session| {
+                                    self.session_task(session.id, cx).as_deref()
+                                        == Some(&task.task_id)
+                                        && self
+                                            .session_attention(state, session.id, cx)
+                                            .kind
+                                            .is_some()
+                                })
+                            }) && matches!(&task.workspace.location,
+                            gitterm_core::tasks::WorkspaceLocationIdentity::Local { directory }
+                                if root.as_ref() == Some(directory))
+                        }),
+                        &mut dates,
+                    )
+                })
+                .map(|row| row.with_age(now))
+                .collect();
+        }
+
+        self.chrome
+            .spine_tasks(self, cx, &attention.task_sessions, now)
     }
     fn strip_input(&self, cx: &App) -> session_strip::Input {
         self.strip_input_with_attention(cx, &self.attention_snapshot(cx))
@@ -4567,8 +4573,11 @@ impl Shell {
         #[cfg(test)]
         typing_redraw_tests::SPINES.set(typing_redraw_tests::SPINES.get() + 1);
         let weak = cx.weak_entity();
-        spine::render(
-            &self.spine_input_with_attention(cx, &self.chrome.attention(self, cx)),
+        let now = Self::spine_now();
+        let input = self.spine_input_with_attention(cx, &self.chrome.attention(self, cx));
+        let (rail, next_age_change) = spine::render(
+            &input,
+            now,
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| match outcome {
@@ -4582,8 +4591,10 @@ impl Shell {
                     outcome => shell.spine_outcome(outcome, window, cx),
                 });
             }),
-        )
-        .w(px(layout::SPINE_WIDTH + 1.))
+        );
+        self.chrome
+            .note_spine_clock(now, next_age_change, input.usage_hint);
+        rail.w(px(layout::SPINE_WIDTH + 1.))
     }
     fn chrome_unavailable(&self, label: &str, cx: &mut Context<Self>) {
         self.owner.update(cx, |owner, cx| {
@@ -5604,6 +5615,8 @@ impl Shell {
             } else {
                 terminal
             };
+            let mut terminal = terminal;
+            terminal.bind_window(window, cx);
             terminal.with_exit_callback(move |_, cx| {
                 if weak
                     .update(cx, |pane, cx| {

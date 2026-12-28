@@ -24,10 +24,6 @@ pub(crate) struct ChatAttention {
 }
 impl ChatAttention {
     #[cfg(test)]
-    pub(crate) fn test_waiting_since(&mut self, since: Instant) {
-        self.since = Some(since);
-    }
-    #[cfg(test)]
     pub(crate) fn test_reason(&self) -> Option<AttentionReason> {
         self.reason
     }

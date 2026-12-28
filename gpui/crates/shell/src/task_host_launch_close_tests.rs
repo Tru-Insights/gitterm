@@ -36,6 +36,7 @@ fn three_normal_panes(
     [crate::data::SessionId; 3],
     Fixture,
 ) {
+    cx.background_executor.allow_parking();
     let fixture = Fixture::new();
     let (host, _) = fixture.start(cx);
     cx.update(gpui_component::init);

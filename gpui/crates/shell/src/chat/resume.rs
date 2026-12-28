@@ -14,6 +14,8 @@ mod review_tests;
 #[cfg(test)]
 mod store_tests;
 
+const SAVED_HISTORY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+
 const FOLDER_UNKNOWN: &str =
     "The agent could not check this chat's folder, so nothing was changed. Try again.";
 
@@ -596,19 +598,40 @@ impl ChatPane {
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
         use crate::remote_client::SavedHistoryError;
+        if let Some(retry) = &self.saved_history_retry
+            && !Self::saved_history_link_is_ready(&retry.access, cx)
+        {
+            self.cancel_saved_history_retry();
+        }
         if self.history_loading {
             return;
         }
         let local = self.is_agent_local()
             || self.remote.is_none() && self.durable_host_workspace_uid().is_some();
-        if self.remote.is_none()
-            && local
-            && let Some(binding) = crate::local_agent::ready_binding(cx)
+        let access = local
+            .then(|| crate::local_agent::ready_access(cx).cloned())
+            .flatten();
+        if let Some(SavedLocalOpen::Failed(previous)) = &self.saved_local_open {
+            if self.controller.runtime.is_some()
+                || access
+                    .as_ref()
+                    .is_none_or(|ready| Arc::ptr_eq(previous, ready))
+            {
+                return;
+            }
+            self.saved_local_open = None;
+        }
+        if self.controller.runtime.is_none()
+            && let Some(access) = &access
         {
-            self.remote = Some(binding);
+            self.remote = Some(access.binding.clone());
             self.controller.remote = true;
         }
-        if self.remote.is_none() && local && self.deferred_history.is_some() {
+        if local
+            && access.is_none()
+            && self.deferred_history.is_some()
+            && (self.remote.is_none() || cx.try_global::<crate::local_agent::Access>().is_some())
+        {
             return;
         }
         let Some(config) = self.deferred_history.clone() else {
@@ -646,8 +669,8 @@ impl ChatPane {
         } else {
             vec![]
         };
-        let load = cx.background_executor().spawn(async move {
-            if let Some(remote) = remote {
+        let read = Arc::new(move || {
+            if let Some(remote) = &remote {
                 return remote
                     .client
                     .saved_chat_history(&remote.agent, &id, &delegations);
@@ -656,19 +679,73 @@ impl ChatPane {
                 "Agent chat history unavailable".into(),
             ))
         });
+        let executor = cx.background_executor().clone();
+        let load = executor.spawn({
+            let read = read.clone();
+            async move { read() }
+        });
         self._history_load = Some(cx.spawn(async move |pane, cx| {
-            let result = load.await;
+            let mut result = load.await;
+            let retrying = matches!(result, Err(SavedHistoryError::Unavailable(_)))
+                && access.as_ref().is_some_and(|access| {
+                    pane.update(cx, |pane, cx| {
+                        if !pane.external_runs_visible
+                            || !Self::saved_history_link_is_ready(access, cx)
+                            || !pane.controller.adapter.state().accepts_history(
+                                &ticket,
+                                &pane.controller.target,
+                                AgentBackend::Claude,
+                            )
+                        {
+                            return false;
+                        }
+                        pane.saved_history_retry = Some(SavedHistoryRetry {
+                            access: access.clone(),
+                            ticket: ticket.clone(),
+                        });
+                        true
+                    })
+                    .unwrap_or(false)
+                });
+            if retrying {
+                executor.timer(SAVED_HISTORY_RETRY_DELAY).await;
+                if !pane
+                    .update(cx, |pane, cx| pane.keep_saved_history_retry(&ticket, cx))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                result = executor.spawn(async move { read() }).await;
+            }
             let _ = pane.update(cx, |pane, cx| {
+                if retrying {
+                    if !pane.keep_saved_history_retry(&ticket, cx) {
+                        return;
+                    }
+                    pane.saved_history_retry = None;
+                }
                 pane.history_loading = false;
                 let result = match result {
-                    Err(SavedHistoryError::Unavailable(error)) if local => {
+                    Err(error)
+                        if local
+                            && (access.is_some()
+                                || matches!(error, SavedHistoryError::Unavailable(_))) =>
+                    {
+                        let error = match error {
+                            SavedHistoryError::Unavailable(error)
+                            | SavedHistoryError::Failed(error) => error,
+                        };
                         if pane
                             .controller
                             .adapter
                             .defer_history(&ticket, &pane.controller.target)
                         {
-                            pane.remote = None;
+                            if pane.controller.runtime.is_none() {
+                                pane.remote = None;
+                                pane.saved_local_open = access.map(SavedLocalOpen::Failed);
+                            }
                             pane.resume_failed(error, cx);
+                            pane.retry_visible_local_open(cx);
                         }
                         return;
                     }
@@ -700,6 +777,67 @@ impl ChatPane {
             });
         }));
     }
+
+    fn saved_history_link_is_ready(
+        access: &Arc<crate::local_agent::ReadyAccess>,
+        cx: &gpui::App,
+    ) -> bool {
+        crate::local_agent::ready_access(cx).is_some_and(|ready| Arc::ptr_eq(access, ready))
+    }
+
+    fn keep_saved_history_retry(
+        &mut self,
+        ticket: &gitterm_core::chat::state::HistoryTicket,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(retry) = self
+            .saved_history_retry
+            .as_ref()
+            .filter(|retry| &retry.ticket == ticket)
+        else {
+            return false;
+        };
+        if self.external_runs_visible && Self::saved_history_link_is_ready(&retry.access, cx) {
+            return true;
+        }
+        self.cancel_saved_history_retry();
+        if self.external_runs_visible {
+            self.load_saved_history(cx);
+        }
+        false
+    }
+
+    pub(super) fn cancel_saved_history_retry(&mut self) {
+        if let Some(retry) = self.saved_history_retry.take() {
+            self.controller
+                .adapter
+                .defer_history(&retry.ticket, &self.controller.target);
+            self._history_load = None;
+            self.history_loading = false;
+        }
+    }
+
+    pub(crate) fn select_saved_history(&mut self, cx: &mut Context<Self>) {
+        if self.controller.runtime.is_none()
+            && matches!(self.saved_local_open, Some(SavedLocalOpen::Failed(_)))
+            && crate::local_agent::ready_access(cx).is_some()
+        {
+            self.saved_local_open = None;
+        }
+        self.load_saved_history(cx);
+    }
+
+    pub(super) fn retry_visible_local_open(&mut self, cx: &mut Context<Self>) {
+        // Ready may have arrived while history or the first receiver was busy.
+        if self.external_runs_visible
+            && let Some(SavedLocalOpen::Failed(previous)) = &self.saved_local_open
+            && crate::local_agent::ready_access(cx)
+                .is_some_and(|ready| !Arc::ptr_eq(previous, ready))
+        {
+            self.load_saved_history(cx);
+        }
+    }
+
     pub(super) fn resume_failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.resume_error = Some(error.clone());
         self.view.update(cx, |view, cx| {
@@ -803,6 +941,7 @@ impl ChatPane {
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
         self.deferred_history = None;
+        self.saved_local_open = None;
         // Keep the old provider session untouched; only this pane's binding is reset.
         if let Some(cwd) = cwd {
             self.saved.cwd = cwd;

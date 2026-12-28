@@ -67,6 +67,7 @@ fn fixture_before_lease(
         calls,
         history: Mutex::new(vec![]),
         history_replay: Mutex::new(None),
+        attach_error: Mutex::new(None),
         running: Mutex::new(None),
         local_opens: Mutex::new(vec![]),
     });

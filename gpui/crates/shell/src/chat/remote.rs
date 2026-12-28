@@ -211,6 +211,7 @@ impl ChatPane {
         live.tab
             .extra
             .insert("agent_chat_ended".into(), true.into());
+        self.cancel_saved_history_retry();
         self._history_load = None;
         self.history_loading = false;
         self.detach_remote_runtime();
@@ -486,7 +487,7 @@ impl ChatPane {
     }
 
     pub(super) fn attach_running_remote(&mut self, cx: &mut Context<Self>) {
-        if self.controller.runtime.is_some() {
+        if self.controller.runtime.is_some() || self.deferred_live.is_none() {
             return;
         }
         if self.durable_host_workspace_uid().is_some() && !self.durable_open_saved {
@@ -496,6 +497,21 @@ impl ChatPane {
             }
             return;
         }
+        // History and the workspace receipt can both outlive their link.
+        // Resolve access again before the first attach.
+        let access = if self.is_agent_local() {
+            match crate::local_agent::ready_access(cx) {
+                Some(access) => {
+                    self.remote = Some(access.binding.clone());
+                    self.controller.remote = true;
+                    Some(access.clone())
+                }
+                None if cx.try_global::<crate::local_agent::Access>().is_some() => return,
+                None => None,
+            }
+        } else {
+            None
+        };
         let Some(remote) = self.remote.clone() else {
             return;
         };
@@ -503,7 +519,10 @@ impl ChatPane {
             match (self.agent_chat_id(), self.saved.session_id.as_ref()) {
                 (id @ Some(_), _) | (id @ None, Some(_)) => {
                     if let Err(error) = self.launch_remote(id, None, cx) {
+                        self.saved_local_open = access.map(SavedLocalOpen::Failed);
                         self.resume_failed(format!("Attach local agent chat: {error:#}"), cx);
+                    } else {
+                        self.saved_local_open = access.map(SavedLocalOpen::Attaching);
                     }
                 }
                 (None, None) => {
@@ -558,6 +577,7 @@ impl ChatPane {
             if self.saved.session_id.is_none() {
                 return;
             }
+            self.cancel_saved_history_retry();
             self.pending.clear();
             self.pending.push(self.controller.adapter.reset_history());
         }

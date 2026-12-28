@@ -25,16 +25,22 @@ pub async fn channel_with_connection(
     agent: &crate::remote::stage4_client::LocalAgent,
     expected_installation: Option<String>,
 ) -> Result<(Channel, watch::Receiver<ConnectionState>), Error> {
+    observe(Connector {
+        address: agent.address,
+        owner_token: Arc::new(agent.token().to_owned()),
+        expected_installation: expected_installation.map(Arc::new),
+        root: None,
+        observed: None,
+    })
+    .await
+}
+
+pub(super) async fn observe(
+    mut connector: Connector,
+) -> Result<(Channel, watch::Receiver<ConnectionState>), Error> {
     let (observed, state) = watch::channel(ConnectionState::Connecting);
-    let channel = owner_endpoint()
-        .connect_with_connector(Connector {
-            address: agent.address,
-            owner_token: Arc::new(agent.token().to_owned()),
-            expected_installation: expected_installation.map(Arc::new),
-            root: None,
-            observed: Some(observed),
-        })
-        .await?;
+    connector.observed = Some(observed);
+    let channel = owner_endpoint().connect_with_connector(connector).await?;
     Ok((channel, state))
 }
 

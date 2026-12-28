@@ -108,6 +108,8 @@ struct LayoutMetrics {
 }
 
 pub struct TerminalView {
+    #[cfg(any(test, feature = "test-local-pty"))]
+    idle_probe: [usize; 2],
     backend: Backend,
 
     renderer: TerminalRenderer,
@@ -117,6 +119,10 @@ pub struct TerminalView {
     config: TerminalConfig,
 
     _notification_task: Task<()>,
+    window: Option<AnyWindowHandle>,
+    _window_visibility: Option<Subscription>,
+    reader_frame_pending: bool,
+    resize_frame_pending: bool,
 
     resize_callback: Option<Arc<ResizeCallback>>,
 
@@ -155,6 +161,7 @@ pub struct TerminalView {
     find_revision: Option<u64>,
     find_status: String,
     find_retry: std::time::Instant,
+    find_retry_task: Option<Task<()>>,
     export_job: Option<ServiceJob<String>>,
     export_callback: Option<ExportCallback>,
     ime_text: String,
@@ -211,6 +218,12 @@ impl TerminalView {
         Self::initialize(backend, config, cx)
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
+    #[doc(hidden)]
+    pub fn idle_probe(&self) -> [usize; 2] {
+        self.idle_probe
+    }
+
     fn initialize(mut backend: Backend, config: TerminalConfig, cx: &mut Context<Self>) -> Self {
         backend.set_history_limit(config.scrollback);
         cx.bind_keys([
@@ -224,32 +237,71 @@ impl TerminalView {
             config.colors.clone(),
         );
         let focus_handle = cx.focus_handle().tab_stop(false);
-        // Only notification crosses onto the foreground. Parsing/replies continue
-        // when this task is paused, the entity is hidden, or no frame is painted.
+        // Only notification crosses onto the foreground. Parsing and replies
+        // continue when the view is hidden or no frame is painted.
+        let events = backend.events.clone();
         let reader_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                if this
-                    .update(cx, |view: &mut Self, cx| {
-                        view.poll_services(cx);
-                        if view.backend.take_notification() {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
+                events.view_woken().await;
+                let Ok((window, schedule_frame)) = this.update(cx, |view: &mut Self, cx| {
+                    #[cfg(any(test, feature = "test-local-pty"))]
+                    {
+                        view.idle_probe[0] += 1;
+                    }
+                    view.poll_services(cx);
+                    let schedule_frame =
+                        !view.reader_frame_pending && view.backend.take_notification();
+                    if schedule_frame {
+                        view.reader_frame_pending = true;
+                        cx.notify();
+                    }
+                    (view.window, schedule_frame)
+                }) else {
+                    break;
+                };
+                if events.effects_pending()
+                    && let Some(handle) = window
+                {
+                    // Exit, bell and other callbacks must reach hidden panes
+                    // even when a queued frame has yet to run.
+                    _ = handle.update(cx, |_, window, cx| {
+                        _ = this.update(cx, |view, cx| view.process_events(window, cx));
+                    });
+                }
+                if !schedule_frame {
+                    continue;
+                }
+                let queued = window.is_some_and(|handle| {
+                    handle
+                        .update(cx, |_, window, _| {
+                            let view = this.clone();
+                            window.on_next_frame(move |_, cx| {
+                                _ = view.update(cx, |view, _| view.release_reader_frame());
+                            });
+                        })
+                        .is_ok()
+                });
+                if !queued
+                    && this
+                        .update(cx, |view, _| view.release_reader_frame())
+                        .is_err()
                 {
                     break;
                 }
             }
         });
         Self {
+            #[cfg(any(test, feature = "test-local-pty"))]
+            idle_probe: [0; 2],
             backend,
             renderer,
             focus_handle,
             config,
             _notification_task: reader_task,
+            window: None,
+            _window_visibility: None,
+            reader_frame_pending: false,
+            resize_frame_pending: false,
             resize_callback: None,
             key_handler: None,
             input_callback: None,
@@ -278,6 +330,7 @@ impl TerminalView {
             find_revision: None,
             find_status: String::new(),
             find_retry: std::time::Instant::now(),
+            find_retry_task: None,
             export_job: None,
             export_callback: None,
             ime_text: String::new(),
@@ -305,6 +358,38 @@ impl TerminalView {
         Ok(())
     }
 
+    /// Give retained terminals a frame clock before their first paint.
+    pub fn bind_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        if self.window == Some(handle) {
+            return;
+        }
+        self.window = Some(handle);
+        self.reader_frame_pending = false;
+        self.backend.events.set_view_visible(window.is_visible());
+        if self.backend.events.effects_pending() {
+            self.backend.events.wake_view();
+        }
+        let view = cx.weak_entity();
+        self._window_visibility =
+            Some(window.observe_window_visibility(move |visibility, _, cx| {
+                _ = view.update(cx, |view, _| {
+                    let visible = visibility.is_visible();
+                    view.backend.events.set_view_visible(visible);
+                    if !visible {
+                        view.reader_frame_pending = false;
+                    }
+                });
+            }));
+    }
+
+    fn release_reader_frame(&mut self) {
+        self.reader_frame_pending = false;
+        if self.backend.events.visible_notification_pending() {
+            self.backend.events.wake_view();
+        }
+    }
+
     pub fn open_find(&mut self, cx: &mut Context<Self>) {
         self.find_open = true;
         self.find_focus_pending = true;
@@ -323,6 +408,7 @@ impl TerminalView {
         self.find_executed_query = Some(self.find_query.clone());
         self.find_revision = None;
         self.find_job = None;
+        self.find_retry_task = None;
         self.find_count = 0;
         self.find_index = 0;
         self.backend.clear_find();
@@ -532,26 +618,35 @@ impl TerminalView {
             }
         }
         if self.find_open && self.find_executed_query.is_some() && self.find_revision.is_none() {
-            let changed = self.find_status != "Busy";
             self.backend.clear_find();
-            self.find_revision = None;
-            self.find_status = "Busy".into();
-            if self.find_job.is_none() && std::time::Instant::now() >= self.find_retry {
-                self.find_retry = std::time::Instant::now() + Duration::from_millis(100);
-                match self
-                    .backend
-                    .search_job(self.find_executed_query.clone().unwrap())
-                {
-                    Ok(job) => {
-                        self.find_job = Some((self.find_executed_query.clone().unwrap(), job))
+            let mut status = "Busy".to_owned();
+            if self.find_job.is_none() {
+                let now = std::time::Instant::now();
+                if now >= self.find_retry {
+                    self.find_retry = now + Duration::from_millis(100);
+                    let query = self.find_executed_query.clone().unwrap();
+                    match self.backend.search_job(query.clone()) {
+                        Ok(job) => {
+                            self.find_retry_task = None;
+                            self.find_job = Some((query, job));
+                        }
+                        Err(ServiceError::Busy) => {}
+                        Err(error) => status = format!("Search failed: {error:?}"),
                     }
-                    Err(ServiceError::Busy) => {}
-                    Err(error) => self.find_status = format!("Search failed: {error:?}"),
+                }
+                if self.find_job.is_none() && self.find_retry_task.is_none() {
+                    let retry = cx.background_executor().timer(self.find_retry - now);
+                    self.find_retry_task = Some(cx.spawn(async move |this, cx| {
+                        retry.await;
+                        _ = this.update(cx, |view, cx| {
+                            view.find_retry_task = None;
+                            view.poll_services(cx);
+                        });
+                    }));
                 }
             }
-            // Rendering also polls. Redrawing an unchanged Busy state competes
-            // with the snapshot's parser try-locks, and can starve the worker.
-            if changed || self.find_status != "Busy" {
+            if self.find_status != status {
+                self.find_status = status;
                 cx.notify();
             }
         }
@@ -767,14 +862,11 @@ impl TerminalView {
         }
 
         if key == "tab" {
-            let wrote = self.write_input_bytes(if event.keystroke.modifiers.shift {
+            self.write_input_bytes(if event.keystroke.modifiers.shift {
                 b"\x1b[Z"
             } else {
                 b"\t"
             });
-            if wrote {
-                _cx.notify();
-            }
             return;
         }
 
@@ -783,7 +875,6 @@ impl TerminalView {
         {
             // Do not let the platform also insert key_char after handling it.
             _cx.stop_propagation();
-            _cx.notify();
         }
     }
 
@@ -1209,7 +1300,7 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ime_marked_range = None;
+        let had_preedit = self.ime_marked_range.take().is_some() || !self.ime_text.is_empty();
         self.ime_text.clear();
         if self.find_open {
             // The editable Input owns text, selection, clipboard and IME.
@@ -1218,7 +1309,9 @@ impl EntityInputHandler for TerminalView {
         if !text.is_empty() {
             let _ = self.write_input_bytes(text.as_bytes());
         }
-        cx.notify();
+        if had_preedit {
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1276,6 +1369,15 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(any(test, feature = "test-local-pty"))]
+        {
+            self.idle_probe[1] += 1;
+        }
+        self.bind_window(window, cx);
+        // The paint consumes all edges accumulated before it, including edges
+        // that arrived after input had already requested this frame.
+        self.reader_frame_pending = false;
+        self.backend.take_notification();
         self.process_events(window, cx);
         self.poll_services(cx);
         self.prepare_find_input(window, cx);
@@ -1371,7 +1473,7 @@ impl Render for TerminalView {
                         {
                             callback(cols, rows);
                         }
-                        entity.update(cx, |view, _| {
+                        let resize_frame = entity.update(cx, |view, _| {
                             #[cfg(any(test, feature = "test-local-pty"))]
                             if view.backend.is_deferred() {
                                 if let Err(error) = view.backend.initialize_deferred(
@@ -1384,10 +1486,30 @@ impl Render for TerminalView {
                                         "initial terminal PTY startup: {error}"
                                     ));
                                 }
-                                return;
+                                return false;
                             }
-                            view.backend.resize_cells(cols, rows);
+                            if view.backend.resize_viewport(cols, rows)
+                                && !view.resize_frame_pending
+                            {
+                                view.resize_frame_pending = true;
+                                return true;
+                            }
+                            false
                         });
+                        if resize_frame {
+                            // A layout can measure the same terminal more than
+                            // once per frame. Apply the last size on the display
+                            // clock so paint never feeds an immediate reader wake.
+                            let view = entity.downgrade();
+                            window.on_next_frame(move |_, cx| {
+                                _ = view.update(cx, |view, cx| {
+                                    view.resize_frame_pending = false;
+                                    if view.backend.needs_sync() {
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
 
                         let origin = Point {
                             x: bounds.origin.x + padding.left,

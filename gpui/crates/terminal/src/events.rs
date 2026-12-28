@@ -3,7 +3,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use parking_lot::Mutex;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 #[derive(Clone, Default)]
@@ -65,6 +65,9 @@ impl SessionState {
     }
 }
 
+const NOTIFICATION_PENDING: u8 = 1 << 0;
+const VIEW_HIDDEN: u8 = 1 << 1;
+
 #[derive(Default)]
 struct Shared {
     control: OnceLock<Arc<IoControl>>,
@@ -73,7 +76,8 @@ struct Shared {
     restoring: AtomicBool,
     restore_notice: Mutex<Option<String>>,
     dirty: AtomicBool,
-    notification_pending: AtomicBool,
+    notification: AtomicU8,
+    view_wake: tokio::sync::Notify,
     effects_dirty: AtomicBool,
     replaying: AtomicBool,
     output_ready: AtomicBool,
@@ -183,8 +187,9 @@ impl EventProxy {
         true
     }
     pub fn reject_input(&self, rejected: bool) {
-        self.0.input_rejected.store(rejected, Ordering::Release);
-        self.mark_dirty();
+        if self.0.input_rejected.swap(rejected, Ordering::AcqRel) != rejected {
+            self.mark_dirty();
+        }
     }
     pub fn input_rejected(&self) -> bool {
         self.0.input_rejected.load(Ordering::Acquire)
@@ -213,13 +218,58 @@ impl EventProxy {
         self.0.revision.fetch_add(1, Ordering::AcqRel);
     }
     pub fn mark_dirty(&self) {
-        self.0.dirty.store(true, Ordering::Release);
-        self.0.notification_pending.store(true, Ordering::Release);
+        self.mark_snapshot_dirty();
+        if self
+            .0
+            .notification
+            .fetch_or(NOTIFICATION_PENDING, Ordering::AcqRel)
+            == 0
+        {
+            self.wake_view();
+        }
     }
-    /// Publishing a change must not depend on painting it: hidden terminals
-    /// retain a stale snapshot until shown, but must not keep waking the window.
+
+    pub fn mark_snapshot_dirty(&self) {
+        self.0.dirty.store(true, Ordering::Release);
+    }
+    pub async fn view_woken(&self) {
+        self.0.view_wake.notified().await;
+    }
+
+    pub fn wake_view(&self) {
+        self.0.view_wake.notify_one();
+    }
+
+    pub fn set_view_visible(&self, visible: bool) {
+        if visible {
+            // The reader and the show callback publish through the same word.
+            // Output on either side of this transition therefore has a wake.
+            let previous = self
+                .0
+                .notification
+                .fetch_and(!VIEW_HIDDEN, Ordering::AcqRel);
+            if previous == VIEW_HIDDEN | NOTIFICATION_PENDING {
+                self.wake_view();
+            }
+        } else {
+            self.0.notification.fetch_or(VIEW_HIDDEN, Ordering::AcqRel);
+        }
+    }
+
+    pub fn visible_notification_pending(&self) -> bool {
+        self.0.notification.load(Ordering::Acquire) == NOTIFICATION_PENDING
+    }
+
+    pub fn effects_pending(&self) -> bool {
+        self.0.effects_dirty.load(Ordering::Acquire)
+    }
+
+    /// Only a visible terminal can consume the paint notification.
     pub fn take_notification(&self) -> bool {
-        self.0.notification_pending.swap(false, Ordering::AcqRel)
+        self.0
+            .notification
+            .compare_exchange(NOTIFICATION_PENDING, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
     pub fn record_error(&self, error: String) {
         self.set_state(SessionState::Error(error.clone()));
@@ -244,7 +294,11 @@ impl EventProxy {
     fn queue_effect(&self, update: impl FnOnce(&mut PendingEvents)) {
         let mut pending = self.0.pending.lock();
         update(&mut pending);
-        self.0.effects_dirty.store(true, Ordering::Release);
+        let first = !self.0.effects_dirty.swap(true, Ordering::AcqRel);
+        drop(pending);
+        if first {
+            self.wake_view();
+        }
     }
     pub fn take(&self) -> PendingEvents {
         let mut pending = self.0.pending.lock();

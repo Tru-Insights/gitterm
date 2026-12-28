@@ -105,7 +105,7 @@ impl Pane {
         }).detach();
     }
     pub(crate) fn terminal_input(&mut self, cx: &mut Context<Self>) {
-        self.terminal_input_answered = true;
+        let answered = std::mem::replace(&mut self.terminal_input_answered, true);
         if let Some(owner) = self.data.local_owner()
             && let Some(session) = self.runtime_session
         {
@@ -120,7 +120,9 @@ impl Pane {
                 )
             });
         }
-        cx.notify();
+        if !answered {
+            cx.notify();
+        }
     }
     #[cfg(test)]
     pub(crate) fn terminal_attention_reason(
@@ -431,6 +433,7 @@ impl Pane {
             PaneKind::Review(view) => PaneContent::Review(view),
         };
         if let PaneContent::Terminal(view) = &content {
+            view.update(cx, |view, cx| view.bind_window(window, cx));
             Self::watch_launch_target(session.clone(), view, cx);
         }
         let terminal_cwd = match &kind {

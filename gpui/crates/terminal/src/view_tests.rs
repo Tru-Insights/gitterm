@@ -918,8 +918,15 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     fn draw(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             window.draw(cx).clear(cx);
         });
+        cx.run_until_parked();
+    }
+    // Forced draws compete with the search snapshot for the terminal lock.
+    // Only the finished job or the retry timer may move a search forward here.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
     }
     fn click(id: &'static str, cx: &mut VisualTestContext) {
@@ -969,10 +976,8 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     cx.read(|cx| assert_eq!(entity.read(cx).find_count, 0));
     cx.simulate_keystrokes("enter");
     wait(|| {
-        entity.update(cx, |view, cx| {
-            view.poll_services(cx);
-            view.find_count_text() == "1/2"
-        })
+        settle(cx);
+        entity.read_with(cx, |view, _| view.find_count_text() == "1/2")
     });
     draw(cx);
     let first = cx.read(|cx| {
@@ -1014,10 +1019,8 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     cx.read(|cx| assert_eq!(entity.read(cx).find_count_text(), "2/2"));
     cx.simulate_keystrokes("enter");
     wait(|| {
-        entity.update(cx, |view, cx| {
-            view.poll_services(cx);
-            view.find_count_text() == "1/2"
-        })
+        settle(cx);
+        entity.read_with(cx, |view, _| view.find_count_text() == "1/2")
     });
     cx.simulate_keystrokes("cmd-a");
     cx.simulate_input("draft");
@@ -1044,10 +1047,8 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     cx.simulate_input("missing");
     cx.simulate_keystrokes("enter");
     wait(|| {
-        entity.update(cx, |view, cx| {
-            view.poll_services(cx);
-            view.find_revision.is_some()
-        })
+        settle(cx);
+        entity.read_with(cx, |view, _| view.find_revision.is_some())
     });
     cx.read(|cx| assert_eq!(entity.read(cx).find_count_text(), "No matches"));
     cx.simulate_keystrokes("escape");
@@ -1061,7 +1062,7 @@ fn iced_find_input_submit_count_buttons_shortcuts_and_close_without_process(
     });
     wait(|| entity.update(cx, |view, _| view.request_export().is_ok()));
     wait(|| {
-        entity.update(cx, |view, cx| view.poll_services(cx));
+        cx.run_until_parked();
         received.lock().is_some()
     });
     assert!(
@@ -1300,4 +1301,274 @@ fn ctrl_c_interrupts_even_with_a_selection_like_iced(cx: &mut TestAppContext) {
     // zsh aborts the edited line and prints a fresh prompt on ETX (the
     // text dump trims the new prompt's trailing space).
     wait(|| text(cx).matches("GATE>").count() >= 2);
+}
+
+#[::gpui::test]
+fn perf_idle_pty_burst_and_first_byte(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let backend = python(
+        r#"import os, time, tty
+tty.setraw(0)
+os.write(1, b'READY\r\n')
+while True:
+    command = os.read(0, 1)
+    if command == b'b':
+        for first in range(0, 10000, 100):
+            payload = ''.join(f'fixture-line-{i:05}\r\n' for i in range(first, first+100)).encode()
+            while payload:
+                payload = payload[os.write(1, payload):]
+            time.sleep(0.001)
+        os.write(1, b'BURST-DONE')
+    elif command == b'x':
+        os.write(1, b'FIRST-BYTE')
+    else:
+        break
+"#
+        .into(),
+    );
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        TerminalView::new(
+            backend,
+            TerminalConfig {
+                scrollback: 12_000,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let notifies = Rc::new(Cell::new(0));
+    let count = notifies.clone();
+    let frame = Rc::new(Cell::new(None));
+    let previous_frame = frame.clone();
+    let repeats = Rc::new(Cell::new(0));
+    let duplicates = repeats.clone();
+    let _observer = cx.update(|_, cx| {
+        cx.observe(&view, move |view, cx| {
+            let render = view.read(cx).idle_probe()[1];
+            if previous_frame.replace(Some(render)) == Some(render) {
+                duplicates.set(duplicates.get() + 1);
+            }
+            count.set(count.get() + 1);
+        })
+    });
+    let tick = |cx: &mut ::gpui::VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+    };
+    let screen_contains = |expected: &str, cx: &::gpui::VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let text: String = view
+                .backend()
+                .renderable_content()
+                .cells
+                .iter()
+                .map(|cell| cell.cell.c)
+                .collect();
+            text.contains(expected)
+        })
+    };
+    let show = |expected, cx: &mut ::gpui::VisualTestContext| {
+        let start = Instant::now();
+        loop {
+            tick(cx);
+            if screen_contains(expected, cx) {
+                return start.elapsed();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "missing screen text {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    show("READY", cx);
+    let wakes = view.read_with(cx, |view, _| view.idle_probe()[0]);
+    for _ in 0..30_000 {
+        tick(cx);
+    }
+    assert_eq!(
+        view.read_with(cx, |view, _| view.idle_probe()[0]),
+        wakes,
+        "an idle visible PTY does not wake its view"
+    );
+    assert!(view.update(cx, |view, _| view.write_input_bytes(b"x")));
+    let first_byte = show("FIRST-BYTE", cx);
+    let before = notifies.get();
+    let frames = view.read_with(cx, |view, _| view.idle_probe()[1]);
+    assert!(view.update(cx, |view, _| view.write_input_bytes(b"b")));
+    let repeats_before = repeats.get();
+    let elapsed = show("BURST-DONE", cx);
+    let renders = view.read_with(cx, |view, _| view.idle_probe()[1]) - frames;
+    let text = view.read_with(cx, |view, _| view.backend().get_all_text().unwrap());
+    let lines: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.split_once("fixture-line-").map(|(_, number)| number))
+        .collect();
+    assert_eq!(lines.len(), 10_000);
+    for (i, line) in lines.into_iter().enumerate() {
+        assert_eq!(line, format!("{i:05}"));
+    }
+    assert!(screen_contains("fixture-line-09999", cx));
+    eprintln!(
+        "PTY first_byte={first_byte:?} burst_lines=10000 elapsed={elapsed:?} notifies={} renders={renders} duplicate_notifies_between_renders={}",
+        notifies.get() - before,
+        repeats.get() - repeats_before
+    );
+    assert_eq!(repeats.get() - repeats_before, 0);
+    view.update(cx, |view, _| view.backend_mut().cancel());
+}
+
+#[::gpui::test]
+fn hidden_window_coalesces_output_until_show(cx: &mut TestAppContext) {
+    use ::gpui::WindowVisibility;
+    use alacritty_terminal::{event::EventListener, vte::ansi::Processor};
+    use std::{cell::Cell, rc::Rc};
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let backend = Backend::empty();
+    let events = backend.events.clone();
+    let term = backend.term.clone();
+    let mut parser: Processor = Processor::new();
+    let mut output = |text: &str| {
+        parser.advance(
+            &mut *term.lock_unfair(),
+            format!("\r\x1b[2K{text}").as_bytes(),
+        );
+        events.send_event(alacritty_terminal::event::Event::Wakeup);
+    };
+    let (terminal, cx) =
+        cx.add_window_view(|_, cx| TerminalView::new(backend, Default::default(), cx));
+    cx.run_until_parked();
+    let notifies = Rc::new(Cell::new(0));
+    let count = notifies.clone();
+    let _observer =
+        cx.update(|_, cx| cx.observe(&terminal, move |_, _| count.set(count.get() + 1)));
+    let probe =
+        |cx: &mut ::gpui::VisualTestContext| terminal.read_with(cx, |view, _| view.idle_probe());
+    let screen = |cx: &mut ::gpui::VisualTestContext| {
+        terminal.read_with(cx, |view, _| {
+            view.backend
+                .renderable_content()
+                .cells
+                .iter()
+                .take_while(|cell| cell.point.line.0 == 0)
+                .map(|cell| cell.cell.c)
+                .collect::<String>()
+        })
+    };
+
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    cx.run_until_parked();
+    let [wakes, renders] = probe(cx);
+    for i in 0..1000 {
+        output(&format!("batch-{i}"));
+        cx.run_until_parked();
+    }
+    let [hidden_wakes, hidden_renders] = probe(cx);
+    assert_eq!(notifies.get(), 0);
+    assert!(
+        hidden_wakes - wakes <= 1,
+        "reader wakes: {}",
+        hidden_wakes - wakes
+    );
+    assert_eq!(hidden_renders, renders);
+
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(notifies.get(), 1);
+    assert_eq!(probe(cx)[0], hidden_wakes + 1);
+    assert!(screen(cx).starts_with("batch-999"));
+
+    // Publish on both sides of the show callback before the reader can run.
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    cx.run_until_parked();
+    output("just-before-show");
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    output("just-after-show");
+    cx.run_until_parked();
+    assert_eq!(notifies.get(), 2);
+    assert!(screen(cx).starts_with("just-after-show"));
+}
+
+#[::gpui::test]
+fn reader_delivers_hidden_terminal_effects_without_a_paint(cx: &mut TestAppContext) {
+    use gpui_kit::{Context, IntoElement, Render, Window, div};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Empty;
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (_, cx) = cx.add_window_view(|_, _| Empty);
+    cx.simulate_visibility_change(::gpui::WindowVisibility::Hidden);
+    let backend = python(
+        r#"import os, tty
+tty.setraw(0)
+os.write(1, b'\x1b[6n')
+reply = b''
+while not reply.endswith(b'R'):
+    byte = os.read(0, 1)
+    if not byte:
+        raise SystemExit(2)
+    reply += byte
+if reply != b'\x1b[1;1R':
+    raise SystemExit(3)
+os.write(1, b'\x1b]2;QUERY-ANSWERED\x07\x07\x1b]7;file:///tmp/fixture\x07\x1b]52;c;aGlkZGVu\x07')
+raise SystemExit(7)
+"#
+        .into(),
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    let terminal = cx.update(|window, cx| {
+        cx.new(|cx| {
+            let (title, bell, cwd, clipboard, exit) = (
+                seen.clone(),
+                seen.clone(),
+                seen.clone(),
+                seen.clone(),
+                seen.clone(),
+            );
+            let mut view = TerminalView::new(backend, Default::default(), cx)
+                .with_title_callback(move |_, _, text| title.borrow_mut().push(text.to_owned()))
+                .with_bell_callback(move |_, _| bell.borrow_mut().push("bell".into()))
+                .with_cwd_callback(move |_, _, path| {
+                    cwd.borrow_mut().push(path.display().to_string())
+                })
+                .with_clipboard_store_callback(move |_, _, text| {
+                    clipboard.borrow_mut().push(text.to_owned())
+                })
+                .with_exit_callback(move |_, _| exit.borrow_mut().push("exit".into()));
+            view.bind_window(window, cx);
+            view
+        })
+    });
+    let start = Instant::now();
+    while !events.borrow().iter().any(|event| event == "exit") {
+        cx.run_until_parked();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "events: {:?}",
+            events.borrow()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut events = events.borrow().clone();
+    events.sort();
+    assert_eq!(
+        events,
+        ["/tmp/fixture", "QUERY-ANSWERED", "bell", "exit", "hidden"]
+    );
+    terminal.read_with(cx, |view, _| {
+        assert_eq!(view.backend().state(), crate::SessionState::Exited(Some(7)));
+        assert_eq!(view.idle_probe()[1], 0);
+    });
 }
