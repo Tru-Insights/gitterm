@@ -154,18 +154,22 @@ pub(crate) trait LocalAgentLink: Send + Sync {
 /// Available only while Hello's link is live. Used by NEW chats, never to
 /// decide whether a saved agent tab should turn into a local harness.
 #[derive(Clone, Default)]
-pub(crate) struct Access(
-    pub  Option<(
-        crate::chat::remote::Binding,
-        mpsc::WeakUnboundedSender<Command>,
-    )>,
-);
+pub(crate) struct Access(pub Option<Arc<ReadyAccess>>);
+
+pub(crate) struct ReadyAccess {
+    pub binding: crate::chat::remote::Binding,
+    commands: mpsc::WeakUnboundedSender<Command>,
+}
+
 impl Access {
     pub(crate) fn linked(
         binding: crate::chat::remote::Binding,
         commands: &mpsc::UnboundedSender<Command>,
     ) -> Self {
-        Self(Some((binding, commands.downgrade())))
+        Self(Some(Arc::new(ReadyAccess {
+            binding,
+            commands: commands.downgrade(),
+        })))
     }
 }
 impl gpui::Global for Access {}
@@ -784,9 +788,12 @@ fn connect_agent(
 }
 
 pub(crate) fn ready_binding(cx: &gpui::App) -> Option<crate::chat::remote::Binding> {
-    let (binding, commands) = cx.try_global::<Access>()?.0.as_ref()?;
-    let commands = commands.upgrade()?;
-    (!commands.is_closed()).then(|| binding.clone())
+    ready_access(cx).map(|access| access.binding.clone())
+}
+
+pub(crate) fn ready_access(cx: &gpui::App) -> Option<&Arc<ReadyAccess>> {
+    let access = cx.try_global::<Access>()?.0.as_ref()?;
+    (!access.commands.upgrade()?.is_closed()).then_some(access)
 }
 
 #[cfg(test)]

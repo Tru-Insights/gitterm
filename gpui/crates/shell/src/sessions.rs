@@ -1438,6 +1438,7 @@ impl crate::Shell {
 
     pub(crate) fn load_active_iced_history(
         &mut self,
+        selected_by_user: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -1511,7 +1512,11 @@ impl crate::Shell {
                 && let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content
             {
                 chat.clone().update(cx, |chat, cx| {
-                    chat.load_saved_history(cx);
+                    if selected_by_user {
+                        chat.select_saved_history(cx);
+                    } else {
+                        chat.load_saved_history(cx);
+                    }
                     chat.load_acp_history(cx);
                 });
             }

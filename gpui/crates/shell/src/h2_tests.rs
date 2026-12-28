@@ -608,7 +608,7 @@ fn strip_titles_resolve_inactive_facts_tabs_and_preserve_saved_titles(cx: &mut T
         state.panes[&session_pane_id(session.id)].update(cx, |pane, _| {
             pane.title = "Previously saved title".into();
         });
-        shell.load_active_iced_history(window, cx);
+        shell.load_active_iced_history(false, window, cx);
     });
     draw(cx);
     cx.read(|cx| {

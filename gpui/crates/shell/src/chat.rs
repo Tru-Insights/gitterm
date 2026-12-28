@@ -514,6 +514,16 @@ struct DeferredLive {
     settings: Rc<std::cell::RefCell<gitterm_gpui_chat::composer::LaunchSettings>>,
 }
 
+enum SavedLocalOpen {
+    RetryingHistory {
+        access: Arc<crate::local_agent::ReadyAccess>,
+        ticket: gitterm_core::chat::state::HistoryTicket,
+    },
+    Attaching(Arc<crate::local_agent::ReadyAccess>),
+    Failed(Arc<crate::local_agent::ReadyAccess>),
+    HistoryRejected,
+}
+
 pub(crate) struct ChatPane {
     controller: Controller,
     host_delivery_closing: bool,
@@ -541,6 +551,7 @@ pub(crate) struct ChatPane {
     failed_agent_open: Option<String>,
     awaiting_resume: bool,
     history_loading: bool,
+    saved_local_open: Option<SavedLocalOpen>,
     deferred_history: Option<gitterm_core::chat::types::AgentBackendConfig>,
     defaults_loading: bool,
     persisted_id: Option<String>,
@@ -593,6 +604,9 @@ impl ChatPane {
             return;
         }
         self.external_runs_visible = visible;
+        if !visible {
+            self.cancel_saved_history_retry();
+        }
         let runs = visible.then(|| {
             let mut runs: Vec<_> = std::mem::take(&mut self.pending_external_runs)
                 .into_values()
@@ -818,6 +832,7 @@ impl ChatPane {
             failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
+            saved_local_open: None,
             deferred_history: None,
             defaults_loading: false,
             persisted_id: None,
@@ -1328,6 +1343,7 @@ impl ChatPane {
             failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
+            saved_local_open: None,
             deferred_history: None,
             defaults_loading: false,
             persisted_id: None,
@@ -1690,6 +1706,7 @@ impl ChatPane {
         self.attach_after_save = false;
         self.deferred_live = None;
         self.deferred_history = None;
+        self.saved_local_open = None;
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
@@ -1710,6 +1727,7 @@ impl ChatPane {
         self.history_loading = false;
         self.deferred_live = None;
         self.deferred_history = None;
+        self.saved_local_open = None;
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
     }
@@ -1882,6 +1900,7 @@ impl ChatPane {
                 cx.notify();
                 return;
             }
+            self.saved_local_open = None;
             if std::mem::take(&mut self.rejected_agent_open) {
                 self.resume_error = None;
                 cx.notify();
@@ -1890,11 +1909,17 @@ impl ChatPane {
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatOpenFailed { reason }) = &event {
+            if let Some(SavedLocalOpen::Attaching(access)) = &self.saved_local_open {
+                self.saved_local_open = Some(SavedLocalOpen::Failed(access.clone()));
+            }
             self.failed_agent_open = Some(reason.clone());
             cx.notify();
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRecoveryRequired { reason }) = &event {
+            if let Some(SavedLocalOpen::Attaching(access)) = &self.saved_local_open {
+                self.saved_local_open = Some(SavedLocalOpen::Failed(access.clone()));
+            }
             self.resume_error = Some(reason.clone());
             self.rejected_agent_open = true;
             cx.notify();
@@ -2065,6 +2090,7 @@ impl ChatPane {
                 .then(|| "Claude preview stopped".into());
             self.view
                 .update(cx, |view, cx| view.set_read_only(stopped, cx));
+            self.retry_visible_local_open(cx);
         }
     }
     fn queue_runtime_update(&mut self, update: Update) {

@@ -189,8 +189,8 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
     let bound = cx
         .try_global::<crate::local_agent::Access>()
         .and_then(|access| access.0.as_ref())
-        .filter(|(binding, _)| binding.agent_local)
-        .map(|(binding, _)| binding.agent.clone());
+        .filter(|access| access.binding.agent_local)
+        .map(|access| access.binding.agent.clone());
     #[cfg(not(test))]
     let mode = if crate::chat::policy::is_live(cx) {
         crate::launch::LaunchMode::Live

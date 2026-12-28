@@ -317,7 +317,7 @@ pub struct RemoteAgentBackend {
 #[derive(Clone)]
 enum BackendTransport {
     Direct(fn(&str) -> Result<String, RemoteAgentClientError>),
-    OwnerRoot(std::path::PathBuf),
+    OwnerRoot(std::sync::Arc<super::local_owner::shared::OwnerRoot>),
     OwnerChannel(Channel),
     Enrolled {
         session: super::stage4_client::Stage4Session,
@@ -455,7 +455,9 @@ impl RemoteAgentBackend {
         config.token_ref.clear();
         Self {
             config,
-            transport: BackendTransport::OwnerRoot(agent_root),
+            transport: BackendTransport::OwnerRoot(super::local_owner::shared::OwnerRoot::at(
+                agent_root,
+            )),
             client_version,
         }
     }
@@ -498,13 +500,7 @@ impl RemoteAgentBackend {
     pub(super) async fn channel(&self) -> Result<Channel, RemoteAgentClientError> {
         match &self.transport {
             BackendTransport::Direct(_) => connect_channel(&self.config.endpoint).await,
-            BackendTransport::OwnerRoot(root) => super::local_owner::channel_at_root(root, None)
-                .await
-                .map_err(|error| RemoteAgentClientError {
-                    transport_unavailable: true,
-                    startup_unavailable: super::local_owner::transport_unavailable(&error),
-                    ..RemoteAgentClientError::new("This Mac's agent is unavailable")
-                }),
+            BackendTransport::OwnerRoot(root) => root.channel().await,
             BackendTransport::OwnerChannel(channel) => Ok(channel.clone()),
             BackendTransport::Enrolled { session, .. } => Ok(session.channel()),
         }
@@ -2129,6 +2125,14 @@ fn workspace_rpc_failed(
 }
 
 impl RemoteAgentClientError {
+    pub(super) fn owner_unavailable(startup_unavailable: bool) -> Self {
+        Self {
+            transport_unavailable: true,
+            startup_unavailable,
+            ..Self::new("This Mac's agent is unavailable")
+        }
+    }
+
     pub fn is_workspace_required(&self) -> bool {
         self.workspace_required
     }

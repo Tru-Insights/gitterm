@@ -946,7 +946,7 @@ impl Shell {
                         .try_global::<local_agent::Access>()
                         .is_some_and(|access| access.0.is_some())
                 {
-                    shell.load_active_iced_history(window, cx);
+                    shell.load_active_iced_history(false, window, cx);
                     if shell.usage_open && shell.usage_input.error.is_some() {
                         shell.request_usage_scan(cx);
                     }
@@ -1187,7 +1187,7 @@ impl Shell {
                 shell.restore_live_workspace(workspace, false, window, cx);
             }
         }
-        shell.load_active_iced_history(window, cx);
+        shell.load_active_iced_history(false, window, cx);
         shell.sync_chat_visibility(true, cx);
         shell.watch_chat_background(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
@@ -1824,7 +1824,7 @@ impl Shell {
             .active_session
             .and_then(|id| self.session_task(id, cx));
         self.remember_context(self.selected_task.clone());
-        self.load_active_iced_history(window, cx);
+        self.load_active_iced_history(true, window, cx);
         self.persist_live_selection(id, None, cx);
         self.sync_git_visibility(false, cx);
         self.sync_content_selection(cx);
@@ -1887,7 +1887,7 @@ impl Shell {
         if let Some(pane) = self.session_viewer_pane(workspace, cx) {
             self.show_workspace_pane(workspace, &pane, window, cx);
         }
-        self.load_active_iced_history(window, cx);
+        self.load_active_iced_history(true, window, cx);
         if self.active_chat_pane(cx).is_some() {
             self.focus_active_chat_composer(window, cx);
         }

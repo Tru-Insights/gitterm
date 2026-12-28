@@ -92,7 +92,7 @@ fn golive_shell_startup_with_root_focuses_restored_chat_composer(cx: &mut TestAp
         let workspace = shell.active(cx).workspace.id;
         shell.restore_live_workspace(workspace, true, window, cx);
         shell.focus.focus(window, cx);
-        shell.load_active_iced_history(window, cx);
+        shell.load_active_iced_history(false, window, cx);
     });
     cx.run_until_parked();
     shell.update_in(cx, |shell, window, cx| {

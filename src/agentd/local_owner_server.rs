@@ -31,6 +31,7 @@ use super::server::GitTermAgentService;
 
 /// Bounds the proofs in progress; each also expires after `PROOF_TIMEOUT`.
 const MAX_PENDING_PROOFS: usize = 16;
+const PROOF_LIMIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Pause after a failed accept (EMFILE and the like) instead of spinning.
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -182,6 +183,8 @@ pub async fn serve(
     let closing = tokio_util::sync::CancellationToken::new();
     let _close_connections = closing.clone().drop_guard();
     let acceptor = async move {
+        let mut last_limit_log: Option<tokio::time::Instant> = None;
+        let mut proof_refusals = 0u64;
         loop {
             let (tcp, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
@@ -193,6 +196,15 @@ pub async fn serve(
             };
             let Ok(permit) = pending.clone().try_acquire_owned() else {
                 // Too many unfinished proofs: refuse rather than queue.
+                proof_refusals = proof_refusals.saturating_add(1);
+                let now = tokio::time::Instant::now();
+                if last_limit_log.is_none_or(|last| now - last >= PROOF_LIMIT_LOG_INTERVAL) {
+                    eprintln!(
+                        "[agent] local owner proof limit ({MAX_PENDING_PROOFS} pending): refused {proof_refusals} connection(s)"
+                    );
+                    last_limit_log = Some(now);
+                    proof_refusals = 0;
+                }
                 continue;
             };
             #[cfg(target_os = "macos")]
@@ -273,6 +285,9 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let attention = service.attention_service(false);
     let builder = Server::builder()
+        // Leave receive capacity for other RPCs when one stream stops reading.
+        .initial_connection_window_size(gitterm_core::remote::metadata::RELAY_CONNECTION_WINDOW)
+        .initial_stream_window_size(gitterm_core::remote::metadata::RELAY_STREAM_WINDOW)
         .http2_keepalive_interval(Some(super::server::KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT));
     #[cfg(target_os = "macos")]

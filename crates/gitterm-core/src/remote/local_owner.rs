@@ -578,6 +578,7 @@ pub async fn channel(
 }
 
 mod observed;
+pub(super) mod shared;
 pub use observed::{channel_with_connection, ConnectionState};
 
 fn owner_endpoint() -> tonic::transport::Endpoint {
@@ -593,14 +594,18 @@ pub(super) async fn channel_at_root(
     expected_installation: Option<String>,
 ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
     owner_endpoint()
-        .connect_with_connector(Connector {
-            address: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            owner_token: Arc::new(String::new()),
-            expected_installation: expected_installation.map(Arc::new),
-            root: Some(Arc::new(root.to_path_buf())),
-            observed: None,
-        })
+        .connect_with_connector(root_connector(root, expected_installation))
         .await
+}
+
+fn root_connector(root: &std::path::Path, expected_installation: Option<String>) -> Connector {
+    Connector {
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        owner_token: Arc::new(String::new()),
+        expected_installation: expected_installation.map(Arc::new),
+        root: Some(Arc::new(root.to_path_buf())),
+        observed: None,
+    }
 }
 
 #[derive(Clone)]

@@ -720,7 +720,7 @@ fn golive10_review_f4_duplicate_restore_starts_conversation_once(cx: &mut TestAp
         }
     });
     shell.update_in(vcx, |shell, window, cx| {
-        shell.load_active_iced_history(window, cx)
+        shell.load_active_iced_history(false, window, cx)
     });
     assert_eq!(
         *spawns.borrow(),
@@ -1073,7 +1073,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     }
     let before = specs.borrow().len();
     shell.update_in(vcx, |shell, window, cx| {
-        shell.load_active_iced_history(window, cx)
+        shell.load_active_iced_history(false, window, cx)
     });
     assert_eq!(
         specs.borrow().len(),

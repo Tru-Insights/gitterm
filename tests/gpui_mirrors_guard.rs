@@ -107,6 +107,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("shell/src/find_sidebar/agent.rs", "stream", "sleep(delay)"),
     // Existing bounded startup/save waits and terminal synchronized-output deadline.
     ("shell/src/task_host.rs", "start_with", "sleep(Duration::from_millis(5))"),
+    ("shell/src/chat/resume.rs", "load_saved_history", "timer(SAVED_HISTORY_RETRY_DELAY)"),
     ("shell/src/chat/resume.rs", "persist_live_tab", "timer(poll.empty_poll(false))"),
     ("terminal/src/agent.rs", "drive", "sleep_until(until.into())"),
     // Existing local process, terminal and file sampling.
