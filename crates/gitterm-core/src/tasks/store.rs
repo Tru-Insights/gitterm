@@ -591,6 +591,74 @@ impl TaskStore {
         self.update_handoff_and_report(task_id, handoff, timestamp, None, None)
     }
 
+    #[cfg(feature = "agent-host")]
+    pub(crate) fn save_acp_worker_completion(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        completion: AcpWorkerCompletion,
+        close_delegation: Option<&str>,
+        timestamp: &str,
+    ) -> Result<(), TaskStoreError> {
+        const OPERATION: &str = "save ACP worker completion in";
+        let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        let mut candidate = self.document.as_ref().clone();
+        let (task_index, task) = candidate
+            .tasks
+            .iter_mut()
+            .enumerate()
+            .find(|(_, task)| task.task_id == task_id)
+            .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
+        let worker = task
+            .sessions
+            .iter_mut()
+            .find(|session| session.task_session_id == session_id)
+            .and_then(|session| session.worker.as_deref_mut())
+            .filter(|worker| worker.guarded && worker.report.is_none() && worker.exit.is_none())
+            .ok_or_else(|| error(format!("session {session_id} has no open worker guard")))?;
+        if completion.end.is_none() {
+            if let Some(report) = &completion.report {
+                task.handoff = Some(report.handoff.clone());
+            }
+        }
+        worker.acp_completion = Some(Box::new(completion));
+        task.updated_at = timestamp.to_string();
+        let delegation_index = if let Some(id) = close_delegation {
+            let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
+            if !matches!(&delegation.child, DelegationChild::TaskSession {
+                task_id: child, task_session_id: Some(session), ..
+            } if child == task_id && session == session_id)
+            {
+                return Err(error(format!(
+                    "delegation {id} does not own worker session {session_id}"
+                )));
+            }
+            // The existing timer scan reads this alongside the execution deadline.
+            delegation.acp_close_deadline_unix_ms =
+                Some(worker_deadline(timestamp, 3).map_err(error)?);
+            candidate.delegations[index] = delegation;
+            Some(index)
+        } else {
+            None
+        };
+        self.commit_candidate(candidate, &[task_index], delegation_index.as_slice())
+    }
+
+    pub(crate) fn acp_worker_completion(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Option<&AcpWorkerCompletion> {
+        self.get(task_id)?
+            .sessions
+            .iter()
+            .find(|session| session.task_session_id == session_id)?
+            .worker
+            .as_ref()?
+            .acp_completion
+            .as_deref()
+    }
+
     /// Persist the task's handoff and its delegation result in the same commit.
     /// An interrupted write cannot leave a finished handoff on a running worker.
     pub(crate) fn update_handoff_and_report(
@@ -1178,8 +1246,8 @@ impl TaskStore {
         self.commit_delegation(index, delegation)
     }
 
-    /// GitTerm stopped the job at its time limit (TRU-212): the delegation
-    /// fails with `message` and remembers when the limit was reached.
+    /// Settle a time limit so delivery can proceed and the owner can stop
+    /// the worker. A staged ACP outcome takes precedence over the timeout.
     pub fn stop_delegation_at_time_limit(
         &mut self,
         delegation_id: &str,
@@ -1198,6 +1266,36 @@ impl TaskStore {
                     delegation.status.label()
                 ),
             ));
+        }
+        if let DelegationChild::TaskSession {
+            task_id,
+            task_session_id: Some(session_id),
+            ..
+        } = &delegation.child
+        {
+            if delegation.result.is_none()
+                && self
+                    .acp_worker_completion(task_id, session_id)
+                    .is_some_and(|completion| {
+                        completion.report.is_some() || completion.end.is_some()
+                    })
+            {
+                let mut candidate = self.document.as_ref().clone();
+                let (task_index, task) = candidate
+                    .tasks
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, task)| &task.task_id == task_id)
+                    .expect("staged ACP completion belongs to this task");
+                worker_recovery::resolve_worker(
+                    task,
+                    Some(session_id),
+                    Some(&mut candidate.delegations[index]),
+                    worker_recovery::WorkerResolution::Unverified(WorkerExitDisposition::TimedOut),
+                    timestamp,
+                );
+                return self.commit_candidate(candidate, &[task_index], &[index]);
+            }
         }
         delegation.status = status;
         delegation.record_worker_failure(timestamp);
@@ -1302,6 +1400,9 @@ impl TaskStore {
                 .map(|minutes| worker_deadline(start, minutes))
                 .transpose()
                 .map_err(|detail| TaskStoreError::new(OPERATION, &self.path, detail))?;
+        }
+        if session_slot.as_deref() != Some(task_session_id) {
+            delegation.acp_close_deadline_unix_ms = None;
         }
         *session_slot = Some(task_session_id.to_string());
         *conversation_slot = conversation;
@@ -1417,6 +1518,7 @@ impl TaskStore {
             *task_session_id = Some(session_id.clone());
             *conversation = session.conversation.clone();
             delegation.status = DelegationStatus::Running;
+            delegation.acp_close_deadline_unix_ms = None;
             delegation.time_limit_deadline_unix_ms = delegation
                 .options
                 .time_limit_minutes
@@ -1506,7 +1608,7 @@ impl TaskStore {
             task,
             Some(&receipt.session_id),
             delegation.map(|(_, record)| record),
-            Some(receipt.disposition),
+            worker_recovery::WorkerResolution::Drained(receipt.disposition),
             timestamp,
         );
         self.commit_candidate(candidate, &[task_index], delegation_row.as_slice())

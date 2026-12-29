@@ -134,6 +134,12 @@ pub enum HostEffect {
         task_id: String,
         session_id: String,
     },
+    AcpTurnEnded {
+        reply: TaskControlReply,
+        task_id: String,
+        session_id: String,
+        turn: crate::task_mcp::AcpWorkerTurn,
+    },
     RequestReview {
         reply: TaskControlReply,
         caller: Option<String>,
@@ -610,6 +616,14 @@ impl TaskHost {
         if request.event_type != "agent-turn-complete" {
             reply.send(Ok(json!({ "ignored": request.event_type })));
             return None;
+        }
+        if let Some(turn) = request.acp {
+            return Some(HostEffect::AcpTurnEnded {
+                reply,
+                task_id: request.task_id,
+                session_id: request.session_id,
+                turn,
+            });
         }
         // A worker that reported done goes idle at its prompt; that turn end
         // is not a request for input (S6).

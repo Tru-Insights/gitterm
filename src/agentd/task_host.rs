@@ -189,7 +189,7 @@ impl RecoverySchedule {
         }
         for (target, _) in &observed {
             if let Some(session) = target.session_id.as_deref() {
-                exec.forget_refused_guard_with_recorded_exit(&target.task_id, session);
+                exec.forget_drained_worker(&target.task_id, session);
             }
         }
         result.map(|()| drained)

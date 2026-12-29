@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sys
+import time
 
 def record(value):
     with open(os.environ['ACP_WORKER_TRACE'], 'a', encoding='utf-8') as trace:
@@ -16,7 +17,8 @@ def reply(ident, result):
     send(dict(id=ident, result=result))
 
 record(dict(pid=os.getpid(), args=sys.argv[1:], env={key: os.environ.get(key) for key in [
-    'GITTERM_V6_TASK_MCP_TOKEN', 'GITTERM_V6_BROWSER_MCP_TOKEN', 'GITTERM_V6_WORKER_NOTIFY_URL']}))
+    'GITTERM_V6_TASK_MCP_TOKEN', 'GITTERM_V6_BROWSER_MCP_TOKEN', 'GITTERM_V6_WORKER_NOTIFY_URL',
+    'GITTERM_V6_ACP_WORKER_AUTO_REPORT']}))
 prompt_id = None
 turn = 0
 behavior = os.environ.get('ACP_WORKER_FAIL', '')
@@ -74,6 +76,26 @@ for line in sys.stdin:
                 while True:
                     signal.pause()
     elif method == 'session/prompt':
+        if behavior == 'turn-error':
+            send(dict(id=ident, error=dict(code=-32603, message='synthetic turn error')))
+            continue
+        if behavior in ['refusal', 'cancelled']:
+            reply(ident, dict(stopReason=behavior))
+            continue
+        if behavior == 'long-tool':
+            update('tool_call', toolCallId='held-tool', title='Synthetic held tool',
+                   kind='execute', status='in_progress')
+            record(dict(tool_running=True))
+            for _ in range(500):
+                if os.path.exists(os.environ['ACP_WORKER_TOOL_RELEASE']):
+                    break
+                time.sleep(0.02)
+            else:
+                sys.exit(7)
+            update('tool_call_update', toolCallId='held-tool', status='completed')
+            update('agent_message_chunk', content=dict(type='text', text='Tool finished'))
+            reply(ident, dict(stopReason='end_turn'))
+            continue
         if behavior in ['reflect-updates', 'reflect-interactive']:
             update('agent_message_chunk', content=dict(type='text', text='message: ' + reflected))
             update('tool_call', toolCallId='reflected-tool', title='Synthetic tool', kind='execute',

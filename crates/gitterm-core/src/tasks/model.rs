@@ -423,6 +423,39 @@ pub struct WorkerSessionFacts {
     pub report: Option<WorkerReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<WorkerExitDisposition>,
+    /// ACP handoffs are staged separately from their publication and guard exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_completion: Option<Box<AcpWorkerCompletion>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AcpWorkerCompletion {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_prompt_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<WorkerReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<AcpWorkerTurnEnd>,
+}
+
+pub const ACP_WORKER_TURN_TEXT_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpWorkerTurnEnd {
+    pub status: crate::chat::types::TurnStatus,
+    pub last_message: String,
+}
+
+impl AcpWorkerTurnEnd {
+    pub fn truncate_text(&mut self) {
+        let truncate = |text: &mut String| {
+            text.truncate(text.floor_char_boundary(ACP_WORKER_TURN_TEXT_MAX_BYTES));
+        };
+        truncate(&mut self.last_message);
+        if let crate::chat::types::TurnStatus::Failed(message) = &mut self.status {
+            truncate(message);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1217,6 +1250,9 @@ pub struct Delegation {
     /// builds can still read the same task document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_limit_deadline_unix_ms: Option<i64>,
+    /// Deadline for the managed ACP session to close after its final turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_close_deadline_unix_ms: Option<i64>,
     /// A prior worker may still be running. Keep the launch fenced until
     /// recovery establishes its identity or the worker reports a finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1337,6 +1373,7 @@ impl Delegation {
             options: input.options,
             time_limit_reached_at: None,
             time_limit_deadline_unix_ms: None,
+            acp_close_deadline_unix_ms: None,
             extra: Default::default(),
             worker_recovery_required: false,
         }

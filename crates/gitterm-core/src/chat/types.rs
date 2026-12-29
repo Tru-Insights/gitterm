@@ -51,7 +51,7 @@ pub enum RuntimeRequestKind {
 }
 
 /// How a turn ended.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "message", rename_all = "snake_case")]
 pub enum TurnStatus {
     Completed,

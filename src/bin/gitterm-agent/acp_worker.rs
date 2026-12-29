@@ -1,11 +1,13 @@
 //! PTY adapter for process-scoped Antigravity task MCP sessions.
 use gitterm_core::{
-    chat::types::{HarnessCommand, HarnessEvent, RuntimeDecision},
+    chat::types::{HarnessCommand, HarnessEvent, RuntimeDecision, TurnStatus},
     harness::{
         acp::{run_worker_session_harness, AcpAgent, AcpMcpServer},
         acp_launch::{self, AcpSessionConfig},
     },
     task_commands::mcp_protocol::*,
+    task_mcp::{AcpWorkerAction, AcpWorkerTurn},
+    tasks::{AcpWorkerTurnEnd, ACP_WORKER_TURN_TEXT_MAX_BYTES},
 };
 use std::{
     error::Error,
@@ -13,9 +15,16 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{sleep_until, timeout_at, Instant},
+};
 
 type WorkerError = Box<dyn Error + Send + Sync>;
+
+const REPORT_PROMPT: &str = "Your turn ended without a final handoff. Use the GitTerm tasks MCP \
+    tool task_update_handoff now to report status done or blocked for this task, with a concise \
+    summary. Use the task and session IDs from the brief. Then end your turn.";
 
 #[derive(Default)]
 struct Options {
@@ -80,22 +89,51 @@ fn mcp_server(name: &str, url: String, token: &str) -> AcpMcpServer {
     }
 }
 
-async fn notify(url: &str, token: &str) -> Result<(), WorkerError> {
-    let request = hyper::Request::post(url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .body(hyper::Body::from(r#"{"type":"agent-turn-complete"}"#))?;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let response = hyper::Client::new().request(request).await?;
-        if !response.status().is_success() {
-            return Err("worker notify returned an unsuccessful status".into());
+async fn notify(
+    url: &str,
+    token: &str,
+    turn: Option<AcpWorkerTurn>,
+) -> Result<Option<AcpWorkerAction>, WorkerError> {
+    let mut payload = serde_json::json!({"type":"agent-turn-complete"});
+    if let Some(turn) = &turn {
+        payload["acp"] = serde_json::to_value(turn)?;
+    }
+    let payload = hyper::body::Bytes::from(payload.to_string());
+    let client = hyper::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut backoff = Duration::from_millis(200);
+    loop {
+        let request = hyper::Request::post(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(hyper::Body::from(payload.clone()))?;
+        let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let result: Result<Option<AcpWorkerAction>, WorkerError> =
+            timeout_at(attempt_deadline, async {
+                let response = client.request(request).await?;
+                if !response.status().is_success() {
+                    return Err("worker notify returned an unsuccessful status".into());
+                }
+                let body = hyper::body::to_bytes(response.into_body()).await?;
+                if turn.is_some() {
+                    #[derive(serde::Deserialize)]
+                    struct Reply {
+                        acp_action: AcpWorkerAction,
+                    }
+                    let reply: Reply = serde_json::from_slice(&body)?;
+                    Ok(Some(reply.acp_action))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err("worker notify timed out".into()));
+        if result.is_ok() || Instant::now() + backoff >= deadline {
+            return result;
         }
-        hyper::body::to_bytes(response.into_body()).await?;
-        Ok::<_, WorkerError>(())
-    })
-    .await
-    .map_err(|_| "worker notify timed out")??;
-    Ok(())
+        sleep_until(Instant::now() + backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(1));
+    }
 }
 
 // Register both Unix handlers before returning the future. The ACP child
@@ -126,22 +164,26 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
     let task_url = loopback_url(&required_env(TASK_MCP_URL_ENV)?, TASK_MCP_URL_ENV)?;
     let task_token = required_env(TASK_MCP_TOKEN_ENV)?;
     let mut servers = vec![mcp_server("gitterm_tasks", task_url, &task_token)];
-    if std::env::var_os(BROWSER_MCP_URL_ENV).is_some()
+    let browser_token = if std::env::var_os(BROWSER_MCP_URL_ENV).is_some()
         || std::env::var_os(BROWSER_MCP_TOKEN_ENV).is_some()
     {
         let url = loopback_url(&required_env(BROWSER_MCP_URL_ENV)?, BROWSER_MCP_URL_ENV)?;
-        servers.push(mcp_server(
-            "gitterm_browser",
-            url,
-            &required_env(BROWSER_MCP_TOKEN_ENV)?,
-        ));
-    }
+        let token = required_env(BROWSER_MCP_TOKEN_ENV)?;
+        servers.push(mcp_server("gitterm_browser", url, &token));
+        Some(token)
+    } else {
+        None
+    };
     let notify_url = std::env::var_os(WORKER_NOTIFY_URL_ENV)
         .map(|_| {
             required_env(WORKER_NOTIFY_URL_ENV)
                 .and_then(|url| loopback_url(&url, WORKER_NOTIFY_URL_ENV))
         })
         .transpose()?;
+    let mut auto_report = std::env::var(ACP_WORKER_AUTO_REPORT_ENV).as_deref() == Ok("1");
+    if auto_report && notify_url.is_none() {
+        return Err("ACP worker reporting requires its notify endpoint".into());
+    }
     let brief = options
         .brief_file
         .as_ref()
@@ -174,6 +216,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
             TASK_MCP_TOKEN_ENV,
             BROWSER_MCP_TOKEN_ENV,
             WORKER_NOTIFY_URL_ENV,
+            ACP_WORKER_AUTO_REPORT_ENV,
         ]
         .map(str::to_string)
         .to_vec(),
@@ -214,6 +257,9 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
     let mut stopping = false;
     let mut failed = false;
     let mut brief = brief;
+    let mut after_report_prompt = false;
+    let mut answer = String::new();
+    let mut last_message = String::new();
     let outcome: Result<(), WorkerError> = async {
         loop {
             if !stopping && eof && ready && pending == 0 {
@@ -225,7 +271,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                     drop(stop.take());
                     stopping = true;
                 }
-                line = input_rx.recv(), if ready && !eof && !stopping => {
+                line = input_rx.recv(), if ready && !eof && !stopping && (!auto_report || pending == 0) => {
                     match line {
                         Some(Ok(line)) if !line.trim().is_empty() => {
                             commands.send(HarnessCommand::SendUserMessage(line.into()))?;
@@ -247,8 +293,21 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                                 pending += 1;
                             }
                         }
-                        HarnessEvent::TextDelta(text) | HarnessEvent::ThinkingDelta(text) => print!("{text}"),
-                        HarnessEvent::ItemStarted { kind, .. } => println!("\n[tool: {kind:?}]"),
+                        HarnessEvent::TextDelta(text) => {
+                            if auto_report {
+                                let remaining = ACP_WORKER_TURN_TEXT_MAX_BYTES.saturating_sub(answer.len());
+                                answer.push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+                            }
+                            print!("{text}");
+                        }
+                        HarnessEvent::ThinkingDelta(text) => print!("{text}"),
+                        HarnessEvent::ItemStarted { kind, .. } => {
+                            let chunk = std::mem::take(&mut answer);
+                            if !chunk.trim().is_empty() {
+                                last_message = chunk;
+                            }
+                            println!("\n[tool: {kind:?}]");
+                        }
                         HarnessEvent::ItemInputDelta { partial_json, .. } => print!("{partial_json}"),
                         HarnessEvent::ItemCompleted { output, .. } => println!("{output}"),
                         HarnessEvent::RuntimeRequest { request_id, .. } if !stopping => {
@@ -260,16 +319,61 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                         HarnessEvent::TurnCompleted { status, .. } => {
                             pending = pending.saturating_sub(1);
                             println!("\n[turn complete: {status:?}]");
-                            print!("\n> ");
-                            if let Some(url) = notify_url.as_ref().filter(|_| !stopping) {
+                            if !auto_report {
+                                print!("\n> ");
+                            }
+                            // A failed ACP process can emit Error before its final
+                            // TurnCompleted. Still save that outcome after it stops.
+                            let notify_end = !stopping || (auto_report && failed && matches!(status, TurnStatus::Failed(_)));
+                            if let Some(url) = notify_url.as_ref().filter(|_| notify_end) {
+                                let chunk = std::mem::take(&mut answer);
+                                if !chunk.trim().is_empty() {
+                                    last_message = chunk;
+                                }
+                                let can_follow_up = !after_report_prompt && status == TurnStatus::Completed;
+                                let turn = auto_report.then(|| {
+                                    // The harness redacts each delta. Recheck the
+                                    // joined message for tokens split across deltas.
+                                    let mut last_message = last_message.replace(task_token.trim(), "<redacted>");
+                                    if let Some(token) = &browser_token {
+                                        last_message = last_message.replace(token.trim(), "<redacted>");
+                                    }
+                                    let mut end = AcpWorkerTurnEnd { status, last_message };
+                                    end.truncate_text();
+                                    AcpWorkerTurn { after_report_prompt, end }
+                                });
                                 tokio::select! {
-                                    _ = &mut signal => {
+                                    _ = &mut signal, if !stopping => {
                                         drop(stop.take());
                                         stopping = true;
                                     }
-                                    result = notify(url, &task_token) => {
-                                        if result.is_err() {
-                                            eprintln!("acp-worker: turn-complete notification failed");
+                                    result = notify(url, &task_token, turn) => {
+                                        match result {
+                                            Ok(Some(AcpWorkerAction::Report)) if can_follow_up => {
+                                                commands.send(HarnessCommand::SendUserMessage(REPORT_PROMPT.into()))?;
+                                                pending += 1;
+                                                after_report_prompt = true;
+                                            }
+                                            Ok(Some(AcpWorkerAction::Close)) => {
+                                                if !stopping {
+                                                    // A peer that exited mid-turn can have already dropped the command receiver.
+                                                    let _ = commands.send(HarnessCommand::Shutdown);
+                                                    stopping = true;
+                                                }
+                                            }
+                                            Ok(Some(AcpWorkerAction::KeepOpen)) => {
+                                                auto_report = false;
+                                                print!("\n> ");
+                                            }
+                                            Ok(None) => {}
+                                            Ok(Some(AcpWorkerAction::Report)) | Err(_) => {
+                                                eprintln!("acp-worker: turn-complete notification failed");
+                                                if auto_report && !stopping {
+                                                    let _ = commands.send(HarnessCommand::Shutdown);
+                                                    failed = true;
+                                                    stopping = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }

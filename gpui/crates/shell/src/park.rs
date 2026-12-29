@@ -117,12 +117,13 @@ impl Shell {
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .is_some()
         {
-            if let Some(state) = self
+            // Callers select a visible workspace or session themselves.
+            if !self
                 .workspaces
                 .iter()
-                .find(|w| w.workspace.id == id && w.parked.is_some())
+                .any(|w| w.workspace.id == id && w.on_bar())
             {
-                self.resume_live_workspace_id(state.workspace.id, true, window, cx);
+                self.resume_live_workspace_id(id, true, window, cx);
             }
             return;
         }
@@ -889,9 +890,6 @@ impl Shell {
             window,
             move |shell, sheet, outcome: &crate::park_sheet::Outcome, window, cx| {
                 use crate::park_sheet::Outcome;
-                if shell.owner.read(cx).workspace_save_pending {
-                    return;
-                }
                 if cx
                     .try_global::<crate::workspace_config::LiveWorkspaces>()
                     .is_some()
@@ -902,6 +900,9 @@ impl Shell {
                     | Outcome::ReadyGo(crate::park_sheet::ReadyHome::Parked(id)) = outcome
                 {
                     shell.resume_live_workspace_id(*id, false, window, cx);
+                    return;
+                }
+                if shell.owner.read(cx).workspace_save_pending {
                     return;
                 }
                 if matches!(outcome, Outcome::Done { .. }) {
@@ -1105,7 +1106,26 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.owner.read(cx).workspace_save_pending {
+            self.queue_workspace_open(
+                crate::WorkspaceOpenTarget::Saved(id),
+                move |shell, window, cx| shell.resume_live_workspace_id(id, reopen, window, cx),
+            );
+            return;
+        }
         let key = match self.owner.read(cx).saved_workspace_for_edit(id) {
+            Ok(saved)
+                if saved.active
+                    && self
+                        .workspaces
+                        .iter()
+                        .any(|w| w.workspace.id == id && w.on_bar()) =>
+            {
+                if self.wants_workspace_open_selection(self.replaying_workspace_open) {
+                    self.select_workspace_id(id, window, cx);
+                }
+                return;
+            }
             Ok(saved) => Key {
                 name: saved.name.clone(),
                 dir: saved.dir.clone(),
@@ -1269,6 +1289,597 @@ impl Shell {
 mod live_tests {
     use super::*;
     use gpui::AppContext as _;
+    use std::path::Path;
+
+    struct ReopenFixture {
+        shell: gpui::Entity<Shell>,
+        id: crate::WorkspaceId,
+        work: PathBuf,
+        conversation: String,
+        desktop: gitterm_core::desktop_store::DesktopStore,
+        _agent: crate::chat::agent_fixture::AgentFixture,
+        _root: tempfile::TempDir,
+    }
+
+    fn reopen_fixture(
+        cx: &mut gpui::TestAppContext,
+        with_tabs: bool,
+    ) -> (ReopenFixture, &mut gpui::VisualTestContext) {
+        use crate::workspace_config::{IcedCatalog, LiveWorkspaces};
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
+        let root = fixture.path();
+        let source = root.join("desktop");
+        let other = root.join("other");
+        let work = root.join("work");
+        for dir in [&source, &other, &work, &root.join("home")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        // Conversation claims are process-wide, so parallel tests must not share an id.
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let tabs = if with_tabs {
+            serde_json::json!([
+                crate::chat::resume::tab(&work, crate::sessions::fresh_target().session_uid, Some(conversation.clone())),
+                {"dir":work,"session_uid":crate::sessions::fresh_target().session_uid,
+                 "task_id":"fixture-task","task_session_id":"fixture-worker"}
+            ])
+        } else {
+            serde_json::json!([])
+        };
+        let chats = if with_tabs {
+            vec![conversation.as_str()]
+        } else {
+            vec![]
+        };
+        let other_tabs = if with_tabs {
+            serde_json::json!([
+                {"dir":other,"session_uid":"other-first"},
+                {"dir":other,"session_uid":"other-second"}
+            ])
+        } else {
+            serde_json::json!([])
+        };
+        std::fs::write(
+            source.join("workspaces.json"),
+            serde_json::json!({"active_workspace":1,"workspaces":[
+                {"name":"Other","abbrev":"O","color":"blue","workspace_uid":"other","dir":other,"tabs":other_tabs},
+                {"name":"Work","abbrev":"W","color":"green","workspace_uid":"work","dir":work,"tabs":tabs,"chats":chats}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let (agent, desktop) = crate::chat::agent_fixture::AgentFixture::desktop(root, &source);
+        let file = desktop.committed_workspaces().wait().unwrap();
+        let catalog = IcedCatalog::from_document(desktop.root(), file);
+        let id = catalog.active.unwrap();
+        let model = crate::WorkspaceStatus::from_iced(&catalog);
+        let mut store = crate::preview::tests::guarded_store(&root.join("preview"));
+        store.iced = Some(catalog);
+        let layout = store.guard.as_ref().unwrap().preview().layout();
+        cx.update(|cx| {
+            cx.set_global(LiveWorkspaces(desktop.clone()));
+            cx.set_global(crate::content::client::FixtureFolders(root.to_owned()));
+            cx.set_global(crate::safe_mode::SafeMode(true));
+            if with_tabs {
+                let services = gitterm_core::preview::service::ServiceContext::production(
+                    desktop.root(),
+                    "reopen-workspace-fixture",
+                )
+                .unwrap()
+                .for_gpui_live();
+                crate::chat::policy::install_live(services, cx).unwrap();
+            }
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+            let data = std::rc::Rc::new(crate::data::LocalData(owner.clone()));
+            Shell::with_owner(data, owner, &layout, true, window, cx).unwrap()
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+        (
+            ReopenFixture {
+                shell,
+                id,
+                work,
+                conversation,
+                desktop,
+                _agent: agent,
+                _root: fixture,
+            },
+            cx,
+        )
+    }
+
+    impl ReopenFixture {
+        fn settle(&self, cx: &mut gpui::VisualTestContext) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                cx.run_until_parked();
+                if !cx.read(|cx| {
+                    let shell = self.shell.read(cx);
+                    shell.owner.read(cx).workspace_save_pending
+                        || !shell.pending_workspace_opens.is_empty()
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "workspace save timed out");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        fn close(&self, cx: &mut gpui::VisualTestContext, intent: impl FnOnce(u64) -> Intent) {
+            self.shell.update_in(cx, |shell, window, cx| {
+                let target = shell.workspace(self.id).park_target(cx);
+                shell.park_intent(Some(&target), intent(target.uid), window, cx);
+            });
+        }
+
+        fn assert_bar_visibility(&self, cx: &mut gpui::VisualTestContext, opened: bool) {
+            let file = self.desktop.committed_workspaces().wait().unwrap();
+            let expected: Vec<_> = file
+                .workspaces
+                .iter()
+                .filter(|row| row.active)
+                .map(|row| row.name.as_str())
+                .collect();
+            self.shell.read_with(cx, |shell, cx| {
+                let bar = shell.chrome_workspaces(cx);
+                let names: Vec<_> = bar
+                    .iter()
+                    .filter(|row| !row.placement.parked)
+                    .map(|row| row.name.as_str())
+                    .collect();
+                assert_eq!(names, expected);
+                assert_eq!(shell.workspace(self.id).on_bar(), opened);
+            });
+        }
+
+        fn assert_bar(&self, cx: &mut gpui::VisualTestContext, opened: bool) {
+            self.assert_bar_visibility(cx, opened);
+            if opened {
+                self.shell.read_with(cx, |shell, cx| {
+                    assert_eq!(shell.active_workspace(cx), Some(self.id));
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn reopen_live_catalog_after_visibility_update_during_save(cx: &mut gpui::TestAppContext) {
+        use gitterm_core::remote::catalog::Mutation;
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (fixture, cx) = reopen_fixture(cx, true);
+        let ReopenFixture {
+            shell,
+            id,
+            work,
+            desktop,
+            ..
+        } = &fixture;
+        let id = *id;
+        fixture.close(cx, |uid| Intent::Park {
+            uid,
+            mode: Mode::Stop,
+            info: Info::new("", chrono::Utc::now().to_rfc3339()),
+        });
+        fixture.settle(cx);
+        fixture.assert_bar(cx, false);
+
+        // Drive the real watch handler with a committed live snapshot. Hold the
+        // save flag until the handler has observed the reopen to fix the delivery order.
+        let (send, updates) = tokio::sync::watch::channel(Ok(None));
+        cx.update(|_, cx| {
+            shell.read(cx).owner.clone().update(cx, |owner, cx| {
+                owner.begin_workspace_save();
+                owner.watch_local_catalog(desktop.root().to_owned(), updates, cx);
+            });
+        });
+        let operation = Mutation::OpenFolder {
+            directory: work.to_string_lossy().into_owned(),
+            name: None,
+            initial_tab: None,
+        };
+        let (order, (receipt, reopened)) = desktop
+            .catalog_action(operation.clone())
+            .wait_ordered()
+            .unwrap();
+        let reopened_revision = receipt.revision;
+        assert!(
+            reopened
+                .workspaces
+                .iter()
+                .find(|row| row.name == "Work")
+                .unwrap()
+                .active
+        );
+        let _ = send.send_replace(Ok(Some((order, std::sync::Arc::new(reopened)))));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            shell.read(cx).owner.clone().update(cx, |owner, cx| {
+                assert!(owner.iced_workspace(id).unwrap().active);
+                owner.finish_workspace_save(cx);
+            });
+        });
+        let (receipt, _) = desktop.catalog_action(operation).wait().unwrap();
+        assert_eq!(receipt.revision, reopened_revision);
+        cx.run_until_parked();
+        let restored_tabs = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |shell, _| {
+                let dock = shell.workspace(id);
+                assert!(dock.on_bar());
+                assert_eq!(dock.sessions.len(), 2);
+                dock.sessions
+                    .iter()
+                    .map(|tab| {
+                        let pane = &dock.panes[&crate::session_pane_id(tab.id)];
+                        (tab.id, pane.entity_id())
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let restored_by_watch = restored_tabs(cx);
+
+        // A stale dock can survive an earlier release that lost the activation.
+        // With the catalog already active, this retry must not need another delta.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.workspace_mut(id).parked = Some(Parked {
+                    info: Info::new("", String::new()),
+                    running: false,
+                    done: true,
+                });
+                shell.reopen_workspace(id, window, cx);
+            });
+        });
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+        // The second restoration through the save receipt keeps exactly the
+        // chat and worker panes restored by the watch.
+        assert_eq!(restored_tabs(cx), restored_by_watch);
+    }
+
+    #[gpui::test]
+    fn reopen_live_catalog_from_saved_lists_find_and_chat_link(cx: &mut gpui::TestAppContext) {
+        use crate::find_sidebar::{FindOutcome, ResumeMode};
+        use crate::h2_tests::{click, draw};
+        use gitterm_core::chats::{ChatBackend, ChatIndexEntry, ChatRef};
+        use gitterm_core::find::state::{Effect, Intent as FindIntent};
+
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (fixture, cx) = reopen_fixture(cx, true);
+        let shell = &fixture.shell;
+        let chat = ChatRef::local(&fixture.conversation);
+        let seed_find = |shell: &mut Shell| {
+            let mut state = shell.find_state.borrow_mut();
+            let effects = state.reduce(FindIntent::LoadIndex {
+                machine: None,
+                force: true,
+                now: Instant::now(),
+            });
+            let stamp = effects
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::LoadIndex(stamp) => Some(stamp),
+                    _ => None,
+                })
+                .unwrap();
+            state.reduce(FindIntent::IndexFinished {
+                stamp,
+                result: Ok(vec![ChatIndexEntry {
+                    id: chat.id.clone(),
+                    backend: ChatBackend::Claude,
+                    path: fixture.work.join("fixture.jsonl"),
+                    cwd: fixture.work.clone(),
+                    repo_root: None,
+                    is_worktree: false,
+                    branch: None,
+                    title: "Fixture chat".into(),
+                    latest: None,
+                    mtime: UNIX_EPOCH,
+                    size: 0,
+                    dead_cwd: false,
+                    facts: None,
+                    root_id: None,
+                }]),
+                now: Instant::now(),
+            });
+        };
+        let park = |uid| Intent::Park {
+            uid,
+            mode: Mode::Stop,
+            info: Info::new("", chrono::Utc::now().to_rfc3339()),
+        };
+
+        // Click Reopen repeatedly in the same update as Close, before its
+        // receipt can apply. The catalog row and both tab identities survive.
+        shell.update_in(cx, |shell, window, cx| {
+            let target = shell.workspace(fixture.id).park_target(cx);
+            shell.park_intent(Some(&target), Intent::Close(target.uid), window, cx);
+            assert!(shell.owner.read(cx).workspace_save_pending);
+            shell.resume_live_workspace_id(fixture.id, true, window, cx);
+            shell
+                .resume_indexed_chat(&chat, None, ResumeMode::Chat, None, window, cx)
+                .unwrap();
+            shell.resume_live_workspace_id(fixture.id, true, window, cx);
+            assert_eq!(shell.pending_workspace_opens.len(), 1);
+        });
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+        let file = fixture.desktop.committed_workspaces().wait().unwrap();
+        let row = file
+            .workspaces
+            .iter()
+            .find(|row| row.name == "Work")
+            .unwrap();
+        assert_eq!(row.tabs.len(), 2);
+        assert_eq!(
+            row.tabs[0].chat_session_id.as_deref(),
+            Some(chat.id.as_str())
+        );
+        assert_eq!(
+            row.tabs[1].task_session_id.as_deref(),
+            Some("fixture-worker")
+        );
+
+        fixture.close(cx, Intent::Close);
+        fixture.settle(cx);
+        fixture.assert_bar(cx, false);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.open_recent_work_sheet(window, cx)
+        });
+        draw(cx);
+        click(cx, "workspace-sheet-show-done");
+        click(cx, "workspace-sheet-existing-1");
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+
+        fixture.close(cx, park);
+        fixture.settle(cx);
+        fixture.assert_bar(cx, false);
+        shell.update_in(cx, |shell, window, cx| shell.open_parked_list(window, cx));
+        draw(cx);
+        click(cx, "parked-resume-0");
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+
+        fixture.close(cx, park);
+        fixture.settle(cx);
+        shell.update_in(cx, |shell, window, cx| {
+            seed_find(shell);
+            let owner = shell.find_owner(cx);
+            shell.find_outcome(
+                &owner,
+                &FindOutcome::Resume {
+                    id: chat.clone(),
+                    mode: ResumeMode::Chat,
+                },
+                window,
+                cx,
+            );
+        });
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+
+        fixture.close(cx, Intent::Close);
+        fixture.settle(cx);
+        shell.update_in(cx, |shell, window, cx| {
+            seed_find(shell);
+            shell.work_outcome(
+                &crate::work_sidebar::WorkSidebarOutcome::GoToChatOwner {
+                    chat: chat.id.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+        shell.read_with(cx, |shell, cx| {
+            let workspace = shell.workspace(fixture.id);
+            let session = workspace
+                .sessions
+                .iter()
+                .find(|session| Some(session.id) == workspace.active_session)
+                .unwrap();
+            assert_eq!(shell.find_conversation(workspace, session, cx), Some(chat));
+        });
+
+        shell.update_in(cx, |shell, window, cx| {
+            shell.resume_live_workspace(
+                Key {
+                    name: "Missing Workspace".into(),
+                    dir: fixture.work.join("missing").to_string_lossy().into_owned(),
+                },
+                true,
+                window,
+                cx,
+            );
+        });
+        fixture.settle(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("preview-notice").is_some());
+        shell.read_with(cx, |shell, cx| {
+            assert!(
+                shell
+                    .owner
+                    .read(cx)
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("Workspace is no longer in the saved catalog")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn queued_reopen_keeps_later_workspace_and_tab_picks(cx: &mut gpui::TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (fixture, cx) = reopen_fixture(cx, true);
+        let (other, second_tab) = fixture.shell.read_with(cx, |shell, _| {
+            let other = &shell.workspaces[0];
+            (other.workspace.id, other.sessions[1].id)
+        });
+        for tab in [None, Some(second_tab)] {
+            fixture.close(cx, Intent::Close);
+            fixture.settle(cx);
+            fixture.assert_bar(cx, false);
+            fixture.shell.update_in(cx, |shell, window, cx| {
+                shell
+                    .owner
+                    .update(cx, |owner, _| owner.begin_workspace_save());
+                shell.resume_live_workspace_id(fixture.id, true, window, cx);
+                assert_eq!(shell.pending_workspace_opens.len(), 1);
+                if let Some(tab) = tab {
+                    shell.pick_session_id(tab, window, cx);
+                } else {
+                    shell.pick_workspace_id(other, window, cx);
+                }
+                shell
+                    .owner
+                    .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+            });
+            fixture.settle(cx);
+            fixture.assert_bar_visibility(cx, true);
+            fixture.shell.read_with(cx, |shell, cx| {
+                assert_eq!(shell.active_workspace(cx), Some(other));
+                if let Some(tab) = tab {
+                    assert_eq!(shell.workspace(other).active_session, Some(tab));
+                }
+                assert_eq!(shell.owner.read(cx).error, None);
+            });
+            let file = fixture.desktop.committed_workspaces().wait().unwrap();
+            let selected = file
+                .workspaces
+                .iter()
+                .filter(|row| row.active)
+                .nth(file.active_workspace)
+                .unwrap();
+            assert_eq!(selected.workspace_uid.as_deref(), Some("other"));
+            if tab.is_some() {
+                assert_eq!(selected.active_tab, Some(1));
+            }
+        }
+
+        fixture.shell.update_in(cx, |shell, window, cx| {
+            shell.pick_workspace_id(fixture.id, window, cx);
+            let dock = shell.workspace(fixture.id);
+            let tab = dock.sessions[1].id;
+            let target = dock.park_target(cx);
+            shell.park_intent(Some(&target), Intent::Close(target.uid), window, cx);
+            shell.resume_live_workspace_id(fixture.id, true, window, cx);
+            shell.pick_session_id(tab, window, cx);
+        });
+        fixture.settle(cx);
+        fixture.assert_bar(cx, true);
+        fixture.shell.read_with(cx, |shell, _| {
+            let dock = shell.workspace(fixture.id);
+            assert_eq!(dock.active_session, Some(dock.sessions[1].id));
+        });
+    }
+
+    #[gpui::test]
+    fn live_folder_picker_uses_current_workspace_and_allows_shared_homes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::workspace_sheet::FolderPickerPurpose::{NewWorkspace, OpenFolder};
+
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (fixture, cx) = reopen_fixture(cx, true);
+        let pick = |cx: &mut gpui::VisualTestContext, purpose, dir: PathBuf| {
+            fixture.shell.update_in(cx, |shell, window, cx| {
+                shell.finish_local_folder_pick(Ok(Some(dir)), None, purpose, window, cx);
+            });
+            fixture.settle(cx);
+            fixture.shell.read_with(cx, |shell, cx| {
+                assert!(
+                    shell.owner.read(cx).error.is_none(),
+                    "{:?}",
+                    shell.owner.read(cx).error
+                );
+            });
+        };
+        let saved = || fixture.desktop.committed_workspaces().wait().unwrap();
+        let shared = |file: &gitterm_core::workspace_config::WorkspacesFile| {
+            file.workspaces
+                .iter()
+                .filter(|row| row.active && Path::new(&row.dir) == fixture.work)
+                .count()
+        };
+        let work_index = |file: &gitterm_core::workspace_config::WorkspacesFile| {
+            file.workspaces
+                .iter()
+                .position(|row| row.workspace_uid.as_deref() == Some("work"))
+                .unwrap()
+        };
+
+        pick(cx, NewWorkspace, fixture.work.clone());
+        let before = saved();
+        assert_eq!(shared(&before), 2);
+        let new = before.workspaces[before.active_workspace]
+            .workspace_uid
+            .clone();
+        assert_ne!(new.as_deref(), Some("work"));
+        assert_eq!(before.workspaces[before.active_workspace].tabs.len(), 1);
+
+        fixture.shell.update_in(cx, |shell, window, cx| {
+            shell.pick_workspace_id(fixture.id, window, cx);
+        });
+        pick(cx, OpenFolder, fixture.work.clone());
+        let opened = saved();
+        assert_eq!(shared(&opened), 2);
+        assert_eq!(opened.active_workspace, work_index(&opened));
+        let work = &opened.workspaces[work_index(&opened)];
+        assert_eq!(&work.tabs[..2], before.workspaces[work_index(&before)].tabs);
+        assert_eq!(work.tabs.len(), 3);
+        assert_eq!(Path::new(&work.tabs[2].dir), fixture.work);
+        assert_eq!(work.active_tab, Some(2));
+
+        let other_dir = PathBuf::from(&opened.workspaces[0].dir);
+        pick(cx, OpenFolder, other_dir.clone());
+        let opened_other = saved();
+        assert_eq!(opened_other.workspaces[0], opened.workspaces[0]);
+        let work = &opened_other.workspaces[work_index(&opened_other)];
+        assert_eq!(opened_other.active_workspace, work_index(&opened_other));
+        assert_eq!(work.tabs.len(), 4);
+        assert_eq!(Path::new(&work.tabs[3].dir), other_dir);
+        assert_eq!(work.active_tab, Some(3));
+
+        pick(cx, NewWorkspace, fixture.work.clone());
+        let created = saved();
+        assert_eq!(shared(&created), 3);
+        assert_eq!(
+            &created.workspaces[..opened_other.workspaces.len()],
+            opened_other.workspaces
+        );
+        let selected = &created.workspaces[created.active_workspace];
+        assert_eq!(Path::new(&selected.dir), fixture.work);
+        assert_eq!(selected.tabs.len(), 1);
+        assert_ne!(selected.workspace_uid, new);
+        let selected_uid = selected.workspace_uid.as_deref().unwrap();
+
+        // The last two workspaces share their name and home. Keep the selected
+        // identity when an unrelated queued reopen finishes in the background.
+        let selected_id = fixture
+            .shell
+            .read_with(cx, |shell, cx| shell.active_workspace(cx).unwrap());
+        fixture.shell.update_in(cx, |shell, window, cx| {
+            let target = shell.workspace(fixture.id).park_target(cx);
+            shell.park_intent(Some(&target), Intent::Close(target.uid), window, cx);
+            shell.resume_live_workspace_id(fixture.id, true, window, cx);
+            shell.pick_workspace_id(selected_id, window, cx);
+        });
+        fixture.settle(cx);
+        fixture.assert_bar_visibility(cx, true);
+        let reopened = saved();
+        assert_eq!(
+            reopened.workspaces[reopened.active_workspace]
+                .workspace_uid
+                .as_deref(),
+            Some(selected_uid)
+        );
+    }
 
     #[gpui::test]
     fn live_stop_and_keep_running_apply_only_after_save(cx: &mut gpui::TestAppContext) {

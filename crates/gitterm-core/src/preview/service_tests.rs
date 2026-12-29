@@ -95,6 +95,7 @@ fn every_task_mcp_operation_is_classified_reads_allowed_writes_denied() {
                 task_id: "t".into(),
                 session_id: "s".into(),
                 event_type: "agent-turn-complete".into(),
+                acp: None,
             }),
             "notify",
             Access::Write,

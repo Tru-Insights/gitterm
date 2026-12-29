@@ -188,6 +188,20 @@ struct PendingPick {
     session: Option<SessionId>,
 }
 
+#[derive(PartialEq, Eq)]
+enum WorkspaceOpenTarget {
+    Saved(WorkspaceId),
+    ChatFolder(std::path::PathBuf),
+}
+
+type OpenWorkspace = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
+
+struct PendingWorkspaceOpen {
+    target: WorkspaceOpenTarget,
+    pick: u64,
+    open: OpenWorkspace,
+}
+
 struct WorkspaceDock {
     runtime_uid: u64,
     parked: Option<park::Parked>,
@@ -331,6 +345,10 @@ pub struct Shell {
     browser: browser::State,
     /// The last workspace or tab the user picked while a workspace save ran.
     pending_pick: Option<PendingPick>,
+    pending_workspace_opens: std::collections::VecDeque<PendingWorkspaceOpen>,
+    /// The same selection order covers queued opens and explicit bar or tab picks.
+    workspace_pick: u64,
+    replaying_workspace_open: Option<u64>,
     work_sidebars: HashMap<WorkspaceId, Entity<work_sidebar::WorkSidebar>>,
     visible_work_sidebar: Option<WorkspaceId>,
     work_subscriptions: HashMap<WorkspaceId, Subscription>,
@@ -618,6 +636,16 @@ impl Shell {
             window,
             |shell, _, _: &owner::WorkspaceSaveFinished, window, cx| {
                 shell.flush_mirror_chat_saves(window, cx);
+                if !shell.pending_workspace_opens.is_empty() {
+                    shell.apply_pending_pick(window, cx);
+                }
+                while !shell.owner.read(cx).workspace_save_pending
+                    && let Some(pending) = shell.pending_workspace_opens.pop_front()
+                {
+                    shell.replaying_workspace_open = Some(pending.pick);
+                    (pending.open)(shell, window, cx);
+                    shell.replaying_workspace_open = None;
+                }
             },
         ));
         subscriptions.push(cx.subscribe(
@@ -734,22 +762,25 @@ impl Shell {
                         changed = true;
                         continue;
                     }
-                    if shell.owner.read(cx).workspace_save_pending || state.on_bar() == saved.active
-                    {
+                    if state.on_bar() == saved.active {
                         continue;
                     }
-                    state.parked = if saved.active {
-                        None
+                    if saved.active {
+                        if let Err(error) = shell.show_reopened_workspace(*id, window, cx) {
+                            shell.bar_error(format!("Open workspace: {error:#}"), cx);
+                            continue;
+                        }
+                        shell.restore_live_workspace_sessions(*id, window, cx);
                     } else {
                         let (note, at) = saved.parked.as_ref().map_or(("", ""), |parked| {
                             (parked.note.as_str(), parked.parked_at.as_str())
                         });
-                        Some(park::Parked {
+                        state.parked = Some(park::Parked {
                             info: gitterm_core::park::Info::new(note, at.to_owned()),
                             running: saved.extra.contains_key("running_park_id"),
                             done: saved.done_at.is_some(),
-                        })
-                    };
+                        });
+                    }
                     changed = true;
                 }
                 if changed {
@@ -1073,6 +1104,9 @@ impl Shell {
             bar_menu: None,
             browser: browser::State::new(cx),
             pending_pick: None,
+            pending_workspace_opens: Default::default(),
+            workspace_pick: 0,
+            replaying_workspace_open: None,
             work_sidebars: HashMap::new(),
             visible_work_sidebar: None,
             work_subscriptions: HashMap::new(),
@@ -6561,6 +6595,33 @@ impl Shell {
         }
         self.select_session_id(id, window, cx);
     }
+    fn queue_workspace_open(
+        &mut self,
+        target: WorkspaceOpenTarget,
+        open: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) {
+        self.workspace_pick += 1;
+        self.pending_pick = None;
+        let pending = PendingWorkspaceOpen {
+            target,
+            pick: self.workspace_pick,
+            open: Box::new(open),
+        };
+        if let Some(prior) = self
+            .pending_workspace_opens
+            .iter_mut()
+            .find(|prior| prior.target == pending.target)
+        {
+            *prior = pending;
+        } else {
+            self.pending_workspace_opens.push_back(pending);
+        }
+    }
+
+    fn wants_workspace_open_selection(&self, pick: Option<u64>) -> bool {
+        pick.is_none_or(|pick| pick == self.workspace_pick)
+    }
+
     /// Selection waits for a workspace save. True when one is running and the
     /// pick was kept for `apply_pending_pick`; the last pick wins.
     pub(crate) fn keep_pick(
@@ -6569,6 +6630,7 @@ impl Shell {
         session: Option<SessionId>,
         cx: &App,
     ) -> bool {
+        self.workspace_pick += 1;
         let pending = self.owner.read(cx).workspace_save_pending;
         if pending {
             self.pending_pick = Some(PendingPick { workspace, session });
@@ -6586,11 +6648,20 @@ impl Shell {
         if self.shell_modal(window, cx).is_some() || self.open_sheet().is_some() {
             return;
         }
-        if !self
+        let Some(workspace) = self
             .workspaces
             .iter()
-            .any(|w| w.workspace.id == pick.workspace)
+            .find(|w| w.workspace.id == pick.workspace)
+        else {
+            return;
+        };
+        if !workspace.on_bar()
+            && self
+                .pending_workspace_opens
+                .iter()
+                .any(|open| open.target == WorkspaceOpenTarget::Saved(pick.workspace))
         {
+            self.pending_pick = Some(pick);
             return;
         }
         if self.active_workspace(cx) != Some(pick.workspace) || pick.session.is_none() {

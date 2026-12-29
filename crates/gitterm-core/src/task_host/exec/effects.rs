@@ -177,6 +177,12 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     reply.send(self.turn_ended(task_id, session_id, label));
                 }
             }
+            HostEffect::AcpTurnEnded {
+                reply,
+                task_id,
+                session_id,
+                turn,
+            } => reply.send(self.acp_worker_turn_ended(&task_id, &session_id, turn)),
             HostEffect::MergePlanSet {
                 reply,
                 caller,
@@ -356,6 +362,51 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             HandoffStatus::Blocked => Some(crate::tasks::WorkerReportStatus::Blocked),
             HandoffStatus::Progress => None,
         };
+        if let (Some(report), Some(session), Some(delegation)) = (
+            worker_report,
+            hosted_session.as_deref(),
+            hosted_session
+                .as_ref()
+                .and_then(|session| self.workers.launched.get(session))
+                .filter(|worker| worker.managed_acp)
+                .and_then(|worker| worker.guarding_delegation.clone()),
+        ) {
+            let store = self.writable_store()?;
+            let row = store
+                .delegation(&delegation)
+                .ok_or("ACP delegation disappeared")?;
+            if !row.status.is_active() || row.result.is_some() {
+                return Err("The ACP delegation is already settled".into());
+            }
+            let mut completion = store
+                .acp_worker_completion(&task_id, session)
+                .cloned()
+                .unwrap_or_default();
+            if completion.report.is_some() || completion.end.is_some() {
+                return Err("This ACP worker already submitted its final handoff".into());
+            }
+            let mut handoff = handoff;
+            handoff.updated_by_session_id = Some(session.to_owned());
+            completion.report = Some(WorkerReport {
+                status: report,
+                handoff,
+            });
+            store
+                .save_acp_worker_completion(&task_id, session, completion, None, &timestamp)
+                .map_err(|error| error.to_string())?;
+            let task = store
+                .get(&task_id)
+                .cloned()
+                .ok_or("ACP worker task disappeared")?;
+            let mut value = self.task_value(&task)?;
+            value["handoff_status"] = json!(status.label());
+            value["delegation_id"] = json!(delegation);
+            value["delegation_status"] = json!("running");
+            value["detail"] = json!(
+                "Handoff saved. GitTerm will deliver it when this turn ends and the worker closes."
+            );
+            return Ok(value);
+        }
         let store = self.writable_store()?;
         let report_to = match (guarded, worker_report, hosted_session.as_deref()) {
             (true, Some(report), Some(session)) => crate::delegations::record_agent_worker_report(
@@ -426,6 +477,79 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             );
         }
         Ok(value)
+    }
+
+    fn acp_worker_turn_ended(
+        &mut self,
+        task: &str,
+        session: &str,
+        turn: AcpWorkerTurn,
+    ) -> Result<Value, String> {
+        let worker = self
+            .workers
+            .launched
+            .get(session)
+            .filter(|worker| worker.task_id == task && !worker.exited)
+            .ok_or("ACP notify does not name an open managed worker session")?;
+        if worker.acp_keep_open {
+            return Ok(json!({"acp_action": AcpWorkerAction::KeepOpen}));
+        }
+        if !worker.managed_acp {
+            return Err("ACP notify does not name an open managed worker session".into());
+        }
+        let delegation = worker
+            .guarding_delegation
+            .clone()
+            .ok_or("ACP delegation missing")?;
+        let store = self.writable_store()?;
+        let row = store
+            .delegation(&delegation)
+            .ok_or("ACP delegation disappeared")?;
+        if row.status == DelegationStatus::Cancelled {
+            // Stop tracking hands the terminal back to the user.
+            self.workers.terminal_turn_ended(task, session);
+            self.apply_worker_session_signal(task, None)?;
+            let worker = self.workers.launched.get_mut(session).unwrap();
+            worker.managed_acp = false;
+            worker.acp_keep_open = true;
+            return Ok(json!({"acp_action": AcpWorkerAction::KeepOpen}));
+        }
+        if !row.status.is_active() || row.result.is_some() {
+            return Ok(json!({"acp_action": AcpWorkerAction::Close}));
+        }
+        let completion = store.acp_worker_completion(task, session);
+        // A lost response must replay the initial turn's action even if
+        // the worker submitted a handoff in the meantime.
+        if !turn.after_report_prompt
+            && completion.is_some_and(|completion| completion.report_prompt_requested)
+        {
+            return Ok(json!({"acp_action": AcpWorkerAction::Report}));
+        }
+        if completion.is_some_and(|completion| completion.end.is_some()) {
+            return Ok(json!({"acp_action": AcpWorkerAction::Close}));
+        }
+        let mut completion = completion.cloned().unwrap_or_default();
+        let action = if completion.report.is_none()
+            && turn.end.status == crate::chat::types::TurnStatus::Completed
+            && !turn.after_report_prompt
+        {
+            completion.report_prompt_requested = true;
+            AcpWorkerAction::Report
+        } else {
+            completion.end = Some(turn.end);
+            AcpWorkerAction::Close
+        };
+        let close_delegation = completion.end.is_some().then_some(delegation.as_str());
+        store
+            .save_acp_worker_completion(
+                task,
+                session,
+                completion,
+                close_delegation,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"acp_action": action}))
     }
 
     pub(super) fn begin_create(

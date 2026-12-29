@@ -4046,11 +4046,18 @@ impl crate::Shell {
                 return;
             }
         }
-        if let Some((workspace, session)) = target {
+        if let Some((workspace, session)) = target.filter(|(workspace, _)| {
+            id.remote_id.is_some()
+                || !self.live_chat_enabled(cx)
+                || (!self.owner.read(cx).workspace_save_pending
+                    && self.workspace(*workspace).on_bar())
+        }) {
             self.find_state
                 .borrow_mut()
                 .reduce(Intent::ClosePreview(owner.into()));
-            self.reopen_workspace(workspace, window, cx);
+            if !self.workspace(workspace).on_bar() {
+                self.reopen_workspace(workspace, window, cx);
+            }
             self.select_workspace_id(workspace, window, cx);
             self.close_file_viewer(workspace, window, cx);
             self.select_session_id(session, window, cx);

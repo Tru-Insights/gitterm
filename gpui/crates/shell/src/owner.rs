@@ -61,6 +61,7 @@ pub struct WorkspaceOwner {
     /// which every catalog publication replaces.
     host_notices: std::collections::BTreeMap<String, HostNotice>,
     pub(crate) workspace_save_pending: bool,
+    pending_catalog_visibility: std::collections::HashSet<crate::WorkspaceId>,
     pub(crate) workspace_save_generation: Arc<AtomicU64>,
     pub(crate) chat_shutdown: Arc<crate::chat::RuntimeShutdown>,
     _chat_quit: Subscription,
@@ -233,7 +234,9 @@ impl WorkspaceOwner {
                                                 .map(|_| id)
                                         })
                                         .collect::<Vec<_>>();
-                                    if !changed.is_empty() {
+                                    if owner.workspace_save_pending {
+                                        owner.pending_catalog_visibility.extend(changed);
+                                    } else if !changed.is_empty() {
                                         cx.emit(LocalCatalogVisibilityChanged(changed));
                                     }
                                 }
@@ -454,6 +457,7 @@ impl WorkspaceOwner {
             workspace_recovery_notice: None,
             host_notices: Default::default(),
             workspace_save_pending: false,
+            pending_catalog_visibility: Default::default(),
             workspace_save_generation: Arc::default(),
             chats: Default::default(),
             mounted_callers: Default::default(),
@@ -708,6 +712,11 @@ impl WorkspaceOwner {
     /// user made while the save was running.
     pub(crate) fn finish_workspace_save(&mut self, cx: &mut Context<Self>) {
         self.workspace_save_pending = false;
+        if !self.pending_catalog_visibility.is_empty() {
+            cx.emit(LocalCatalogVisibilityChanged(
+                self.pending_catalog_visibility.drain().collect(),
+            ));
+        }
         cx.emit(WorkspaceSaveFinished);
         cx.notify();
     }
@@ -2664,10 +2673,24 @@ impl WorkspaceOwner {
         &mut self,
         saved: LiveWorkspaceSaved,
         new_workspace: bool,
-        _session_uid: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
         self.publish_workspace_inner(saved, false, new_workspace, None, cx)
+    }
+
+    pub(crate) fn superseding_open_workspace(
+        &self,
+        saved: &LiveWorkspaceSaved,
+    ) -> Option<crate::WorkspaceId> {
+        if saved
+            .order
+            .is_some_and(|order| order < self.full_publication_order)
+        {
+            self.iced_catalog()?
+                .confirmed_open_workspace(&saved.workspace)
+        } else {
+            None
+        }
     }
 
     fn publish_workspace_inner(

@@ -571,6 +571,7 @@ mod attention_count_tests {
                 options: Default::default(),
                 time_limit_reached_at: None,
                 time_limit_deadline_unix_ms: None,
+                acp_close_deadline_unix_ms: None,
                 extra: Default::default(),
                 worker_recovery_required: false,
             }
