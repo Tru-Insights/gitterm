@@ -51,6 +51,8 @@ pub(super) struct Launched {
     pub identity_persisted: bool,
     pub guarded: bool,
     pub guarding_delegation: Option<String>,
+    pub managed_acp: bool,
+    pub acp_keep_open: bool,
     pub reported_final: bool,
     pub watchdog_reported: bool,
     pub prompt: PromptWatch,

@@ -537,10 +537,10 @@ impl TaskStore {
                     changed_delegations.push(index);
                     &mut candidate.delegations[index]
                 });
-            let resolution = match (boot_stamp, evidence) {
-                (Some(stamp), _) => WorkerResolution::Boot(stamp),
+            let (resolution, stamp) = match (boot_stamp, evidence) {
+                (Some(stamp), _) => (WorkerResolution::Boot, stamp),
                 (None, WorkerRecoveryEvidence::Drained(disposition)) => {
-                    WorkerResolution::Observed(Some(*disposition), timestamp)
+                    (WorkerResolution::Drained(*disposition), timestamp)
                 }
                 (None, WorkerRecoveryEvidence::Fenced(reason)) => {
                     let fence = target.fence(reason.clone());
@@ -558,13 +558,50 @@ impl TaskStore {
                             delegation.worker_recovery_required = true;
                             delegation.updated_at = timestamp.to_string();
                         }
+                        // A live worker still ends its own turn.
+                        if *reason != WorkerRecoveryReason::LiveWorker
+                            && delegation.result.is_none()
+                            && delegation.status.is_active()
+                            && target.session_id.as_deref().is_some_and(|id| {
+                                task.sessions.iter().any(|session| {
+                                    session.task_session_id == id
+                                        && session
+                                            .worker
+                                            .as_ref()
+                                            .and_then(|worker| worker.acp_completion.as_ref())
+                                            .is_some_and(|completion| {
+                                                completion.report.is_some()
+                                                    && completion.end.is_none()
+                                            })
+                                })
+                            })
+                        {
+                            let disposition = if startup {
+                                WorkerExitDisposition::Interrupted
+                            } else {
+                                WorkerExitDisposition::GuardFailed
+                            };
+                            resolve_worker(
+                                task,
+                                target.session_id.as_deref(),
+                                Some(delegation),
+                                WorkerResolution::Unverified(disposition),
+                                timestamp,
+                            );
+                        }
                     }
                     continue;
                 }
             };
             task.worker_recovery_fences
                 .retain(|fence| !same_fence(fence, target));
-            apply_worker_resolution(task, target.session_id.as_deref(), delegation, resolution);
+            resolve_worker(
+                task,
+                target.session_id.as_deref(),
+                delegation,
+                resolution,
+                stamp,
+            );
         }
 
         if migrate {
@@ -678,37 +715,58 @@ fn handoff_report(task: &TaskRecord, session_id: Option<&str>) -> Option<WorkerR
         })
 }
 
+fn acp_session_end_note(
+    disposition: Option<WorkerExitDisposition>,
+    end: Option<&AcpWorkerTurnEnd>,
+) -> Option<&'static str> {
+    use crate::chat::types::TurnStatus;
+
+    match (disposition, end.map(|end| &end.status)) {
+        (Some(WorkerExitDisposition::TimedOut), Some(_)) => {
+            Some("The worker session reached its three-minute finishing deadline.")
+        }
+        (Some(WorkerExitDisposition::TimedOut), None) => {
+            Some("The worker session reached its time limit.")
+        }
+        (_, Some(TurnStatus::Failed(_))) => Some("The Antigravity turn ended with an error."),
+        (_, Some(TurnStatus::Interrupted)) => Some("The Antigravity turn was cancelled."),
+        (Some(WorkerExitDisposition::Interrupted), _) => {
+            Some("The agent restarted before the worker session closed.")
+        }
+        (Some(WorkerExitDisposition::Exited), Some(TurnStatus::Completed)) => None,
+        (Some(WorkerExitDisposition::Exited), _) => {
+            Some("The Antigravity adapter exited before confirming the turn ended.")
+        }
+        (Some(WorkerExitDisposition::Stopped), _) => Some("The worker session was stopped."),
+        _ => Some("The worker session ended after a process or guard failure."),
+    }
+}
+
+pub(super) enum WorkerResolution {
+    Drained(WorkerExitDisposition),
+    Unverified(WorkerExitDisposition),
+    /// The computer restarted since the worker ended. Nothing is delivered.
+    Boot,
+    OwnerAttested,
+}
+
 pub(super) fn resolve_worker(
     task: &mut TaskRecord,
     session_id: Option<&str>,
     delegation: Option<&mut Delegation>,
-    disposition: Option<WorkerExitDisposition>,
+    resolution: WorkerResolution,
     timestamp: &str,
 ) {
-    apply_worker_resolution(
-        task,
-        session_id,
-        delegation,
-        WorkerResolution::Observed(disposition, timestamp),
-    );
-}
+    use crate::chat::types::TurnStatus;
 
-enum WorkerResolution<'a> {
-    Observed(Option<WorkerExitDisposition>, &'a str),
-    Boot(&'a str),
-}
-
-fn apply_worker_resolution(
-    task: &mut TaskRecord,
-    session_id: Option<&str>,
-    delegation: Option<&mut Delegation>,
-    resolution: WorkerResolution<'_>,
-) {
-    let (disposition, timestamp, boot_release) = match resolution {
-        WorkerResolution::Observed(disposition, timestamp) => (disposition, timestamp, false),
-        WorkerResolution::Boot(timestamp) => {
-            (Some(WorkerExitDisposition::Interrupted), timestamp, true)
+    let unverified = matches!(resolution, WorkerResolution::Unverified(_));
+    let boot_release = matches!(resolution, WorkerResolution::Boot);
+    let disposition = match resolution {
+        WorkerResolution::Drained(disposition) | WorkerResolution::Unverified(disposition) => {
+            Some(disposition)
         }
+        WorkerResolution::Boot => Some(WorkerExitDisposition::Interrupted),
+        WorkerResolution::OwnerAttested => None,
     };
     let disposition = if !boot_release
         && matches!(
@@ -727,9 +785,19 @@ fn apply_worker_resolution(
     } else {
         disposition
     };
-    let reason = worker_exit_reason(disposition);
     let mut final_status = handoff_report(task, session_id);
     let mut resolving_guard = false;
+    let mut acp_end = None;
+    let mut acp_handoff = None;
+    let can_publish_acp = !boot_release
+        && disposition.is_some()
+        && delegation.as_ref().is_some_and(|row| {
+            row.result.is_none()
+                && (row.status.is_active() || row.status == DelegationStatus::Interrupted)
+        });
+    let acp_already_published = delegation
+        .as_ref()
+        .is_some_and(|row| row.result.is_some() && row.worker_recovery_required);
     if let Some(session) = task
         .sessions
         .iter_mut()
@@ -737,8 +805,23 @@ fn apply_worker_resolution(
     {
         let worker = session.worker.get_or_insert_with(Default::default);
         resolving_guard = worker.guarded;
-        if let Some(disposition) = disposition {
+        if let Some(disposition) = disposition.filter(|_| !unverified) {
             worker.exit = Some(disposition);
+        }
+        let completion = if unverified {
+            worker.acp_completion.clone()
+        } else {
+            worker.acp_completion.take()
+        };
+        if let Some(completion) = completion.filter(|_| can_publish_acp || acp_already_published) {
+            acp_end = completion.end;
+            if let Some(mut report) = completion.report.filter(|_| can_publish_acp) {
+                if let Some(note) = acp_session_end_note(disposition, acp_end.as_ref()) {
+                    report.handoff.summary = format!("{note}\n\n{}", report.handoff.summary);
+                }
+                acp_handoff = Some(report.handoff.clone());
+                worker.report = Some(report);
+            }
         }
         final_status = worker
             .report
@@ -749,6 +832,26 @@ fn apply_worker_resolution(
             session.updated_at = timestamp.to_string();
         }
     }
+    let (reason, acp_lifecycle) = match acp_end.as_ref().map(|end| &end.status) {
+        Some(TurnStatus::Failed(message)) if !message.trim().is_empty() => {
+            (message.as_str(), Some(TaskLifecycle::Failed))
+        }
+        Some(TurnStatus::Failed(_)) => ("Antigravity turn failed", Some(TaskLifecycle::Failed)),
+        Some(TurnStatus::Interrupted) => (
+            "Antigravity turn cancelled",
+            Some(TaskLifecycle::Interrupted),
+        ),
+        Some(TurnStatus::Completed) => (
+            worker_exit_reason(Some(WorkerExitDisposition::Exited)),
+            Some(TaskLifecycle::Stopped),
+        ),
+        None => (worker_exit_reason(disposition), None),
+    };
+    let unreported_summary = acp_end
+        .as_ref()
+        .filter(|end| end.status == TurnStatus::Completed)
+        .map(|end| end.last_message.trim())
+        .filter(|summary| !summary.is_empty());
     if let Some(delegation) = delegation {
         // Boot proves the worker is gone without supplying a report to deliver.
         if boot_release && delegation.status.is_active() {
@@ -763,25 +866,46 @@ fn apply_worker_resolution(
         } else if !boot_release
             && (delegation.status.is_active() || delegation.status == DelegationStatus::Interrupted)
         {
-            delegation.status =
-                if matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None) {
+            delegation.status = match (&acp_handoff, final_status, acp_lifecycle) {
+                (Some(_), Some(WorkerReportStatus::Done), _) => DelegationStatus::Completed,
+                (Some(_), Some(WorkerReportStatus::Blocked), _) => DelegationStatus::Blocked,
+                (_, _, Some(TaskLifecycle::Interrupted)) => DelegationStatus::Interrupted,
+                (_, _, None)
+                    if matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None) =>
+                {
                     DelegationStatus::Interrupted
-                } else {
-                    DelegationStatus::Failed {
-                        message: reason.to_string(),
-                    }
-                };
-            delegation.result = Some(crate::delegations::worker_result(TaskHandoff {
-                summary: reason.to_string(),
+                }
+                _ => DelegationStatus::Failed {
+                    // Failed deliveries render their status message. Include
+                    // the fallback summary in the requesting chat's result.
+                    message: unreported_summary.map_or_else(
+                        || reason.to_string(),
+                        |summary| format!("{reason}\n\n{summary}"),
+                    ),
+                },
+            };
+            let acp_outcome = acp_handoff.is_some() || acp_end.is_some();
+            let handoff = acp_handoff.unwrap_or_else(|| TaskHandoff {
+                summary: unreported_summary.unwrap_or(reason).to_string(),
                 decisions: Vec::new(),
                 next_steps: Vec::new(),
                 blockers: Vec::new(),
                 updated_by_session_id: session_id.map(str::to_owned),
                 updated_at: timestamp.to_string(),
-            }));
+            });
+            if acp_outcome {
+                task.handoff = Some(handoff.clone());
+            }
+            delegation.result = Some(crate::delegations::worker_result(handoff));
             delegation.updated_at = timestamp.to_string();
         }
-        delegation.worker_recovery_required = false;
+        delegation.worker_recovery_required = unverified;
+    }
+    if unverified {
+        // The chat can receive the result while the existing guard or
+        // recovery fence still owns the checkout.
+        task.updated_at = timestamp.to_string();
+        return;
     }
     let released = |id| {
         task.worker_folder_releases
@@ -813,7 +937,7 @@ fn apply_worker_resolution(
         .filter(|id| Some(*id) != session_id);
     // The last guard releases the checkout. The attempt owner's durable
     // outcome determines how the task settles, even after a restart.
-    let (disposition, final_status) = if let Some(owner) = other_owner {
+    let (disposition, final_status, acp_lifecycle, reason) = if let Some(owner) = other_owner {
         let Some(worker) = task
             .sessions
             .iter()
@@ -832,14 +956,17 @@ fn apply_worker_resolution(
                 .as_ref()
                 .map(|report| report.status)
                 .or_else(|| handoff_report(task, Some(owner))),
+            None,
+            worker_exit_reason(worker.exit),
         )
     } else {
-        (disposition, final_status)
+        (disposition, final_status, acp_lifecycle, reason)
     };
     let lifecycle = match (final_status, disposition) {
         (Some(WorkerReportStatus::Done), _) => TaskLifecycle::Completed,
         (Some(WorkerReportStatus::Blocked), _) if boot_release => TaskLifecycle::Interrupted,
         (Some(WorkerReportStatus::Blocked), _) => TaskLifecycle::WaitingForInput,
+        (None, _) if acp_lifecycle.is_some() => acp_lifecycle.unwrap(),
         (None, Some(WorkerExitDisposition::Interrupted) | None) => TaskLifecycle::Interrupted,
         (
             None,
@@ -856,7 +983,7 @@ fn apply_worker_resolution(
         lifecycle,
         TaskLifecycle::Failed | TaskLifecycle::Interrupted
     )
-    .then(|| worker_exit_reason(disposition).to_string());
+    .then(|| reason.to_string());
     if let Some(attention) = match lifecycle {
         TaskLifecycle::Interrupted if !boot_release => Some(TaskAttentionReason::Interrupted),
         TaskLifecycle::Failed if !boot_release => Some(TaskAttentionReason::ExecutionFailed),
@@ -990,7 +1117,7 @@ impl TaskStore {
             task,
             expected.session_id.as_deref(),
             delegation.map(|(_, record)| record),
-            None,
+            WorkerResolution::OwnerAttested,
             timestamp,
         );
         task.updated_at = timestamp.to_string();

@@ -68,6 +68,7 @@ impl Fixture {
             .env("GITTERM_V6_CONFIG_DIR", self.root.path())
             .env("ACP_WORKER_TRACE", &self.trace)
             .env_remove("ACP_WORKER_FAIL")
+            .env_remove(ACP_WORKER_AUTO_REPORT_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -90,10 +91,32 @@ async fn mock_http() -> (
     mpsc::UnboundedReceiver<(String, Value)>,
     tokio::task::JoinHandle<()>,
 ) {
+    mock_http_with_replies(&["{}"]).await
+}
+
+async fn mock_http_with_replies(
+    responses: &'static [&'static str],
+) -> (
+    String,
+    mpsc::UnboundedReceiver<(String, Value)>,
+    tokio::task::JoinHandle<()>,
+) {
+    mock_http_with_statuses(responses.iter().map(|body| ("200 OK", *body)).collect()).await
+}
+
+async fn mock_http_with_statuses(
+    responses: Vec<(&'static str, &'static str)>,
+) -> (
+    String,
+    mpsc::UnboundedReceiver<(String, Value)>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
+        let mut responses = responses.into_iter();
+        let mut unanswered = Vec::new();
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -118,15 +141,174 @@ async fn mock_http() -> (
                 .unwrap();
             let mut body = vec![0; length];
             stream.read_exact(&mut body).await.unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            let (status, response) = responses.next().unwrap_or(("200 OK", "{}"));
+            if status.is_empty() {
+                unanswered.push(stream);
+            } else {
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
             tx.send((headers, serde_json::from_slice(&body).unwrap()))
                 .unwrap();
         }
     });
     (endpoint, rx, server)
+}
+
+#[tokio::test]
+async fn acp_worker_retries_failed_and_unanswered_notifications_for_the_same_turn() {
+    let fixture = Fixture::new();
+    let (endpoint, mut notifications, server) = mock_http_with_statuses(vec![
+        ("502 Bad Gateway", "{}"),
+        ("", ""),
+        ("200 OK", r#"{"acp_action":"report"}"#),
+        ("200 OK", r#"{"acp_action":"close"}"#),
+    ])
+    .await;
+    let mut child = fixture
+        .command(&endpoint)
+        .env(ACP_WORKER_AUTO_REPORT_ENV, "1")
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let result = output(child).await;
+    assert!(result.status.success(), "{result:?}");
+
+    let first = notifications.try_recv().unwrap();
+    assert_eq!(notifications.try_recv().unwrap(), first);
+    assert_eq!(notifications.try_recv().unwrap(), first);
+    let (_, followup) = notifications.try_recv().unwrap();
+    assert_eq!(first.1["acp"]["after_report_prompt"], false);
+    assert_eq!(followup["acp"]["after_report_prompt"], true);
+    assert!(notifications.try_recv().is_err());
+    let frames = fixture.frames();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f["method"] == "session/prompt")
+            .count(),
+        2
+    );
+    assert_reaped(&frames[0]["pid"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_worker_prompts_once_when_the_host_requests_a_missing_report() {
+    let fixture = Fixture::new();
+    let (endpoint, mut notifications, server) =
+        mock_http_with_replies(&[r#"{"acp_action":"report"}"#, r#"{"acp_action":"close"}"#]).await;
+    let mut child = fixture
+        .command(&endpoint)
+        .env(ACP_WORKER_AUTO_REPORT_ENV, "1")
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let result = output(child).await;
+    assert!(result.status.success());
+    let prompts: Vec<_> = fixture
+        .frames()
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(
+        prompts[0]["params"]["sessionId"],
+        prompts[1]["params"]["sessionId"]
+    );
+    assert!(prompts[1]["params"]["prompt"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("task_update_handoff"));
+    let (_, first) = notifications.try_recv().unwrap();
+    let (_, second) = notifications.try_recv().unwrap();
+    assert_eq!(first["acp"]["after_report_prompt"], false);
+    assert_eq!(second["acp"]["after_report_prompt"], true);
+    assert_eq!(second["acp"]["end"]["last_message"], "synthetic answer");
+    assert!(notifications.try_recv().is_err());
+    assert_reaped(&fixture.frames()[0]["pid"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_worker_waits_for_the_prompt_reply_while_a_tool_runs() {
+    let fixture = Fixture::new();
+    let release = fixture.root.path().join("release-tool");
+    let (endpoint, mut notifications, server) =
+        mock_http_with_replies(&[r#"{"acp_action":"close"}"#]).await;
+    let mut child = fixture
+        .command(&endpoint)
+        .env(ACP_WORKER_AUTO_REPORT_ENV, "1")
+        .env("ACP_WORKER_FAIL", "long-tool")
+        .env("ACP_WORKER_TOOL_RELEASE", &release)
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    wait_for_peer(&fixture, |frame| frame["tool_running"] == true).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), notifications.recv())
+            .await
+            .is_err()
+    );
+    assert!(child.try_wait().unwrap().is_none());
+    std::fs::write(release, "").unwrap();
+    assert!(output(child).await.status.success());
+    let (_, body) = notifications.try_recv().unwrap();
+    assert_eq!(body["acp"]["end"]["last_message"], "Tool finished");
+    assert_eq!(
+        fixture
+            .frames()
+            .iter()
+            .filter(|f| f["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    assert_reaped(&fixture.frames()[0]["pid"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_worker_forwards_error_refusal_and_cancel_as_distinct_outcomes() {
+    for (behavior, state, diagnostic) in [
+        ("turn-error", "failed", "synthetic turn error"),
+        ("refusal", "failed", "The model refused to continue."),
+        ("cancelled", "interrupted", ""),
+    ] {
+        let fixture = Fixture::new();
+        let (endpoint, mut notifications, server) =
+            mock_http_with_replies(&[r#"{"acp_action":"close"}"#]).await;
+        let mut child = fixture
+            .command(&endpoint)
+            .env(ACP_WORKER_AUTO_REPORT_ENV, "1")
+            .env("ACP_WORKER_FAIL", behavior)
+            .spawn()
+            .unwrap();
+        let _stdin = child.stdin.take().unwrap();
+        assert!(output(child).await.status.success());
+        let (_, body) = notifications.try_recv().unwrap();
+        let status = &body["acp"]["end"]["status"];
+        assert_eq!(status["state"], state);
+        if !diagnostic.is_empty() {
+            assert!(
+                status["message"].as_str().unwrap().contains(diagnostic),
+                "{status}"
+            );
+        }
+        assert!(notifications.try_recv().is_err());
+        assert_eq!(
+            fixture
+                .frames()
+                .iter()
+                .filter(|f| f["method"] == "session/prompt")
+                .count(),
+            1
+        );
+        assert_reaped(&fixture.frames()[0]["pid"]);
+        server.abort();
+    }
 }
 async fn notification(rx: &mut mpsc::UnboundedReceiver<(String, Value)>) {
     let (headers, body) = tokio::time::timeout(Duration::from_secs(15), rx.recv())

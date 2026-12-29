@@ -62,7 +62,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                         backend,
                     ));
                 }
-            } else if !worker.watchdog_reported
+            } else if !worker.managed_acp
+                && !worker.watchdog_reported
                 && worker.live.is_some()
                 && active_worker(store, &task.task_id, id)
             {
@@ -221,17 +222,49 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let Some(store) = self.host.store().as_ref() else {
             return Ok(());
         };
-        let expired: Vec<_> = store.delegations().iter().filter_map(|delegation| {
-            let crate::tasks::DelegationChild::TaskSession { task_id, task_session_id: Some(session), .. } = &delegation.child else { return None; };
-            if !self.workers.launched.contains_key(session) { return None; }
-            let expired = match store.worker_time_limit(&delegation.delegation_id) {
-                Ok(Some(timer)) => timer.remaining(now.timestamp_millis()).is_zero(), Ok(None) => false,
-                Err(error) => { eprintln!("[delegation] cannot restore worker time limit: {error}; stopping worker"); true }
-            };
-            expired.then(|| (delegation.delegation_id.clone(), crate::delegations::time_limit_message(delegation.options.time_limit_minutes.unwrap_or_default(), store.get(task_id).and_then(|task| task.worktree.path.as_deref()), true)))
-        }).collect();
+        let expired: Vec<_> = store
+            .delegations()
+            .iter()
+            .filter(|delegation| delegation.status.is_active())
+            .filter_map(|delegation| {
+                let crate::tasks::DelegationChild::TaskSession {
+                    task_id,
+                    task_session_id: Some(session),
+                    ..
+                } = &delegation.child else {
+                    return None;
+                };
+                // The saved Close deadline also applies to a recovered session
+                // whose guard no longer has a tab owned by this executor.
+                if let Some(deadline) = delegation.acp_close_deadline_unix_ms {
+                    return (now.timestamp_millis() >= deadline).then(|| (
+                        delegation.delegation_id.clone(),
+                        session.clone(),
+                        "Antigravity worker session exceeded its finishing deadline".into(),
+                    ));
+                }
+                self.workers.launched.get(session)?;
+                let expired = match store.worker_time_limit(&delegation.delegation_id) {
+                    Ok(Some(timer)) => timer.remaining(now.timestamp_millis()).is_zero(),
+                    Ok(None) => false,
+                    Err(error) => {
+                        eprintln!("[delegation] cannot restore worker time limit: {error}; stopping worker");
+                        true
+                    }
+                };
+                expired.then(|| (
+                    delegation.delegation_id.clone(),
+                    session.clone(),
+                    crate::delegations::time_limit_message(
+                        delegation.options.time_limit_minutes.unwrap_or_default(),
+                        store.get(task_id).and_then(|task| task.worktree.path.as_deref()),
+                        true,
+                    ),
+                ))
+            })
+            .collect();
         let mut errors = Vec::new();
-        for (id, message) in expired {
+        for (id, session, message) in expired {
             if let Err(error) = self
                 .host
                 .store_mut()
@@ -241,6 +274,14 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             {
                 errors.push(format!("expire worker {id}: {error}"));
             } else {
+                if self
+                    .workers
+                    .launched
+                    .get(&session)
+                    .is_some_and(|worker| worker.managed_acp)
+                {
+                    self.workers.accept_worker_report(&session, true);
+                }
                 self.request_finished_prs(&id);
             }
         }

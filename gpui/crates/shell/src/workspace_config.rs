@@ -1009,6 +1009,15 @@ impl IcedCatalog {
         Ok((next, id))
     }
 
+    pub(crate) fn confirmed_open_workspace(&self, saved: &WorkspaceConfig) -> Option<WorkspaceId> {
+        let key = RowKey::from(saved);
+        if !matches!(key, RowKey::WorkspaceUid { .. }) {
+            return None;
+        }
+        let (id, _) = self.open().find(|(_, row)| RowKey::from(*row) == key)?;
+        (!self.is_ambiguous(id)).then_some(id)
+    }
+
     pub(crate) fn get(&self, id: WorkspaceId) -> Option<&WorkspaceConfig> {
         let row = self.rows.get(&id)?;
         Some(if row.open {
@@ -2113,6 +2122,7 @@ pub(crate) enum LiveWorkspaceAction {
 #[derive(Clone)]
 pub(crate) struct SavedWorkspaceTarget {
     target: gitterm_core::workspace_config::WorkspaceTarget,
+    local_uid: Option<String>,
     active: bool,
     witnesses: HashSet<String>,
 }
@@ -2124,6 +2134,12 @@ impl SavedWorkspaceTarget {
         }
         Self {
             target: gitterm_core::workspace_config::WorkspaceTarget::of(row),
+            local_uid: match RowKey::from(row) {
+                RowKey::WorkspaceUid { uid, host: None } if !row.is_legacy_remote() => {
+                    Some(uid.to_owned())
+                }
+                _ => None,
+            },
             active: row.active,
             witnesses: witnesses
                 .into_iter()
@@ -2153,6 +2169,25 @@ impl SavedWorkspaceTarget {
         file: &gitterm_core::workspace_config::WorkspacesFile,
     ) -> Result<usize, String> {
         self.write_address(file).map(|(index, _)| index)
+    }
+    fn reopen_index(
+        &self,
+        file: &gitterm_core::workspace_config::WorkspacesFile,
+    ) -> Result<usize, String> {
+        let Some(uid) = &self.local_uid else {
+            return self.index(file);
+        };
+        let mut matching = file.workspaces.iter().enumerate().filter(|(_, row)| {
+            !row.is_legacy_remote()
+                && RowKey::from(*row) == (RowKey::WorkspaceUid { uid, host: None })
+        });
+        let (index, _) = matching
+            .next()
+            .ok_or("Workspace is no longer in the saved catalog")?;
+        if matching.next().is_some() {
+            return Err("Workspace identity is ambiguous".into());
+        }
+        Ok(index)
     }
     pub(crate) fn write_address<'a>(
         &self,
@@ -2295,6 +2330,21 @@ pub(crate) fn workspace_remote_id(
     }
 }
 
+pub(crate) struct WorkspaceSaveSelection {
+    pub key: gitterm_core::park::Key,
+    pub workspace_uid: Option<String>,
+}
+
+impl WorkspaceSaveSelection {
+    fn matches(&self, row: &WorkspaceConfig) -> bool {
+        self.key.matches(row)
+            && self
+                .workspace_uid
+                .as_ref()
+                .is_none_or(|uid| row.workspace_uid.as_ref() == Some(uid))
+    }
+}
+
 /// Runs on a background executor; DesktopStore owns the complete document and
 /// publishes no candidate on a failed save. UI callers apply effects only on Ok.
 #[cfg(test)]
@@ -2303,13 +2353,17 @@ pub(crate) fn save_live_workspace(
     action: LiveWorkspaceAction,
     active: Option<gitterm_core::park::Key>,
 ) -> Result<LiveWorkspaceSaved, String> {
+    let active = active.map(|key| WorkspaceSaveSelection {
+        key,
+        workspace_uid: None,
+    });
     save_live_workspace_for(store, action, active, None, false, None, None)
 }
 
 pub(crate) fn save_live_workspace_for(
     store: &gitterm_core::desktop_store::DesktopStore,
     action: LiveWorkspaceAction,
-    active: Option<gitterm_core::park::Key>,
+    active: Option<WorkspaceSaveSelection>,
     bound: Option<SavedWorkspaceTarget>,
     keep_running: bool,
     work_park_claim: Option<String>,
@@ -2381,6 +2435,7 @@ pub(crate) fn save_live_workspace_for(
     #[cfg(test)]
     let created = if fixture_create { folder.clone() } else { None };
     let keep_running = keep_running && store.uses_agent_catalog();
+    let agent_catalog = store.uses_agent_catalog();
     let keys = store.repo_keys();
     let local_uid = match &action {
         LiveWorkspaceAction::LocalFolder { session_uid, .. } => Some(session_uid.clone()),
@@ -2395,11 +2450,11 @@ pub(crate) fn save_live_workspace_for(
         move |file| {
             let previous_active = active
                 .as_ref()
-                .and_then(|key| {
+                .and_then(|selected| {
                     file.workspaces
                         .iter()
                         .filter(|w| w.active)
-                        .position(|w| key.matches(w))
+                        .position(|w| selected.matches(w))
                 })
                 .unwrap_or(file.active_workspace);
             let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action {
@@ -2418,7 +2473,13 @@ pub(crate) fn save_live_workspace_for(
                 | LiveWorkspaceAction::Return { key, .. } => Some(key),
             };
             let prepared = if let Some(bound) = &bound {
-                Some(bound.index(file)?)
+                Some(
+                    if agent_catalog && matches!(&action, LiveWorkspaceAction::Resume { .. }) {
+                        bound.reopen_index(file)?
+                    } else {
+                        bound.index(file)?
+                    },
+                )
             } else if let Some(key) = target {
                 let mut matching = file
                     .workspaces
@@ -2545,6 +2606,13 @@ pub(crate) fn save_live_workspace_for(
                     for_chat,
                     open,
                 } => {
+                    if let Some(index) = prepared.filter(|&i| {
+                        file.workspaces[i].active
+                            && !file.workspaces[i].is_legacy_remote()
+                            && workspace_remote_id(&file.workspaces[i]).is_none()
+                    }) {
+                        return Ok((index, None));
+                    }
                     if for_chat
                         && let Some(workspace) = prepared
                             .map(|index| &mut file.workspaces[index])
@@ -2569,7 +2637,11 @@ pub(crate) fn save_live_workspace_for(
                         open: file
                             .workspaces
                             .iter()
-                            .filter(|w| w.active || open.iter().any(|key| key.matches(w)))
+                            .filter(|w| {
+                                w.active
+                                    || w.extra.contains_key("running_park_id")
+                                    || open.iter().any(|key| key.matches(w))
+                            })
                             .map(|w| park::OpenWorkspace {
                                 target: park::Target {
                                     uid: 0,

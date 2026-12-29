@@ -80,6 +80,7 @@ fn preview_gate_denies_writes_and_launches_before_dispatch_and_lets_reads_throug
                 task_id: "t".into(),
                 session_id: "s".into(),
                 event_type: "other".into(),
+                acp: None,
             }),
             "notify",
         ),
@@ -182,6 +183,7 @@ fn store_only_commands_are_answered_by_the_host() {
             task_id: "t".into(),
             session_id: "s".into(),
             event_type: event_type.into(),
+            acp: None,
         })
     };
     assert_eq!(

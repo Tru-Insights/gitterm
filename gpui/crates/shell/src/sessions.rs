@@ -1319,11 +1319,19 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if self.owner.read(cx).workspace_save_pending {
-            return;
-        }
         use crate::workspace_sheet::WorkspaceSheetOutcome as O;
         use gitterm_core::work::catalog::ExistingWorkAction as A;
+        if self.owner.read(cx).workspace_save_pending
+            && !matches!(
+                outcome,
+                O::OpenSaved { .. }
+                    | O::OpenExisting {
+                        id: A::Resume(_) | A::Reopen(_)
+                    }
+            )
+        {
+            return;
+        }
         match outcome {
             O::Create { name, start }
                 if cx
@@ -2342,20 +2350,23 @@ impl crate::Shell {
             None
         };
         let created = matches!(&completion, WorkspaceCompletion::Open { created: true });
+        let shown_before: std::collections::HashSet<_> =
+            if matches!(&completion, WorkspaceCompletion::Park(_)) {
+                Default::default()
+            } else {
+                self.workspaces
+                    .iter()
+                    .filter(|w| w.on_bar())
+                    .map(|w| w.workspace.id)
+                    .collect()
+            };
         if created && let Some(sheet) = &self.new_work_sheet {
             sheet.update(cx, |sheet, cx| sheet.begin_create(cx));
         }
         self.remote.mirrors.invalidate();
         self.owner
             .update(cx, |owner, _| owner.begin_workspace_save());
-        let folder_session = match &action {
-            crate::workspace_config::LiveWorkspaceAction::LocalFolder {
-                new_workspace: false,
-                active: Some((_, uid)),
-                ..
-            } => uid.clone(),
-            _ => None,
-        };
+        let queued_pick = self.replaying_workspace_open;
         let selected = match &completion {
             WorkspaceCompletion::Open { .. }
             | WorkspaceCompletion::LocalFolder { .. }
@@ -2363,19 +2374,21 @@ impl crate::Shell {
             | WorkspaceCompletion::Park(gitterm_core::park::Effect::Return {
                 activate: true,
                 ..
-            }) => None,
-            WorkspaceCompletion::Park(_) => self
+            }) if queued_pick.is_none() => None,
+            _ => self
                 .workspaces
                 .iter()
                 .find(|w| Some(w.workspace.id) == self.active_workspace(cx) && w.on_bar())
-                .map(|w| gitterm_core::park::Key {
-                    name: w.workspace.name.clone(),
-                    dir: self
-                        .owner
-                        .read(cx)
-                        .iced_workspace(w.workspace.id)
-                        .map(|w| w.dir.clone())
-                        .unwrap_or_default(),
+                .map(|w| {
+                    let saved = self.owner.read(cx).iced_workspace(w.workspace.id);
+                    crate::workspace_config::WorkspaceSaveSelection {
+                        key: gitterm_core::park::Key {
+                            name: w.workspace.name.clone(),
+                            dir: saved.map(|row| row.dir.clone()).unwrap_or_default(),
+                        },
+                        workspace_uid: queued_pick
+                            .and_then(|_| saved.and_then(|row| row.workspace_uid.clone())),
+                    }
                 }),
         };
         let keep_running = matches!(
@@ -2469,25 +2482,37 @@ impl crate::Shell {
                             cx.notify();
                         }
                         shell.cleanup_done_snapshots(&saved, cx);
+                        let select = shell.wants_workspace_open_selection(queued_pick)
+                            && (shell.pending_workspace_opens.is_empty()
+                                || shell.pending_pick.is_none());
                         // Register before publication: an immediate close must await summaries.
                         shell.load_activating_mirror_workers(&saved.workspace, window, cx);
                         let id = shell.owner.update(cx, |owner, cx| {
-                            if let WorkspaceCompletion::LocalFolder { new_workspace } = &completion
-                            {
+                            let current = if matches!(&completion, WorkspaceCompletion::Park(_)) {
+                                None
+                            } else {
+                                owner.superseding_open_workspace(&saved)
+                            };
+                            if let WorkspaceCompletion::LocalFolder { new_workspace } = &completion {
                                 owner.publish_folder_workspace(
                                     saved,
                                     *new_workspace,
-                                    folder_session.as_deref(),
                                     cx,
                                 )
                             } else {
                                 owner.publish_workspace_for(saved, created, target, cx)
                             }
+                            .or(current)
                         });
                         shell.prune_mirror_workers(cx);
                         shell.sync_mirror_workers(cx);
                         match completion {
-                            WorkspaceCompletion::Park(effect) => {
+                            WorkspaceCompletion::Park(mut effect) => {
+                                if !select
+                                    && let gitterm_core::park::Effect::Return { activate, .. } = &mut effect
+                                {
+                                    *activate = false;
+                                }
                                 let close_sheet = matches!(
                                     effect,
                                     gitterm_core::park::Effect::Park { .. }
@@ -2538,39 +2563,31 @@ impl crate::Shell {
                                     _ => None,
                                 };
                                 let Some(id) = id else {
-                                    if created {
+                                    if shell.owner.read(cx).error.is_none() {
                                         shell.bar_error(
-                                            "Open workspace: Created workspace is unavailable in the saved catalog".into(),
+                                            "Open workspace: The workspace is unavailable in the current catalog".into(),
                                             cx,
                                         );
                                     }
                                     return;
                                 };
-                                if shell.workspaces.iter().any(|w| {
-                                    w.workspace.id == id
-                                        && w.parked.as_ref().is_some_and(|p| !p.running)
-                                }) {
-                                    shell
-                                        .owner
-                                        .update(cx, |owner, _| owner.resumed_workspace_order(id));
+                                let shown = shell.workspaces.iter().any(|w| w.workspace.id == id && w.on_bar());
+                                let reveal = !shown || created || local_folder;
+                                if reveal {
+                                    if shell.workspaces.iter().any(|w| {
+                                        w.workspace.id == id
+                                            && w.parked.as_ref().is_some_and(|p| !p.running)
+                                    }) {
+                                        shell.owner.update(cx, |owner, _| owner.resumed_workspace_order(id));
+                                    }
+                                    if let Err(error) = shell.show_reopened_workspace(id, window, cx) {
+                                        shell.bar_error(format!("Open workspace: {error:#}"), cx);
+                                        return;
+                                    }
                                 }
-                                if let Err(error) = shell.mount_workspace(id, window, cx) {
-                                    shell.owner.update(cx, |owner, cx| {
-                                        owner.error = Some(format!("Open workspace: {error:#}"));
-                                        cx.notify();
-                                    });
-                                    return;
+                                if select {
+                                    shell.select_workspace_id(id, window, cx);
                                 }
-                                if let Some(state) =
-                                    shell.workspaces.iter_mut().find(|w| w.workspace.id == id)
-                                {
-                                    state.parked = None;
-                                }
-                                shell.sync_workspace_machine_menu(id, cx);
-                                shell.owner.update(cx, |owner, _| {
-                                    owner.stopped_workspaces.remove(&id);
-                                });
-                                shell.select_workspace_id(id, window, cx);
                                 if resume.as_ref().is_some_and(|r| r.id.remote_id.is_some())
                                     && let Err(error) =
                                         shell.mount_remote_folder_browser(id, window, cx)
@@ -2584,8 +2601,11 @@ impl crate::Shell {
                                 if local_folder {
                                     shell.reconcile_stopped_workspace(id, window, cx);
                                 }
-                                shell.restore_live_workspace_sessions(id, window, cx);
-                                if let Some(request) = resume {
+                                // The watch can mount the dock before the action receipt.
+                                if reveal || !shown_before.contains(&id) {
+                                    shell.restore_live_workspace_sessions(id, window, cx);
+                                }
+                                if let Some(request) = resume.filter(|_| select) {
                                     if let Err(error) = shell.resume_indexed_chat(
                                         &request.id,
                                         request.entry,
@@ -2621,13 +2641,30 @@ impl crate::Shell {
                         shell.refresh_saved_facts(cx);
                         shell.sync_git_visibility(false, cx);
                         shell.sync_content_selection(cx);
-                        shell.focus.focus(window, cx);
+                        if select {
+                            shell.focus.focus(window, cx);
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn show_reopened_workspace(
+        &mut self,
+        id: crate::WorkspaceId,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.mount_workspace(id, window, cx)?;
+        self.workspace_mut(id).parked = None;
+        self.sync_workspace_machine_menu(id, cx);
+        self.owner.update(cx, |owner, _| {
+            owner.stopped_workspaces.remove(&id);
+        });
+        Ok(())
     }
 
     pub(crate) fn reconcile_stopped_workspace(
@@ -3244,8 +3281,9 @@ impl crate::Shell {
             self.live_chat_enabled(cx),
             "Conversation resume not available in preview"
         );
+        let saving = self.owner.read(cx).workspace_save_pending;
         anyhow::ensure!(
-            !self.owner.read(cx).workspace_save_pending,
+            !saving || id.remote_id.is_none(),
             "Workspace save is still pending; try resume again"
         );
         let existing = self.workspaces.iter().find_map(|workspace| {
@@ -3255,10 +3293,17 @@ impl crate::Shell {
             })
         });
         if let Some((workspace, session)) = existing {
-            if !self.workspace(workspace).on_bar() {
-                let key = self.workspace(workspace).park_key(cx);
+            if saving {
+                self.queue_indexed_chat_resume(
+                    crate::WorkspaceOpenTarget::Saved(workspace),
+                    id.clone(),
+                    indexed,
+                    mode,
+                    into,
+                );
+            } else if !self.workspace(workspace).on_bar() {
                 self.reopen_workspace_for_chat(
-                    key,
+                    workspace,
                     IndexedResume {
                         id: id.clone(),
                         entry: indexed,
@@ -3268,7 +3313,7 @@ impl crate::Shell {
                     window,
                     cx,
                 )?;
-            } else {
+            } else if self.wants_workspace_open_selection(self.replaying_workspace_open) {
                 self.select_workspace_id(workspace, window, cx);
                 self.select_session_id(session, window, cx);
             }
@@ -3300,7 +3345,37 @@ impl crate::Shell {
             })
         });
         if let Some(workspace) = acp_workspace {
-            return self.open_saved_live_chat(workspace, &id.id, indexed, window, cx);
+            if saving {
+                self.queue_indexed_chat_resume(
+                    crate::WorkspaceOpenTarget::Saved(workspace),
+                    id.clone(),
+                    indexed,
+                    mode,
+                    into,
+                );
+                return Ok(());
+            }
+            if !self
+                .workspaces
+                .iter()
+                .any(|w| w.workspace.id == workspace && w.on_bar())
+            {
+                return self.reopen_workspace_for_chat(
+                    workspace,
+                    IndexedResume {
+                        id: id.clone(),
+                        entry: indexed,
+                        mode,
+                        work_sidebar: into.is_some(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            if self.wants_workspace_open_selection(self.replaying_workspace_open) {
+                return self.open_saved_live_chat(workspace, &id.id, indexed, window, cx);
+            }
+            return Ok(());
         }
         let entry = indexed
             .or_else(|| self.indexed_chat(id, cx))
@@ -3319,6 +3394,7 @@ impl crate::Shell {
             );
         }
         if mode == ResumeMode::RecreateDirectory {
+            anyhow::ensure!(!saving, "Workspace save is still pending; try resume again");
             return self.recreate_indexed_directory(id, entry, into, window, cx);
         }
         anyhow::ensure!(
@@ -3396,7 +3472,19 @@ impl crate::Shell {
         if let Some((id, _)) = selected {
             anyhow::ensure!(!catalog.is_ambiguous(id), "Workspace identity is ambiguous");
         }
-        let saved = selected.map(|(_, w)| w.clone());
+        if saving {
+            let target = selected
+                .map(|(id, _)| crate::WorkspaceOpenTarget::Saved(id))
+                .unwrap_or_else(|| crate::WorkspaceOpenTarget::ChatFolder(root));
+            self.queue_indexed_chat_resume(
+                target,
+                id.clone(),
+                Some(entry),
+                mode,
+                into.map(|(id, _)| id),
+            );
+            return Ok(());
+        }
         let target = selected.filter(|(_, w)| w.active).map(|(id, _)| id);
         let needs_open = target.is_none_or(|target| {
             !self
@@ -3410,38 +3498,25 @@ impl crate::Shell {
                     .is_some(),
                 "Live workspace persistence owner unavailable"
             );
-            let action = if let Some(saved) = saved {
-                crate::workspace_config::LiveWorkspaceAction::Resume {
-                    key: gitterm_core::park::Key {
-                        name: saved.name,
-                        dir: saved.dir,
-                    },
-                    reopen: true,
-                    for_chat: true,
-                    open: self
-                        .workspaces
-                        .iter()
-                        .filter(|w| w.on_bar() || w.parked.as_ref().is_some_and(|p| p.running))
-                        .map(|w| w.park_key(cx))
-                        .collect(),
-                }
-            } else {
-                crate::workspace_config::LiveWorkspaceAction::ChatFolder {
-                    name: entry.group_name(),
-                    dir: root,
-                }
+            let name = entry.group_name();
+            let request = IndexedResume {
+                id: id.clone(),
+                work_sidebar: into.is_some(),
+                mode,
+                entry: Some(entry),
             };
+            if let Some((workspace, _)) = selected {
+                return self.reopen_workspace_for_chat(workspace, request, window, cx);
+            }
             self.change_live_workspace(
-                action,
-                WorkspaceCompletion::ResumeChat(Box::new(IndexedResume {
-                    id: id.clone(),
-                    entry: Some(entry),
-                    mode,
-                    work_sidebar: into.is_some(),
-                })),
+                crate::workspace_config::LiveWorkspaceAction::ChatFolder { name, dir: root },
+                WorkspaceCompletion::ResumeChat(Box::new(request)),
                 window,
                 cx,
             );
+            return Ok(());
+        }
+        if !self.wants_workspace_open_selection(self.replaying_workspace_open) {
             return Ok(());
         }
         let workspace = target.expect("open target");
@@ -3473,9 +3548,24 @@ impl crate::Shell {
         }
     }
 
+    fn queue_indexed_chat_resume(
+        &mut self,
+        target: crate::WorkspaceOpenTarget,
+        id: gitterm_core::chats::ChatRef,
+        indexed: Option<gitterm_core::chats::ChatIndexEntry>,
+        mode: crate::find_sidebar::ResumeMode,
+        into: Option<crate::WorkspaceId>,
+    ) {
+        self.queue_workspace_open(target, move |shell, window, cx| {
+            if let Err(error) = shell.resume_indexed_chat(&id, indexed, mode, into, window, cx) {
+                shell.bar_error(format!("Resume chat: {error:#}"), cx);
+            }
+        });
+    }
+
     fn reopen_workspace_for_chat(
         &mut self,
-        key: gitterm_core::park::Key,
+        workspace: crate::WorkspaceId,
         request: IndexedResume,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
@@ -3485,13 +3575,35 @@ impl crate::Shell {
                 .is_some(),
             "Live workspace persistence owner unavailable"
         );
+        if self.owner.read(cx).workspace_save_pending {
+            self.queue_workspace_open(
+                crate::WorkspaceOpenTarget::Saved(workspace),
+                move |shell, window, cx| {
+                    if let Err(error) =
+                        shell.reopen_workspace_for_chat(workspace, request, window, cx)
+                    {
+                        shell.bar_error(format!("Open workspace: {error:#}"), cx);
+                    }
+                },
+            );
+            return Ok(());
+        }
+        let saved = self
+            .owner
+            .read(cx)
+            .saved_workspace_for_edit(workspace)
+            .map_err(anyhow::Error::msg)?;
+        let key = gitterm_core::park::Key {
+            name: saved.name.clone(),
+            dir: saved.dir.clone(),
+        };
         let open = self
             .workspaces
             .iter()
             .filter(|w| w.on_bar() || w.parked.as_ref().is_some_and(|p| p.running))
             .map(|w| w.park_key(cx))
             .collect();
-        self.change_live_workspace(
+        self.change_live_workspace_for(
             crate::workspace_config::LiveWorkspaceAction::Resume {
                 key,
                 reopen: true,
@@ -3499,6 +3611,7 @@ impl crate::Shell {
                 open,
             },
             WorkspaceCompletion::ResumeChat(Box::new(request)),
+            Some(workspace),
             window,
             cx,
         );
@@ -3558,12 +3671,8 @@ impl crate::Shell {
                 self.select_workspace_id(workspace, window, cx);
                 self.resume_indexed_chat(id, Some(entry), mode, Some(workspace), window, cx)
             } else {
-                let key = gitterm_core::park::Key {
-                    name: saved.name.clone(),
-                    dir: saved.dir.clone(),
-                };
                 self.reopen_workspace_for_chat(
-                    key,
+                    workspace,
                     IndexedResume {
                         id: id.clone(),
                         entry: Some(entry),

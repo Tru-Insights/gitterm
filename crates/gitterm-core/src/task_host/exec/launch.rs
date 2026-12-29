@@ -344,6 +344,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         };
         let session_id = ticket.session_id().to_string();
         let guarded = self.terminals.uses_worker_guard();
+        let managed_acp = guarded
+            && ticket.worker().is_some()
+            && command.as_deref().is_some_and(|command| {
+                provider_for_command(command) == WorkerProvider::Antigravity
+            });
         let worker_launch_command = if guarded { command.clone() } else { None };
         let prepared = self.prepare_worker_command(
             command,
@@ -353,13 +358,24 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             &task,
             context,
         );
-        let (terminal, objective_delivery) = match prepared {
+        let (mut terminal, objective_delivery) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.host.abandon_launch(ticket);
                 return Err(error);
             }
         };
+        if managed_acp {
+            // Let the ACP adapter's exit drain the guarded PTY too. The
+            // interactive launch shell would otherwise stay at its prompt.
+            if let Some(command) = terminal.env.get_mut("GITTERM_STARTUP_CMD") {
+                command.insert_str(0, "exec ");
+            }
+            terminal.env.insert(
+                crate::task_commands::mcp_protocol::ACP_WORKER_AUTO_REPORT_ENV.into(),
+                "1".into(),
+            );
+        }
         let env = terminal
             .env
             .iter()
@@ -482,6 +498,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 identity_persisted: guarded || !launched_agent,
                 guarded,
                 guarding_delegation,
+                managed_acp,
+                acp_keep_open: false,
                 reported_final: false,
                 watchdog_reported: false,
                 prompt: Default::default(),
@@ -788,6 +806,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 identity_persisted: true,
                 guarded,
                 guarding_delegation,
+                managed_acp: false,
+                acp_keep_open: false,
                 reported_final: false,
                 watchdog_reported: false,
                 prompt: Default::default(),
@@ -1110,7 +1130,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     return Err(error);
                 }
                 Ok(true)
-                    if worker.shutdown_refused
+                    if (worker.shutdown_refused || worker.managed_acp)
                         && !self.workers.guard_stops.contains_key(&event.session_id) =>
                 {
                     self.workers.launched.remove(&event.session_id);
@@ -1136,10 +1156,12 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .is_some_and(|worker| worker.exit.is_some())
     }
 
-    pub fn forget_refused_guard_with_recorded_exit(&mut self, task: &str, session: &str) {
+    pub fn forget_drained_worker(&mut self, task: &str, session: &str) {
         if !self.workers.guard_stops.contains_key(session)
             && self.workers.launched.get(session).is_some_and(|worker| {
-                worker.task_id == task && worker.exited && worker.shutdown_refused
+                worker.task_id == task
+                    && worker.exited
+                    && (worker.shutdown_refused || worker.managed_acp)
             })
             && self.guard_exit_recorded(task, session)
         {
@@ -1197,6 +1219,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .map_err(|error| error.to_string())?;
         if let Err(error) = self.terminals.consume_guarded_exit(session) {
             eprintln!("[tasks] {task}: committed worker exit; {error}");
+        }
+        if let Some(delegation) = self
+            .workers
+            .launched
+            .get(session)
+            .filter(|worker| worker.managed_acp)
+            .and_then(|worker| worker.guarding_delegation.as_deref())
+        {
+            self.request_finished_prs(delegation);
         }
         Ok(true)
     }

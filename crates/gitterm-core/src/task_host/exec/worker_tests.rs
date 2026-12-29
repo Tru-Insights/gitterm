@@ -150,16 +150,23 @@ impl WorkerTerminals for FakeTerminals {
         })
     }
 }
-struct Sink;
+#[derive(Default)]
+struct Sink {
+    delivered: Mutex<Vec<DeliveryRequest>>,
+}
+const FIXTURE_PARENT: &str = "9fb83240-e1ee-42b9-ab22-f4deba365e8e";
 impl DeliverySink for Sink {
-    fn chat_state(&self, _: &str) -> Result<Option<DeliveryChatState>, String> {
-        Ok(None)
+    fn chat_state(&self, uid: &str) -> Result<Option<DeliveryChatState>, String> {
+        Ok((uid == FIXTURE_PARENT).then_some(DeliveryChatState { busy: false }))
     }
     fn receipt(&self, _: &str) -> Result<Option<DeliveryStatus>, String> {
         Ok(None)
     }
-    fn deliver(&self, _: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
-        Box::pin(async { Ok(DeliveryStatus::Held) })
+    fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
+        Box::pin(async move {
+            self.delivered.lock().unwrap().push(request);
+            Ok(DeliveryStatus::Delivered)
+        })
     }
 }
 #[derive(Default)]
@@ -205,7 +212,7 @@ fn fixture() -> (tempfile::TempDir, TestExecutor, DesktopSettings) {
     let mut executor = Executor::new(
         host,
         FakeTerminals::default(),
-        Sink,
+        Sink::default(),
         Arc::new(Callers::default()),
         root.path(),
         root.path().join("worktrees"),
@@ -287,7 +294,7 @@ fn configured_worker(
         NewDelegation {
             kind: DelegationKind::Implement,
             parent: DelegationParent {
-                session_uid: "parent".into(),
+                session_uid: FIXTURE_PARENT.into(),
                 chat_session_id: None,
                 workspace: "GitTerm".into(),
                 cwd: root,
@@ -1559,4 +1566,554 @@ fn fixture_worker_executables(root: &Path) -> (PathBuf, PathBuf) {
     let sibling = dir.join(format!("gitterm-v6-agent{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&sibling, "").unwrap();
     (exe, sibling)
+}
+
+#[cfg(unix)]
+async fn managed_acp(minutes: Option<u32>) -> (tempfile::TempDir, TestExecutor, String, String) {
+    let (root, mut executor, mut settings) = fixture();
+    executor.terminals.0.lock().unwrap().guarded = true;
+    settings.agent_presets[0].command = "agy".into();
+    let delegation = worker(&mut executor, "first", minutes);
+    let (exe, _) = fixture_worker_executables(root.path());
+    let mut launch_context = context(root.path(), &settings, &[]);
+    launch_context.test_executable = Some(&exe);
+    launch_context.notify_endpoint = "http://127.0.0.1:1234/notify";
+    let Started::Session(value) = executor
+        .launch_worker(&request("first"), &launch_context)
+        .await
+        .unwrap()
+    else {
+        panic!("expected managed ACP launch")
+    };
+    let session = value["session_id"].as_str().unwrap().to_owned();
+    let state = executor.terminals.0.lock().unwrap();
+    let env = &state.commands[0].0.env;
+    assert!(env["GITTERM_STARTUP_CMD"].starts_with("exec "));
+    assert_eq!(
+        env[crate::task_commands::mcp_protocol::ACP_WORKER_AUTO_REPORT_ENV],
+        "1"
+    );
+    drop(state);
+    (root, executor, session, delegation)
+}
+
+#[cfg(unix)]
+async fn acp_command(
+    executor: &mut TestExecutor,
+    operation: crate::task_mcp::TaskControlOperation,
+    caller: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let label = crate::preview::service::classify_operation(&operation).label;
+    let (commands, mut input) = command_channel();
+    let pending = commands
+        .enqueue(operation, caller.map(str::to_owned))
+        .unwrap();
+    let checkout = executor.host.services().state_root().to_path_buf();
+    if let Some(effect) = executor.host.dispatch_with_caller(
+        input.recv().await.unwrap(),
+        caller.map(|_| "first"),
+        caller.map(|_| checkout.as_path()),
+    ) {
+        assert!(executor.execute_effect(effect, label).await.is_empty());
+    }
+    pending.await
+}
+
+#[cfg(unix)]
+async fn acp_report(
+    executor: &mut TestExecutor,
+    session: &str,
+    status: &str,
+) -> Result<serde_json::Value, String> {
+    use crate::task_mcp::TaskControlOperation;
+    acp_command(executor, TaskControlOperation::UpdateHandoff(serde_json::from_value(
+        serde_json::json!({"task_id":"first", "session_id":session, "summary":"Explicit report", "status":status})
+    ).unwrap()), Some(session)).await
+}
+
+#[cfg(unix)]
+async fn acp_ended(
+    executor: &mut TestExecutor,
+    session: &str,
+    after_report_prompt: bool,
+    status: crate::chat::types::TurnStatus,
+) -> serde_json::Value {
+    use crate::task_mcp::{AcpWorkerTurn, TaskControlOperation, TaskSessionEventRequest};
+    acp_command(
+        executor,
+        TaskControlOperation::SessionEvent(TaskSessionEventRequest {
+            task_id: "first".into(),
+            session_id: session.into(),
+            event_type: "agent-turn-complete".into(),
+            acp: Some(AcpWorkerTurn {
+                after_report_prompt,
+                end: crate::tasks::AcpWorkerTurnEnd {
+                    status,
+                    last_message: "Last ACP message".into(),
+                },
+            }),
+        }),
+        None,
+    )
+    .await
+    .unwrap()["acp_action"]
+        .clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_worker_delivers_once_after_its_guard_drains() {
+    use crate::{
+        chat::types::TurnStatus,
+        tasks::{WorkerExitDisposition, WorkerExitReceipt},
+    };
+
+    for (followup, report, status, expected, summary) in [
+        (
+            false,
+            Some("done"),
+            TurnStatus::Completed,
+            "completed",
+            "Explicit report",
+        ),
+        (
+            true,
+            Some("blocked"),
+            TurnStatus::Completed,
+            "blocked",
+            "Explicit report",
+        ),
+        (
+            true,
+            None,
+            TurnStatus::Completed,
+            "failed",
+            "Last ACP message",
+        ),
+        (
+            false,
+            None,
+            TurnStatus::Failed("The model refused to continue.".into()),
+            "failed",
+            "The model refused to continue.",
+        ),
+        (
+            false,
+            None,
+            TurnStatus::Failed(" ".into()),
+            "failed",
+            "Antigravity turn failed",
+        ),
+        (
+            false,
+            Some("done"),
+            TurnStatus::Failed("fixture turn error".into()),
+            "completed",
+            "The Antigravity turn ended with an error.\n\nExplicit report",
+        ),
+        (
+            false,
+            Some("blocked"),
+            TurnStatus::Interrupted,
+            "blocked",
+            "The Antigravity turn was cancelled.\n\nExplicit report",
+        ),
+        (
+            false,
+            None,
+            TurnStatus::Interrupted,
+            "interrupted",
+            "Antigravity turn cancelled",
+        ),
+    ] {
+        let (root, mut executor, session, delegation) = managed_acp(None).await;
+        if followup {
+            assert_eq!(
+                acp_ended(&mut executor, &session, false, TurnStatus::Completed).await,
+                "report"
+            );
+        }
+        if let Some(report) = report {
+            assert_eq!(
+                acp_report(&mut executor, &session, report).await.unwrap()["delegation_id"],
+                delegation
+            );
+            assert!(acp_report(&mut executor, &session, report).await.is_err());
+        }
+        // Even a prompt-like tool output and a staged report leave the worker live.
+        let worker = &executor.workers.launched[&session];
+        executor
+            .terminals
+            .0
+            .lock()
+            .unwrap()
+            .screens
+            .insert(worker.id.clone(), "> ".into());
+        let time = Instant::now();
+        for now in [time, time + Duration::from_secs(65)] {
+            executor
+                .poll_task_watchdogs_at(root.path(), now, chrono::Utc::now())
+                .await
+                .unwrap();
+        }
+        executor.deliver_results(true).await.unwrap();
+        assert!(executor.sink.delivered.lock().unwrap().is_empty());
+        assert_eq!(executor.worker_slot_holders(), ["first"]);
+
+        assert_eq!(
+            acp_ended(&mut executor, &session, followup, status.clone()).await,
+            "close"
+        );
+        assert_eq!(
+            acp_ended(&mut executor, &session, followup, status).await,
+            "close"
+        );
+        executor.deliver_results(true).await.unwrap();
+        assert!(executor.sink.delivered.lock().unwrap().is_empty());
+
+        let worker = &executor.workers.launched[&session];
+        {
+            let mut terminals = executor.terminals.0.lock().unwrap();
+            terminals.receipt = Some(WorkerExitReceipt {
+                session_id: session.clone(),
+                leader: worker.identity.clone().unwrap(),
+                disposition: WorkerExitDisposition::Exited,
+                code: Some(0),
+                groups: Some(Vec::new()),
+                tracking: None,
+                tracking_failed: false,
+                checkout_busy: false,
+            });
+            for _ in 0..2 {
+                terminals
+                    .sender
+                    .as_ref()
+                    .unwrap()
+                    .send(WorkerExit {
+                        id: worker.id.clone(),
+                        session_id: session.clone(),
+                        code: Some(0),
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(executor.drain_worker_exits().unwrap(), 1);
+        assert!(executor.workers.worker_id(&session).is_none());
+        assert!(executor.worker_slot_holders().is_empty());
+        executor.deliver_results(true).await.unwrap();
+        *executor.host.store_mut() = Some(TaskStore::load(root.path().join("tasks.json")).unwrap());
+        executor.deliver_results(true).await.unwrap();
+        let delivered = executor.sink.delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].session_uid, FIXTURE_PARENT);
+        assert!(delivered[0].prompt.contains(summary));
+        let store = executor.host.store().as_ref().unwrap();
+        executor
+            .check_worker_drain(store.get("first").unwrap())
+            .unwrap();
+        let result = store.delegation(&delegation).unwrap();
+        assert_eq!(result.status.label(), expected);
+        assert_eq!(
+            result
+                .result
+                .as_ref()
+                .unwrap()
+                .handoff
+                .as_ref()
+                .unwrap()
+                .summary,
+            summary
+        );
+        assert!(result.is_delivered());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_worker_replays_turn_actions_without_restarting_the_deadline() {
+    use crate::chat::types::TurnStatus;
+
+    let (root, mut executor, session, _) = managed_acp(None).await;
+    let path = root.path().join("tasks.json");
+    assert_eq!(
+        acp_ended(&mut executor, &session, false, TurnStatus::Completed).await,
+        "report"
+    );
+    acp_report(&mut executor, &session, "blocked")
+        .await
+        .unwrap();
+    let staged = std::fs::read(&path).unwrap();
+    *executor.host.store_mut() = Some(TaskStore::load(&path).unwrap());
+    assert_eq!(
+        acp_ended(&mut executor, &session, false, TurnStatus::Completed).await,
+        "report"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), staged);
+    assert_eq!(
+        acp_ended(&mut executor, &session, true, TurnStatus::Completed).await,
+        "close"
+    );
+    let closed = std::fs::read(&path).unwrap();
+    assert_eq!(
+        acp_ended(&mut executor, &session, true, TurnStatus::Interrupted).await,
+        "close"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), closed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_worker_finishing_deadline_delivers_before_checkout_recovery() {
+    use crate::{
+        chat::types::TurnStatus,
+        tasks::{WorkerExitDisposition, WorkerRecoveryEvidence, WorkerRecoveryReason},
+    };
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    for (restart, report, expected_status, expected_text) in [
+        (false, Some("blocked"), "blocked", "Explicit report"),
+        (true, Some("done"), "completed", "Explicit report"),
+        (true, None, "failed", "Last ACP message"),
+    ] {
+        let (root, mut executor, session, delegation) = managed_acp(Some(1)).await;
+        if let Some(report) = report {
+            acp_report(&mut executor, &session, report).await.unwrap();
+        } else {
+            assert_eq!(
+                acp_ended(&mut executor, &session, false, TurnStatus::Completed).await,
+                "report"
+            );
+        }
+        assert_eq!(
+            acp_ended(
+                &mut executor,
+                &session,
+                report.is_none(),
+                TurnStatus::Completed
+            )
+            .await,
+            "close"
+        );
+        let path = root.path().join("tasks.json");
+        let mut store = TaskStore::load(&path).unwrap();
+        let task = store.get("first").unwrap();
+        let closed_at = DateTime::parse_from_rfc3339(&task.updated_at).unwrap();
+        let deadline = DateTime::<Utc>::from_timestamp_millis(
+            store
+                .delegation(&delegation)
+                .unwrap()
+                .acp_close_deadline_unix_ms
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            deadline.timestamp_millis() - closed_at.timestamp_millis(),
+            180_000
+        );
+        let target = store
+            .worker_recovery_target_for_session("first", &session)
+            .unwrap();
+        if restart {
+            store
+                .reconcile_worker_recovery(
+                    &[(
+                        target.clone(),
+                        WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::TrackedGroupsLive),
+                    )],
+                    &closed_at.to_rfc3339(),
+                    true,
+                    None,
+                    || Ok(()),
+                )
+                .unwrap();
+            executor.workers.launched.clear();
+        }
+        *executor.host.store_mut() = Some(store);
+        executor
+            .expire_worker_limits_at(deadline - TimeDelta::milliseconds(1))
+            .unwrap();
+        executor.deliver_results(true).await.unwrap();
+        assert!(executor.sink.delivered.lock().unwrap().is_empty());
+
+        executor.expire_worker_limits_at(deadline).unwrap();
+        executor.deliver_results(true).await.unwrap();
+        let store = executor.host.store().as_ref().unwrap();
+        let result = store.delegation(&delegation).unwrap();
+        assert_eq!(result.status.label(), expected_status);
+        assert!(result.worker_recovery_required);
+        assert!(result.is_delivered());
+        assert!(store.worker_recovery_is_current(&target));
+        if !restart {
+            let ready = executor.host.final_workers_ready(&[], true);
+            // This fixture refuses guarded stops, simulating a checkout that
+            // cannot immediately be drained by the normal stop path.
+            assert!(executor.close_final_workers(&ready).await.is_err());
+            assert!(executor.workers.launched[&session].shutdown_refused);
+        }
+        let store = executor.host.store().as_ref().unwrap();
+        assert!(executor
+            .check_worker_drain(store.get("first").unwrap())
+            .is_err());
+
+        let mut store = TaskStore::load(&path).unwrap();
+        store
+            .reconcile_worker_recovery(
+                &[(
+                    target,
+                    WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Stopped),
+                )],
+                &deadline.to_rfc3339(),
+                false,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .delegation(&delegation)
+                .unwrap()
+                .worker_recovery_required
+        );
+        executor
+            .check_worker_drain(store.get("first").unwrap())
+            .unwrap();
+        *executor.host.store_mut() = Some(store);
+        executor
+            .expire_worker_limits_at(deadline + TimeDelta::seconds(1))
+            .unwrap();
+        executor.deliver_results(true).await.unwrap();
+        let delivered = executor.sink.delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].prompt.contains(expected_text));
+        if report.is_some() {
+            assert!(delivered[0]
+                .prompt
+                .contains("The worker session reached its three-minute finishing deadline."));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_worker_work_time_limit_keeps_a_staged_report_without_turn_end() {
+    use chrono::{TimeDelta, Utc};
+
+    let (_root, mut executor, session, delegation) = managed_acp(Some(1)).await;
+    acp_report(&mut executor, &session, "blocked")
+        .await
+        .unwrap();
+    executor
+        .expire_worker_limits_at(Utc::now() + TimeDelta::minutes(2))
+        .unwrap();
+    executor.deliver_results(true).await.unwrap();
+    let store = executor.host.store().as_ref().unwrap();
+    let result = store.delegation(&delegation).unwrap();
+    assert_eq!(result.status, DelegationStatus::Blocked);
+    assert!(result.worker_recovery_required);
+    let delivered = executor.sink.delivered.lock().unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0]
+        .prompt
+        .contains("The worker session reached its time limit.\n\nExplicit report"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_worker_recovery_delivers_the_staged_report_once() {
+    use crate::{
+        chat::types::TurnStatus,
+        tasks::{WorkerExitDisposition, WorkerRecoveryEvidence, WorkerRecoveryReason},
+    };
+
+    for (evidence, restart, note) in [
+        (
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted),
+            true,
+            "The agent restarted before the worker session closed.",
+        ),
+        (
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::TrackedGroupsLive),
+            true,
+            "The agent restarted before the worker session closed.",
+        ),
+        (
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Exited),
+            false,
+            "The Antigravity adapter exited before confirming the turn ended.",
+        ),
+    ] {
+        let (root, mut executor, session, delegation) = managed_acp(None).await;
+        assert_eq!(
+            acp_ended(&mut executor, &session, false, TurnStatus::Completed).await,
+            "report"
+        );
+        acp_report(&mut executor, &session, "done").await.unwrap();
+        let path = root.path().join("tasks.json");
+        let mut store = TaskStore::load(&path).unwrap();
+        let target = store
+            .worker_recovery_target_for_session("first", &session)
+            .unwrap();
+        let observations = [(target, evidence)];
+        let now = chrono::Utc::now().to_rfc3339();
+        // A worker seen alive is still finishing its own turn.
+        let live = [(
+            observations[0].0.clone(),
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
+        )];
+        store
+            .reconcile_worker_recovery(&live, &now, restart, None, || Ok(()))
+            .unwrap();
+        let row = store.delegation(&delegation).unwrap();
+        assert!(row.status.is_active() && row.result.is_none());
+        store
+            .reconcile_worker_recovery(&observations, &now, restart, None, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            store.delegation(&delegation).unwrap().status,
+            DelegationStatus::Completed
+        );
+        executor.workers.launched.clear();
+        *executor.host.store_mut() = Some(store);
+        executor.deliver_results(true).await.unwrap();
+        let mut reopened = TaskStore::load(&path).unwrap();
+        reopened
+            .reconcile_worker_recovery(&observations, &now, false, None, || Ok(()))
+            .unwrap();
+        *executor.host.store_mut() = Some(reopened);
+        executor.deliver_results(true).await.unwrap();
+        let delivered = executor.sink.delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0]
+            .prompt
+            .contains(&format!("{note}\n\nExplicit report")));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_worker_stop_tracking_keeps_the_terminal_open() {
+    let (_root, mut executor, session, delegation) = managed_acp(None).await;
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .cancel_delegation(&delegation, &chrono::Utc::now().to_rfc3339())
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            acp_ended(
+                &mut executor,
+                &session,
+                false,
+                crate::chat::types::TurnStatus::Completed
+            )
+            .await,
+            "keep_open"
+        );
+    }
+    assert!(executor.workers.worker_id(&session).is_some());
+    assert!(executor.workers.needs_input(&session));
+    executor.deliver_results(true).await.unwrap();
+    assert!(executor.sink.delivered.lock().unwrap().is_empty());
 }

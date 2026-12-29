@@ -339,6 +339,22 @@ pub struct TaskSessionEventRequest {
     pub session_id: String,
     /// The notify payload's `type` field, e.g. "agent-turn-complete".
     pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpWorkerTurn>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AcpWorkerTurn {
+    pub after_report_prompt: bool,
+    pub end: crate::tasks::AcpWorkerTurnEnd,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpWorkerAction {
+    Report,
+    Close,
+    KeepOpen,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -776,27 +792,32 @@ struct NotifyQuery {
 
 /// Receives a harness notify payload (Codex `notify` runs a program with
 /// one JSON argument; GitTerm's injected program POSTs it here). Task
-/// identity is trusted from the injected URL, the payload only for its
-/// `type` — everything else stays opaque.
+/// identity comes from the injected URL. ACP adapters also send the result
+/// of their completed prompt. Other notify payload fields stay opaque.
 #[cfg(feature = "agent-host")]
 async fn notify_session_event(
     State(state): State<NotifyState>,
     axum::extract::Query(query): axum::extract::Query<NotifyQuery>,
     body: String,
 ) -> Response {
-    let event_type = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|payload| {
-            payload
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
+    let mut payload: Value = serde_json::from_str(&body).unwrap_or_default();
+    let event_type = payload["type"].as_str().unwrap_or_default().to_owned();
+    let acp = if event_type == "agent-turn-complete" && !payload["acp"].is_null() {
+        match serde_json::from_value::<AcpWorkerTurn>(payload["acp"].take()) {
+            Ok(mut turn) => {
+                turn.end.truncate_text();
+                Some(turn)
+            }
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid ACP completion").into_response(),
+        }
+    } else {
+        None
+    };
     let request = TaskSessionEventRequest {
         task_id: query.task_id,
         session_id: query.session_id,
         event_type,
+        acp,
     };
     match dispatch_operation(
         &state.commands,
@@ -2049,6 +2070,62 @@ mod tests {
             .expect("task MCP server did not shut down")
             .expect("task MCP task panicked")
             .expect("task MCP server returned an error");
+    }
+
+    #[tokio::test]
+    async fn notify_route_caps_acp_message_and_failure_text_at_utf8_boundaries() {
+        use crate::{chat::types::TurnStatus, tasks::ACP_WORKER_TURN_TEXT_MAX_BYTES};
+
+        let (commands, mut requests) = command_channel();
+        let (connection, server) = prepare(
+            "acp-notify-test",
+            commands,
+            refused_html_preview(),
+            TEST_SERVER_VERSION,
+        )
+        .unwrap();
+        let url = format!(
+            "{}?task_id=task&session_id=session",
+            connection.notify_endpoint()
+        );
+        let server_task = tokio::spawn(server.run());
+        let prefix = "x".repeat(ACP_WORKER_TURN_TEXT_MAX_BYTES - 1);
+        let oversized = format!("{prefix}éextra");
+        let payload = serde_json::json!({
+            "type": "agent-turn-complete",
+            "acp": {
+                "after_report_prompt": false,
+                "end": {
+                    "status": TurnStatus::Failed(oversized.clone()),
+                    "last_message": oversized,
+                },
+            },
+        });
+        let responder = tokio::spawn(async move {
+            let envelope = requests.recv().await.expect("missing bridged notify");
+            let TaskControlOperation::SessionEvent(request) = envelope.operation else {
+                panic!("expected an ACP notify event");
+            };
+            let end = request.acp.unwrap().end;
+            assert_eq!(end.last_message, prefix);
+            assert_eq!(end.status, TurnStatus::Failed(prefix));
+            envelope
+                .reply
+                .send(Ok(serde_json::json!({"acp_action": "close"})));
+        });
+        let response = hyper::Client::new()
+            .request(
+                hyper::Request::post(url)
+                    .header("Authorization", format!("Bearer {}", connection.token))
+                    .body(hyper::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        responder.await.unwrap();
+        drop(connection);
+        server_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
