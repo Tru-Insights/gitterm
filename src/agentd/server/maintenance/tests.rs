@@ -163,3 +163,96 @@ async fn failed_sweep_does_not_record_completion() {
     .await;
     assert!(!stamp.exists());
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn hourly_maintenance_continues_while_an_archive_reply_is_late() {
+    use crate::agentd::task_panel::archive_tests::{end_worker_round, stopped_task};
+    use gitterm_core::tasks::TaskLifecycle;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let desktop = fixture.path().canonicalize().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let service = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(desktop.clone())
+        .with_health(agent.path())
+        .with_local_host(agent.path(), "owner-token".into())
+        .unwrap();
+    service
+        .local
+        .as_ref()
+        .unwrap()
+        .0
+        .install_catalog_fixture(&desktop, agent.path());
+    let service = service.with_task_host(agent.path()).unwrap();
+    let owner = service.task_host().unwrap();
+    let activity = service.health_activity().clone();
+    let mut updates = owner.work_task_updates();
+    let task = stopped_task(0, &desktop);
+    let (committed, mut archive_commit) = tokio::sync::watch::channel(false);
+    let (release, stalled) = std::sync::mpsc::channel();
+    let stalled = std::sync::Mutex::new(stalled);
+    let revision = owner
+        .update_test_task_store(|store| {
+            store.insert(task.clone()).unwrap();
+            end_worker_round(store, &task, "2026-01-02T00:00:00Z");
+            store.add_commit_observer(move |_, _, _| {
+                committed.send_replace(true);
+                let _ = stalled.lock().unwrap().recv();
+            });
+            store.revision()
+        })
+        .await;
+    let stamp = agent.path().join(SWEEP_STAMP);
+    let before = (chrono::Utc::now().timestamp() - 60).to_string();
+    fs::write(&stamp, &before).unwrap();
+
+    let stopping = CancellationToken::new();
+    let (_send, closed) = mpsc::unbounded_channel();
+    time::pause();
+    let job = tokio::spawn(run(service, desktop, None, stopping.clone(), closed));
+    tokio::task::yield_now().await;
+    assert_eq!(
+        owner
+            .update_test_task_store(|store| store.get(&task.task_id).unwrap().lifecycle)
+            .await,
+        TaskLifecycle::Stopped
+    );
+    time::advance(PERIOD).await;
+    time::timeout(
+        Duration::from_secs(5),
+        archive_commit.wait_for(|committed| *committed),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    time::advance(ARCHIVE_WAIT - Duration::from_secs(1)).await;
+    assert_eq!(fs::read_to_string(&stamp).unwrap(), before);
+    time::advance(Duration::from_secs(1)).await;
+    time::resume();
+    time::timeout(Duration::from_secs(5), async {
+        while fs::read_to_string(&stamp).unwrap() == before {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("snapshot sweep must finish before the task loop resumes");
+    assert_eq!(activity.task_work_count(), 1);
+    release.send(()).unwrap();
+    time::timeout(
+        Duration::from_secs(5),
+        updates.wait_for(|event| event.store_revision > revision),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        owner
+            .update_test_task_store(|store| store.get(&task.task_id).unwrap().lifecycle)
+            .await,
+        TaskLifecycle::Archived
+    );
+    stopping.cancel();
+    job.await.unwrap();
+    owner.shutdown().await.unwrap();
+}

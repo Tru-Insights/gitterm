@@ -75,7 +75,6 @@ impl Decision {
                 mcp_ready: false,
                 link_generation: String::new(),
                 workers: vec![],
-                archive_busy_tasks: vec![],
                 revision: None,
                 progress: Default::default(),
                 progress_views: Default::default(),
@@ -90,7 +89,6 @@ pub(super) struct Mirror {
     pub mcp_ready: bool,
     pub link_generation: String,
     pub workers: Vec<TaskWorkerRow>,
-    pub archive_busy_tasks: Vec<String>,
     revision: Option<u64>,
     progress: std::collections::HashMap<String, TaskProgressRow>,
     progress_views: std::collections::HashMap<String, std::collections::HashSet<gpui::EntityId>>,
@@ -124,8 +122,6 @@ pub(crate) struct DurableStoreChanged(
 impl gpui::EventEmitter<DurableStoreChanged> for TaskHostOwner {}
 pub(crate) struct MirrorWorkersChanged;
 impl gpui::EventEmitter<MirrorWorkersChanged> for TaskHostOwner {}
-pub(crate) struct ArchiveBusyTasksChanged(pub(crate) Vec<String>);
-impl gpui::EventEmitter<ArchiveBusyTasksChanged> for TaskHostOwner {}
 
 pub(super) fn hello() -> Hello {
     Hello {
@@ -602,17 +598,10 @@ impl TaskHostOwner {
         self.mirror.as_mut().is_some_and(|mirror| {
             let had_workers = !mirror.workers.is_empty();
             mirror.workers.clear();
-            mirror.archive_busy_tasks.clear();
             mirror.revision = None;
             had_workers
         })
     }
-    pub(crate) fn archive_busy_tasks(&self) -> &[String] {
-        self.mirror
-            .as_ref()
-            .map_or(&[], |mirror| &mirror.archive_busy_tasks)
-    }
-
     pub(crate) fn mirror_worker_rows(&self) -> Option<&[TaskWorkerRow]> {
         self.mirror.as_ref().map(|mirror| mirror.workers.as_slice())
     }
@@ -639,15 +628,6 @@ impl TaskHostOwner {
         mirror.revision = Some(snapshot.revision);
         if workers_changed {
             mirror.workers = snapshot.workers;
-        }
-        if mirror.archive_busy_tasks != snapshot.archive_busy_task_ids {
-            let previous = std::mem::replace(
-                &mut mirror.archive_busy_tasks,
-                snapshot.archive_busy_task_ids,
-            );
-            if !workers_changed && !store_changed {
-                cx.emit(ArchiveBusyTasksChanged(previous));
-            }
         }
         let mut mcp_ready_changed = false;
         if !snapshot.subsystems.is_empty() {

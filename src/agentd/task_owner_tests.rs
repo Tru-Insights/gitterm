@@ -108,7 +108,7 @@ async fn archive_finished_rechecks_the_folder_at_action_time() {
         action: Some(host_action_request::Action::ArchiveFinishedTasks(
             ArchiveFinishedTasksAction {
                 workspace: Some(scope),
-                stopped: None,
+                stopped_task_ids: Vec::new(),
             },
         )),
     };
@@ -223,10 +223,10 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
         .map(|id| {
             fixture(
                 id,
-                if id % 2 == 0 {
-                    TaskLifecycle::Stopped
-                } else {
-                    TaskLifecycle::Interrupted
+                match id {
+                    0 => TaskLifecycle::Failed,
+                    id if id % 2 == 0 => TaskLifecycle::Stopped,
+                    _ => TaskLifecycle::Interrupted,
                 },
             )
         })
@@ -286,16 +286,39 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
                 updated_at: now.into(),
             });
             store.insert(draining).unwrap();
-            for (task, status) in [
-                (0, DelegationStatus::Interrupted),
-                (152, DelegationStatus::Running),
-                (155, DelegationStatus::Requested),
-            ] {
+            let mut held = fixture(1001, TaskLifecycle::Stopped);
+            held.worker_recovery_fences.push(WorkerRecoveryFence {
+                session_id: None,
+                delegation_id: None,
+                reason: WorkerRecoveryReason::MissingIdentity,
+            });
+            store.insert(held).unwrap();
+            let mut manual = fixture(1002, TaskLifecycle::Stopped);
+            manual.created_by = Some(TaskCreator {
+                kind: TaskCreatorKind::Manual,
+                session_id: None,
+                harness_label: None,
+                created_at: now.into(),
+            });
+            store.insert(manual).unwrap();
+            store.insert(fixture(1003, TaskLifecycle::Stopped)).unwrap();
+            for task in (0..=157).chain(1000..=1002) {
+                let status = match task {
+                    152 => DelegationStatus::Running,
+                    155 => DelegationStatus::Requested,
+                    157 => DelegationStatus::Completed,
+                    _ => DelegationStatus::Interrupted,
+                };
                 let mut delegation = Delegation::new_requested(
                     NewDelegation {
                         kind: DelegationKind::Implement,
                         parent: DelegationParent {
-                            session_uid: FIXTURE_PARENT_UID.into(),
+                            session_uid: if task == 154 {
+                                "fixture-other-chat"
+                            } else {
+                                FIXTURE_PARENT_UID
+                            }
+                            .into(),
                             chat_session_id: None,
                             workspace: "Fixture".into(),
                             cwd: workspace.clone(),
@@ -320,8 +343,28 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
                 }
                 let id = delegation.delegation_id.clone();
                 store.insert_delegation(delegation).unwrap();
-                if status == DelegationStatus::Interrupted {
-                    store.set_delegation_status(&id, status, now).unwrap();
+                match status {
+                    DelegationStatus::Interrupted => {
+                        store.set_delegation_status(&id, status, now).unwrap()
+                    }
+                    DelegationStatus::Completed => store
+                        .complete_delegation(
+                            &id,
+                            DelegationResult {
+                                handoff: Some(TaskHandoff {
+                                    summary: "Fixture worker finished".into(),
+                                    decisions: vec![],
+                                    next_steps: vec![],
+                                    blockers: vec![],
+                                    updated_by_session_id: None,
+                                    updated_at: now.into(),
+                                }),
+                                ..Default::default()
+                            },
+                            now,
+                        )
+                        .unwrap(),
+                    _ => {}
                 }
             }
             (store.tasks().to_vec(), store.delegations().to_vec())
@@ -354,23 +397,35 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
     // Wait for the agent's worker snapshot to pick up the fixture writes.
     let seed = watch.next().await.unwrap().unwrap();
     assert_eq!(seed.store_revision, expected_revision);
-    assert_eq!(seed.archive_busy_task_ids, ["fixture-151", "fixture-156"]);
 
-    let action = HostActionRequest {
+    let request_action = |stopped_task_ids| HostActionRequest {
         action: Some(host_action_request::Action::ArchiveFinishedTasks(
             ArchiveFinishedTasksAction {
                 workspace: None,
-                stopped: Some(StoppedTaskArchive {
-                    workspace: Some(TaskWorkspaceScope {
-                        dir: workspace.to_str().unwrap().into(),
-                        root: workspace.to_str().unwrap().into(),
-                        remote_id: None,
-                    }),
-                    workspace_uid: Some(uid.into()),
-                }),
+                stopped_task_ids,
             },
         )),
     };
+    for ids in [
+        vec![],
+        vec!["fixture-0".into(), "unknown".into()],
+        vec!["fixture-0".into(), "fixture-1002".into()],
+        vec!["fixture-0".into(), "fixture-1003".into()],
+        vec!["fixture-0".into(); 4097],
+    ] {
+        assert!(service
+            .host_action(request(request_action(ids)))
+            .await
+            .is_err());
+    }
+    assert!(commits.lock().unwrap().is_empty());
+    let action = request_action(
+        (0..=157)
+            .filter(|id| *id != 154)
+            .chain(1000..=1001)
+            .map(|id| format!("fixture-{id}"))
+            .collect(),
+    );
     let submit = |action| async {
         let reply = service
             .host_action(request(action))
@@ -382,7 +437,14 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
     let archived = submit(action.clone()).await;
     let expected_ids: Vec<_> = (0..150).map(|id| format!("fixture-{id}")).collect();
     assert_eq!(archived["archived"], serde_json::json!(expected_ids));
-    assert_eq!(archived["errors"], serde_json::json!([]));
+    assert!(archived["errors"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("7 workers"));
+    assert_eq!(
+        archived["errors"][1],
+        "Some requested workers are no longer stopped."
+    );
     let change = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = watch.next().await.unwrap().unwrap();
@@ -425,7 +487,10 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
 
     let repeat = submit(action).await;
     assert_eq!(repeat["archived"], serde_json::json!([]));
-    assert!(repeat["errors"][0].as_str().unwrap().starts_with("6 tasks"));
+    assert!(repeat["errors"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("7 workers"));
     assert_eq!(
         owner.update_test_task_store(|store| store.revision()).await,
         change.store_revision
@@ -447,6 +512,356 @@ async fn archive_stopped_is_scoped_atomic_and_retry_safe() {
     assert_eq!(*commits.lock().unwrap(), [(150, 0)]);
     drop(watch);
     owner.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn archive_old_workers_is_batched_global_and_retry_safe() {
+    use super::super::task_panel::archive_tests::{end_worker_round, stopped_task};
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = desktop.path().canonicalize().unwrap();
+    let service = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(root.clone())
+        .with_local_host(agent.path(), "owner-token".into())
+        .unwrap()
+        .with_task_host(agent.path())
+        .unwrap();
+    let owner = service.task_host().unwrap();
+    let now = chrono::Utc::now();
+    let boundary = (now - chrono::TimeDelta::hours(24)).to_rfc3339();
+    let recent = (now - chrono::TimeDelta::hours(23)).to_rfc3339();
+    let now = now.to_rfc3339();
+    let old = "2026-01-02T00:00:00Z";
+    let sentinel = root.join("fixture-history.txt");
+    std::fs::write(&sentinel, "preserved").unwrap();
+    let commits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = commits.clone();
+    let (tasks, delegations, revision) = owner
+        .update_test_task_store(|store| {
+            for id in 0..9 {
+                let mut task = stopped_task(id, &root);
+                if matches!(id, 0 | 8) {
+                    task.lifecycle = TaskLifecycle::Failed;
+                }
+                task.workspace_uid = Some(format!("10000000-0000-4000-8000-{id:012}"));
+                task.updated_at = if id == 3 { old.into() } else { now.clone() };
+                if id == 3 {
+                    task.attempts.push(TaskExecutionAttempt {
+                        attempt_id: "manual-attempt".into(),
+                        executor: task.executor.clone(),
+                        harness: None,
+                        state: AttemptState::Stopped,
+                        started_at: task.created_at.clone(),
+                        ended_at: Some(old.into()),
+                        session_ref: None,
+                        failure: None,
+                        extra: Default::default(),
+                    });
+                }
+                if id == 7 {
+                    task.created_by = Some(TaskCreator {
+                        kind: TaskCreatorKind::Manual,
+                        session_id: None,
+                        harness_label: None,
+                        created_at: task.created_at.clone(),
+                    });
+                }
+                store.insert(task.clone()).unwrap();
+                match id {
+                    0 => end_worker_round(store, &task, &boundary),
+                    2 | 3 => {} // Person-made tasks, including one stopped for days.
+                    4 => {
+                        end_worker_round(store, &task, old);
+                        end_worker_round(store, &task, &now);
+                    }
+                    5 => {
+                        end_worker_round(store, &task, old);
+                        end_worker_round(store, &task, "malformed outcome");
+                    }
+                    6 => {
+                        end_worker_round(store, &task, &now);
+                        end_worker_round(store, &task, old);
+                    }
+                    8 => end_worker_round(store, &task, &recent),
+                    _ => end_worker_round(store, &task, old),
+                }
+            }
+            store.add_commit_observer(move |_, tasks, delegations| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((tasks.len(), delegations.len()));
+            });
+            (
+                store.tasks().to_vec(),
+                store.delegations().to_vec(),
+                store.revision(),
+            )
+        })
+        .await;
+
+    assert!(matches!(
+        owner.archive_old_workers().await,
+        Err(super::super::task_panel::AutomaticArchiveError::CatalogUnavailable(_))
+    ));
+    assert!(commits.lock().unwrap().is_empty());
+    assert_eq!(
+        owner.update_test_task_store(|store| store.revision()).await,
+        revision
+    );
+    service
+        .local
+        .as_ref()
+        .unwrap()
+        .0
+        .install_catalog_fixture(&root, agent.path());
+
+    let mut watch = service
+        .watch_tasks(request(WatchTasksRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while watch.next().await.unwrap().unwrap().store_revision != revision {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(owner.archive_old_workers().await.unwrap(), 3);
+    let change = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = watch.next().await.unwrap().unwrap();
+            if event.store_revision > revision {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(change.durable_changes.unwrap().tasks.len(), 3);
+    let actual = TaskStore::load_read_only(owner.task_store_path()).unwrap();
+    assert_eq!(actual.delegations(), delegations);
+    for (id, before) in tasks.iter().enumerate() {
+        let after = actual.get(&before.task_id).unwrap();
+        if matches!(id, 0 | 1 | 6) {
+            assert_eq!(after.lifecycle, TaskLifecycle::Archived);
+            assert_eq!(after.worktree, before.worktree);
+            assert_eq!(after.branch, before.branch);
+            assert_eq!(after.sessions, before.sessions);
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "preserved");
+    assert_eq!(owner.archive_old_workers().await.unwrap(), 0);
+    assert_eq!(
+        owner.update_test_task_store(|store| store.revision()).await,
+        change.store_revision
+    );
+    assert_eq!(*commits.lock().unwrap(), [(3, 0)]);
+    owner.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn archive_startup_waits_for_task_ownership() {
+    use super::super::task_panel::archive_tests::{end_worker_round, stopped_task};
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = desktop.path();
+    let mut store = TaskStore::load(root.join("tasks.json")).unwrap();
+    let task = stopped_task(0, root);
+    store.insert(task.clone()).unwrap();
+    end_worker_round(&mut store, &task, "2026-01-02T00:00:00Z");
+    let held = StateLock::acquire_named(root, TASK_LOCK_FILE).unwrap();
+    let service = service(root, agent.path());
+    assert!(service.task_host().is_none());
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let retry = tokio::spawn(
+        service
+            .clone()
+            .retry_task_host(agent.path().into(), stopping),
+    );
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(8), retry)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let owner = service.task_host().unwrap();
+    let actual = TaskStore::load_read_only(owner.task_store_path()).unwrap();
+    assert_eq!(
+        actual.get(&task.task_id).unwrap().lifecycle,
+        TaskLifecycle::Archived
+    );
+    owner.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn archive_startup_retries_until_catalog_appears() {
+    use super::super::task_panel::{
+        archive_tests::{end_worker_round, stopped_task},
+        AutomaticArchiveError,
+    };
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = desktop.path().canonicalize().unwrap();
+    let service = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(root.clone())
+        .with_local_host(agent.path(), "owner-token".into())
+        .unwrap()
+        .with_task_host(agent.path())
+        .unwrap();
+    let owner = service.task_host().unwrap();
+    let task = stopped_task(0, &root);
+    owner
+        .update_test_task_store(|store| {
+            store.insert(task.clone()).unwrap();
+            end_worker_round(store, &task, "2026-01-02T00:00:00Z");
+        })
+        .await;
+
+    let startup = service
+        .clone()
+        .retry_task_host(agent.path().into(), Default::default());
+    tokio::pin!(startup);
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    // This request follows the first startup pass on the same task loop.
+    assert!(matches!(
+        owner.archive_old_workers().await,
+        Err(AutomaticArchiveError::CatalogUnavailable(_))
+    ));
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    service
+        .local
+        .as_ref()
+        .unwrap()
+        .0
+        .install_catalog_fixture(&root, agent.path());
+    tokio::time::timeout(Duration::from_secs(10), startup)
+        .await
+        .unwrap()
+        .unwrap();
+    let actual = TaskStore::load_read_only(owner.task_store_path()).unwrap();
+    assert_eq!(
+        actual.get(&task.task_id).unwrap().lifecycle,
+        TaskLifecycle::Archived
+    );
+    owner.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn archive_startup_releases_pre_boot_recovery_then_archives_once() {
+    use super::super::task_panel::archive_tests::{stopped_task, worker_round};
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = desktop.path().canonicalize().unwrap();
+    let idle = root.join("idle");
+    let occupied = root.join("occupied");
+    fs::create_dir(&idle).unwrap();
+    fs::create_dir(&occupied).unwrap();
+    let mut process = tokio::process::Command::new("/bin/sleep")
+        .arg("60")
+        .current_dir(&occupied)
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut document = TaskStoreDocument::default();
+    let old = "2000-01-01T00:00:00Z";
+    for (id, checkout) in [&idle, &occupied].into_iter().enumerate() {
+        let mut task = stopped_task(id, &root);
+        task.lifecycle = TaskLifecycle::Failed;
+        task.worktree.path = Some(checkout.clone());
+        task.attempts.push(TaskExecutionAttempt {
+            attempt_id: format!("attempt-{id}"),
+            executor: ExecutorTarget::Local,
+            harness: None,
+            state: AttemptState::Failed,
+            started_at: old.into(),
+            ended_at: Some(old.into()),
+            session_ref: None,
+            failure: None,
+            extra: Default::default(),
+        });
+        let mut delegation = worker_round(&task, old);
+        delegation.status = DelegationStatus::Interrupted;
+        delegation.worker_recovery_required = true;
+        task.worker_recovery_fences.push(WorkerRecoveryFence {
+            session_id: None,
+            delegation_id: Some(delegation.delegation_id.clone()),
+            reason: WorkerRecoveryReason::MissingSession,
+        });
+        document.tasks.push(task);
+        document.delegations.push(delegation);
+    }
+    fs::write(
+        root.join("tasks.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    let (archivable, busy) = (&document.tasks[0].task_id, &document.tasks[1].task_id);
+    let task_service = service(&root, agent.path());
+    let owner = task_service.task_host().unwrap();
+    let store_path = owner.task_store_path().to_owned();
+    let recovered = TaskStore::load_read_only(&store_path).unwrap();
+    let holds = &recovered.get(archivable).unwrap().worker_recovery_fences;
+    assert!(holds.is_empty(), "idle checkout still held: {holds:?}");
+    let delegation = &recovered.delegations()[0];
+    assert!(!delegation.worker_recovery_required);
+    assert!(delegation.result.is_none());
+    assert!(!delegation.has_result());
+    assert_eq!(delegation.updated_at, document.delegations[0].updated_at);
+    assert!(recovered.pending_agent_deliveries().is_empty());
+    assert_eq!(
+        recovered.get(archivable).unwrap().lifecycle,
+        TaskLifecycle::Failed
+    );
+    assert!(matches!(
+        recovered.get(busy).unwrap().worker_recovery_fences[0].reason,
+        WorkerRecoveryReason::CheckoutInUse { pid, .. } if Some(pid) == process.id()
+    ));
+    task_service
+        .clone()
+        .retry_task_host(agent.path().into(), Default::default())
+        .await
+        .unwrap();
+    let archived = TaskStore::load_read_only(&store_path).unwrap();
+    assert_eq!(
+        archived.get(archivable).unwrap().lifecycle,
+        TaskLifecycle::Archived
+    );
+    assert_eq!(
+        archived.get(archivable).unwrap().attempts[0]
+            .ended_at
+            .as_deref(),
+        Some(old)
+    );
+    assert_eq!(&archived.delegations()[0], delegation);
+    assert_eq!(archived.get(busy).unwrap().lifecycle, TaskLifecycle::Failed);
+    owner.shutdown().await.unwrap();
+
+    let saved = fs::metadata(&store_path).unwrap();
+    let task_service = task_service.with_task_host(agent.path()).unwrap();
+    let restarted = task_service.task_host().unwrap();
+    assert!(!Arc::ptr_eq(&owner, &restarted));
+    task_service
+        .retry_task_host(agent.path().into(), Default::default())
+        .await
+        .unwrap();
+    let after = fs::metadata(&store_path).unwrap();
+    assert_eq!(after.ino(), saved.ino());
+    assert_eq!(after.modified().unwrap(), saved.modified().unwrap());
+    restarted.shutdown().await.unwrap();
+    process.kill().await.unwrap();
 }
 
 #[tokio::test]

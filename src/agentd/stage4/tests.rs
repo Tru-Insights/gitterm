@@ -315,12 +315,18 @@ async fn floor_refuses_unnamed_local_desktop_handshakes() {
 
 #[test]
 fn archive_stopped_request_is_fail_closed_for_older_agents() {
-    use crate::agentd::protocol::v6::{
-        ArchiveFinishedTasksAction, StoppedTaskArchive, TaskWorkspaceScope,
-    };
+    use crate::agentd::protocol::v6::{ArchiveFinishedTasksAction, TaskWorkspaceScope};
 
     #[derive(Clone, PartialEq, prost::Message)]
     struct LegacyArchive {
+        #[prost(message, optional, tag = "1")]
+        workspace: Option<TaskWorkspaceScope>,
+        #[prost(message, optional, tag = "2")]
+        stopped: Option<LegacyStopped>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyStopped {
         #[prost(message, optional, tag = "1")]
         workspace: Option<TaskWorkspaceScope>,
     }
@@ -332,22 +338,27 @@ fn archive_stopped_request_is_fail_closed_for_older_agents() {
     };
     let stopped = ArchiveFinishedTasksAction {
         workspace: None,
-        stopped: Some(StoppedTaskArchive {
-            workspace: Some(workspace.clone()),
-            workspace_uid: None,
-        }),
+        stopped_task_ids: vec!["fixture-task".into()],
     };
     let old_request = LegacyArchive::decode(stopped.encode_to_vec().as_slice()).unwrap();
-    assert!(
-        old_request.workspace.is_none(),
-        "the old action must reject missing scope"
-    );
+    assert!(old_request.workspace.is_none() && old_request.stopped.is_none());
+
+    let legacy_stopped = LegacyArchive {
+        workspace: None,
+        stopped: Some(LegacyStopped {
+            workspace: Some(workspace.clone()),
+        }),
+    };
+    let decoded =
+        ArchiveFinishedTasksAction::decode(legacy_stopped.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded, ArchiveFinishedTasksAction::default());
 
     let old_request = LegacyArchive {
         workspace: Some(workspace.clone()),
+        stopped: None,
     };
     let finished =
         ArchiveFinishedTasksAction::decode(old_request.encode_to_vec().as_slice()).unwrap();
     assert_eq!(finished.workspace, Some(workspace));
-    assert!(finished.stopped.is_none());
+    assert!(finished.stopped_task_ids.is_empty());
 }

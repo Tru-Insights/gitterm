@@ -1429,6 +1429,7 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
                 ended_at_ms: None,
                 duration_ms: None,
                 tokens: None,
+                recovery_held: false,
                 sequence: 0,
             }],
             cx,
@@ -1526,6 +1527,7 @@ fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
         ended_at_ms: None,
         duration_ms: None,
         tokens: None,
+        recovery_held: false,
         sequence: 0,
     };
     chat.update_in(cx, |view, _, cx| view.set_roster(vec![row.clone()], cx));
@@ -1604,6 +1606,7 @@ fn roster_entry(id: &str, state: roster::WorkerState) -> roster::RosterEntry {
         ended_at_ms: Some(1_000),
         duration_ms: None,
         tokens: None,
+        recovery_held: false,
         sequence: 0,
     }
 }
@@ -3005,6 +3008,7 @@ fn install_card(
                 ended_at_ms: Some(0),
                 duration_ms: None,
                 tokens: None,
+                recovery_held: false,
                 sequence: 0,
             }],
             cx,
@@ -4767,6 +4771,42 @@ fn transcript_finding_rows_wrap_within_card(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn roster_counter_keeps_the_footers_right_edge_when_thinking(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    chat.update(cx, |view, cx| {
+        view.set_roster(
+            vec![roster_entry("worker", roster::WorkerState::Running)],
+            cx,
+        );
+    });
+    for width in [900., 320.] {
+        cx.simulate_resize(size(px(width), px(900.)));
+        chat.update(cx, |view, cx| {
+            view.composer_state = Default::default();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("chat-activity").is_none());
+        let footer = cx.debug_bounds("chat-footer").unwrap();
+        let idle = cx.debug_bounds("chat-roster-toggle").unwrap();
+        assert_eq!(footer.right() - idle.right(), px(9.));
+        chat.update(cx, |view, cx| {
+            view.append_event(
+                HarnessEvent::TurnStarted {
+                    session_id: None,
+                    model: None,
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("chat-activity").is_some());
+        let thinking = cx.debug_bounds("chat-roster-toggle").unwrap();
+        assert_eq!(idle.right(), thinking.right(), "{width}px pane");
+    }
+}
+
+#[gpui::test]
 fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
     let (chat, cx) = setup(vec![], cx);
     chat.update_in(cx, |view, _, cx| {
@@ -4786,6 +4826,7 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     ended_at_ms: None,
                     duration_ms: None,
                     tokens: None,
+                    recovery_held: false,
                     sequence: 0,
                 },
                 roster::RosterEntry {
@@ -4799,6 +4840,7 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     ended_at_ms: Some(60_000),
                     duration_ms: None,
                     tokens: None,
+                    recovery_held: false,
                     sequence: 0,
                 },
             ],

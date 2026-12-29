@@ -32,6 +32,7 @@ use super::{
     local_host::LocalHost,
     protocol::v6::{HostActionRequest, SubsystemStatus, TaskWorkerRow, WatchTasksEvent},
     sessions::SessionManager,
+    task_executor::ActionRequest,
     task_store_handoff::TaskLeases,
     worker_recovery::{self, RecoveryCheck},
     worker_terminals::AgentWorkerTerminals,
@@ -163,8 +164,14 @@ impl RecoverySchedule {
             .store_mut()
             .as_mut()
             .ok_or("Task store is unavailable")?;
-        let result =
-            worker_recovery::commit_observations(store, &observed, receipt_root, leases, false);
+        let result = worker_recovery::commit_observations(
+            store,
+            &observed,
+            receipt_root,
+            leases,
+            false,
+            None,
+        );
         let now = Instant::now();
         let mut drained = false;
         for ((check, delay), (target, evidence)) in checks.into_iter().zip(&observed) {
@@ -329,7 +336,7 @@ pub struct AgentTaskHost {
     pr_runtime: Mutex<Option<PrRuntime>>,
     pr_commands: tokio::sync::RwLock<()>,
     commands: TaskControlSender,
-    actions: mpsc::UnboundedSender<super::task_executor::ActionRequest>,
+    actions: mpsc::UnboundedSender<ActionRequest>,
     #[cfg(target_os = "macos")]
     worktree_actions: mpsc::Sender<super::repo_feed::actions::WorktreeJob>,
     lock: Mutex<Option<Arc<TaskLeases>>>,
@@ -934,8 +941,39 @@ impl AgentTaskHost {
                             &worktree_actions,
                         ).await;
                     }
-                    Some((action, conversation, reply)) = action_rx.recv() => {
+                    Some(request) = action_rx.recv() => {
                         use super::protocol::v6::host_action_request::Action;
+                        let (action, conversation, reply) = match request {
+                            ActionRequest::Host(action, conversation, reply) => (action, conversation, reply),
+                            #[cfg(target_os = "macos")]
+                            ActionRequest::ArchiveOldWorkers(reply) => {
+                                use super::task_panel::AutomaticArchiveError;
+
+                                if reply.is_closed() {
+                                    continue;
+                                }
+                                let result = if preview {
+                                    Err(AutomaticArchiveError::Other("Automatic worker archive requires the local owner".into()))
+                                } else if let Some(_work) = activity.admit_task_work() {
+                                    let archive_executor = executor.clone();
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        super::task_panel::archive_old_workers(&mut archive_executor.blocking_lock())
+                                    }).await.map_err(|_| AutomaticArchiveError::Other("archive executor failed".into())).and_then(|result| result);
+                                    if let Ok(count @ 1..) = result {
+                                        eprintln!("[tasks] Automatically archived {count} stopped workers");
+                                        let exec = executor.lock().await;
+                                        if let Some(owner) = weak.upgrade() {
+                                            owner.publish(&exec);
+                                        }
+                                    }
+                                    result
+                                } else {
+                                    Err(AutomaticArchiveError::Updating)
+                                };
+                                let _ = reply.send(result);
+                                continue;
+                            }
+                        };
                         let Some(work) = activity.admit_task_work() else {
                             let _ = reply.send(Err("Agent updating".into()));
                             continue;
@@ -986,7 +1024,7 @@ impl AgentTaskHost {
                                 Err(error) => { let _ = reply.send(Err(error)); }
                             },
                             _ => {
-                                let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
+                                let result = super::task_executor::action(&mut exec, action, conversation.map(|fact| *fact), &inputs, &mut runs).await;
                                 use super::task_executor::ActionResult;
                                 match result {
                                     Ok(result @ ActionResult::GuardStops(_)) => {
@@ -1518,7 +1556,6 @@ impl AgentTaskHost {
                     let same_workers = seen.as_ref().is_some_and(|previous: &WatchTasksEvent| {
                         previous.workers == event.workers
                             && previous.store_revision == event.store_revision
-                            && previous.archive_busy_task_ids == event.archive_busy_task_ids
                     });
                     let mut readiness = event.subsystems.clone();
                     readiness.push(phone.borrow_and_update().clone());
@@ -1553,14 +1590,13 @@ impl AgentTaskHost {
                             },
                             task_progress: initial_progress.take(),
                             task_presence: None,
-                            archive_busy_task_ids: event.archive_busy_task_ids.clone(),
+                            archive_busy_task_ids: Vec::new(),
                             durable_changes: seen.as_ref().and_then(|previous| {
                                 durable_changes.since(previous.store_revision, event.store_revision)
                             }),
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),
-                            archive_busy_task_ids: snapshot.archive_busy_task_ids.clone(),
                             store_revision: snapshot.store_revision,
                             ..Default::default()
                         });
@@ -1722,9 +1758,27 @@ impl AgentTaskHost {
             };
         let (reply, result) = tokio::sync::oneshot::channel();
         self.actions
-            .send((request, conversation, reply))
+            .send(ActionRequest::Host(
+                request,
+                conversation.map(Box::new),
+                reply,
+            ))
             .map_err(|_| "task host stopped")?;
         result.await.map_err(|_| "task host stopped")?
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn archive_old_workers(
+        &self,
+    ) -> Result<usize, super::task_panel::AutomaticArchiveError> {
+        use super::task_panel::AutomaticArchiveError;
+
+        let stopped = || AutomaticArchiveError::Other("task host stopped".into());
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.actions
+            .send(ActionRequest::ArchiveOldWorkers(reply))
+            .map_err(|_| stopped())?;
+        result.await.map_err(|_| stopped())?
     }
 
     #[cfg(target_os = "macos")]
@@ -1830,13 +1884,6 @@ impl AgentTaskHost {
             .filter(|state| state.task_live)
             .filter_map(|state| state.target.task_session_id.as_deref())
             .collect();
-        let mut archive_busy: Vec<_> = sessions
-            .iter()
-            .filter_map(|state| state.target.task_id.as_ref())
-            .chain(exec.host.launch_queue().iter().map(|entry| &entry.task_id))
-            .collect();
-        archive_busy.sort_unstable();
-        archive_busy.dedup();
         let workers: Vec<_> = exec
             .host
             .store()
@@ -1867,15 +1914,8 @@ impl AgentTaskHost {
                 .take_while(|(old, new)| old == new)
                 .count();
             let workers_changed = prefix != previous.len() || prefix != workers.len();
-            let busy_changed = !archive_busy
-                .iter()
-                .copied()
-                .eq(&snapshot.archive_busy_task_ids);
-            if !workers_changed && !busy_changed && snapshot.store_revision == revision {
+            if !workers_changed && snapshot.store_revision == revision {
                 return false;
-            }
-            if busy_changed {
-                snapshot.archive_busy_task_ids = archive_busy.into_iter().cloned().collect();
             }
             #[cfg(target_os = "macos")]
             if let Some(attention) = self.attention.as_ref().filter(|_| workers_changed) {

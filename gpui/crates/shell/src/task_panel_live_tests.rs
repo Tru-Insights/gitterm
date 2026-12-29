@@ -415,30 +415,67 @@ fn task_panel_launch_sends_the_chosen_preset_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn task_panel_archive_stopped_sends_one_owner_request(cx: &mut TestAppContext) {
-    if child("task_panel_archive_stopped_sends_one_owner_request") {
+fn roster_archive_stopped_sends_this_chats_ids_and_updates_from_the_feed(cx: &mut TestAppContext) {
+    if child("roster_archive_stopped_sends_this_chats_ids_and_updates_from_the_feed") {
         return;
     }
+    use gitterm_core::tasks::{DelegationResult, DelegationStatus, TaskHandoff, WorkspaceLocationIdentity};
+
     let _app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let (fixture, git) = fixture();
+    let parent = "10000000-0000-4000-8000-000000000001";
+    let other = "10000000-0000-4000-8000-000000000002";
     golive10_workspace(
         &fixture,
         &git.repo,
-        json!([{"dir":git.repo,"session_uid":"placeholder-home"}]),
+        json!([{
+            "dir":git.repo,
+            "tab_kind":"agent",
+            "agent_config":{"backend":"claude","model":"default"},
+            "session_uid":parent,
+        }, {
+            "dir":git.worktree,
+            "task_id":"busy",
+            "task_session_id":"worker-busy",
+            "session_uid":"10000000-0000-4000-8000-000000000003",
+        }]),
         json!([]),
     );
-    let tasks: Vec<_> = (0..151).map(|i| {
-        let mut task = task_at(&format!("stopped-{i}"), TaskLifecycle::Stopped, &git.worktree);
-        task.workspace.name = "Placeholder".into();
-        task.workspace.location = gitterm_core::tasks::WorkspaceLocationIdentity::Local {
-            directory: git.repo.clone(),
-        };
-        task
-    }).collect();
-    let archived: Vec<_> = tasks[..150].iter().map(|task| &task.task_id).collect();
-    let receipt = json!({ "archived": archived, "errors": ["1 queued task still in use"] });
-    fixture.write_iced(tasks, vec![]);
+    let mut tasks = Vec::new();
+    let mut workers = Vec::new();
+    let now = chrono::Utc::now();
+    let old = (now - chrono::TimeDelta::days(30)).to_rfc3339();
+    let now = now.to_rfc3339();
+    for id in ["closed", "busy", "held", "finished", "other"] {
+        let mut task = task_at(id, TaskLifecycle::Failed, &git.worktree);
+        task.workspace.location = WorkspaceLocationIdentity::Local { directory: git.repo.clone() };
+        let mut worker = worker_delegation(id, id, &format!("worker-{id}"));
+        if id == "finished" {
+            worker.status = DelegationStatus::Completed;
+            worker.result = Some(DelegationResult {
+                handoff: Some(TaskHandoff {
+                    summary: "Fixture worker finished".into(),
+                    decisions: vec![],
+                    next_steps: vec![],
+                    blockers: vec![],
+                    updated_by_session_id: None,
+                    updated_at: now.clone(),
+                }),
+                ..Default::default()
+            });
+        } else {
+            worker.status = DelegationStatus::Interrupted;
+        }
+        worker.parent.session_uid = if id == "other" { other } else { parent }.into();
+        worker.parent.chat_session_id = None;
+        worker.worker_recovery_required = id == "held";
+        worker.created_at = old.clone();
+        worker.updated_at = if id == "held" { old.clone() } else { now.clone() };
+        tasks.push(task);
+        workers.push(worker);
+    }
+    fixture.write_iced(tasks.clone(), workers.clone());
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
     let (host, _) = start_mirror(&fixture, fake.clone(), cx);
@@ -447,37 +484,62 @@ fn task_panel_archive_stopped_sends_one_owner_request(cx: &mut TestAppContext) {
         link_generation: "fixture-link".into(),
     }).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
-
-    peer.workers.send(Ok(MirrorSnapshot {
-        revision: 1,
-        archive_busy_task_ids: vec!["stopped-150".into()],
+    let send = |revision| peer.workers.send(Ok(MirrorSnapshot {
+        revision,
+        store_revision: revision,
+        store_path: fixture.source().to_string_lossy().into_owned(),
+        workers: ["closed", "busy"].map(|id| MirrorWorker {
+            task_id: id.into(),
+            task_session_id: format!("worker-{id}"),
+            ..Default::default()
+        }).to_vec(),
         ..Default::default()
     })).unwrap();
-    mirror_wait(cx, |cx| host.read_with(cx, |host, _| {
-        host.archive_busy_tasks() == ["stopped-150"]
-    }));
+    send(1);
     let (shell, visual) = golive10_shell(&fixture, &host, cx);
-    let panel = shell.update_in(visual, |shell, window, cx| {
-        shell.show_task_rail(cx);
-        shell.ensure_task_panel(window, cx)
+    let projection = |cx: &mut TestAppContext| shell.read_with(cx, |shell, _| {
+        shell.roster_projections_seen.values().find(|projection| {
+            projection.rows.iter().any(|row| row.id == "dlg:held")
+        }).cloned()
     });
     crate::h2_tests::draw(visual);
-    let inputs = shell.read_with(visual, |shell, cx| shell.task_inputs(cx));
-    assert_eq!(panel.read_with(visual, |panel, _| {
-        panel.cached_stopped_count(&inputs, &["stopped-150".into()])
-    }), Some(150));
-    *fake.action_reply.lock().unwrap() = Some(receipt);
-    crate::h2_tests::click(visual, "task-archive-stopped");
-    mirror_wait(cx, |cx| panel.read_with(cx, |panel, _| {
-        panel.notice.as_deref() == Some("Archived 150 tasks. 1 queued task still in use")
+    mirror_wait(visual, |cx| projection(cx).is_some_and(|projection| projection.archive_ids == ["closed"]));
+    crate::h2_tests::draw(visual);
+    crate::h2_tests::click(visual, "chat-roster-toggle");
+    assert!(visual.debug_bounds("roster-dlg:held").is_some());
+    assert!(visual.debug_bounds("roster-dlg:busy").is_some());
+    assert!(visual.debug_bounds("roster-dlg:finished").is_some());
+    assert!(visual.debug_bounds("roster-dlg:other").is_none());
+    let archive = visual.debug_bounds("roster-archive-stopped").unwrap();
+    let hide = visual.debug_bounds("roster-hide-finished").unwrap();
+    assert!(archive.right() <= hide.left());
+
+    *fake.action_reply.lock().unwrap() = Some(json!({
+        "archived": ["closed"],
+        "errors": []
     }));
-    let actions = fake.actions.lock().unwrap();
-    let [MirrorAction::ArchiveFinishedTasks(request)] = actions.as_slice() else {
-        panic!("expected one bulk archive request");
-    };
-    assert!(request.workspace.is_none());
-    let stopped = request.stopped.as_ref().unwrap();
-    assert_eq!(stopped.workspace.as_ref().unwrap().dir, git.repo.to_str().unwrap());
-    drop(actions);
-    host.update(cx, |host, cx| host.quit(cx));
+    crate::h2_tests::click(visual, "roster-archive-stopped");
+    mirror_wait(visual, |_| fake.actions.lock().unwrap().len() == 1);
+    {
+        let actions = fake.actions.lock().unwrap();
+        let [MirrorAction::ArchiveFinishedTasks(request)] = actions.as_slice() else {
+            panic!("expected one exact-ID archive request");
+        };
+        assert!(request.workspace.is_none());
+        assert_eq!(request.stopped_task_ids, ["closed"]);
+    }
+    // A receipt does not remove rows. Only the committed feed changes the roster.
+    assert!(visual.debug_bounds("roster-dlg:closed").is_some());
+    tasks[0].lifecycle = TaskLifecycle::Archived;
+    tasks[0].archived_at = Some(now);
+    fixture.write_iced(tasks, workers);
+    send(2);
+    mirror_wait(visual, |cx| projection(cx).is_some_and(|projection| projection.archive_ids.is_empty()));
+    crate::h2_tests::draw(visual);
+    assert!(visual.debug_bounds("roster-archive-stopped").is_none());
+    assert!(visual.debug_bounds("roster-dlg:closed").is_none());
+    assert!(visual.debug_bounds("roster-dlg:busy").is_some());
+    assert!(visual.debug_bounds("roster-dlg:held").is_some());
+    assert!(visual.debug_bounds("roster-dlg:finished").is_some());
+    host.update(visual, |host, cx| host.quit(cx));
 }

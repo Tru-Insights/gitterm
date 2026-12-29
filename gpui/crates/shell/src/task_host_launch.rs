@@ -1005,6 +1005,7 @@ impl TaskHostOwner {
     }
 
     /// Match Iced's worker_info: saved tab presence is not a live harness signal.
+    #[cfg(test)]
     pub(crate) fn worker_tab(
         &self,
         task: &str,

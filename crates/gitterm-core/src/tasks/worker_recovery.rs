@@ -1,4 +1,5 @@
 use super::*;
+use chrono::{DateTime, TimeDelta, Utc};
 
 const MIGRATION: u32 = 1;
 const RESTARTED: &str = "Agent restarted while this worker was active";
@@ -378,6 +379,7 @@ impl TaskStore {
         observations: &[(WorkerRecoveryTarget, WorkerRecoveryEvidence)],
         timestamp: &str,
         startup: bool,
+        boot_time: Option<DateTime<Utc>>,
         before_migration: impl FnOnce() -> Result<(), String>,
     ) -> Result<usize, TaskStoreError> {
         const OPERATION: &str = "reconcile worker recovery in";
@@ -393,6 +395,18 @@ impl TaskStore {
             ));
         }
         let migrate = self.needs_worker_recovery_migration();
+        let pre_boot = boot_time
+            .filter(|boot| {
+                startup
+                    && timestamp
+                        .parse::<DateTime<Utc>>()
+                        .is_ok_and(|now| *boot <= now)
+            })
+            .and_then(|boot| {
+                let cutoff = boot.checked_sub_signed(TimeDelta::minutes(5))?;
+                Some((cutoff, boot.to_rfc3339()))
+            });
+        let mut delegation_starts = HashMap::new();
         let mut queue_flags = Vec::new();
         let mut other_interrupted = Vec::new();
         if startup {
@@ -409,6 +423,10 @@ impl TaskStore {
                         ..
                     } => {
                         if let Some(task) = tasks.get(task_id.as_str()) {
+                            if pre_boot.is_some() {
+                                delegation_starts
+                                    .insert(delegation.delegation_id.as_str(), delegation);
+                            }
                             if task_session_id.is_none()
                                 && delegation.worker_recovery_required
                                 && delegation.status == DelegationStatus::Requested
@@ -436,14 +454,34 @@ impl TaskStore {
                     .worker_recovery_fences
                     .iter()
                     .find(|fence| same_fence(fence, target));
+                // Checkout inspection has already run. Its fence (including
+                // an inspection error) takes precedence over boot evidence.
+                let boot_stamp = match (evidence, &pre_boot) {
+                    (WorkerRecoveryEvidence::Fenced(reason), Some((cutoff, stamp)))
+                        if missing_worker(reason)
+                            && prior.is_none_or(|fence| missing_worker(&fence.reason))
+                            && worker_activity_predates_boot(
+                                task,
+                                target,
+                                &delegation_starts,
+                                *cutoff,
+                            ) =>
+                    {
+                        Some(stamp.as_str())
+                    }
+                    _ => None,
+                };
                 if prior.is_none()
                     && target.fence_if_unproven
-                    && matches!(evidence, WorkerRecoveryEvidence::Drained(_))
+                    && (boot_stamp.is_some()
+                        || matches!(evidence, WorkerRecoveryEvidence::Drained(_)))
                 {
                     return None;
                 }
                 if let WorkerRecoveryEvidence::Fenced(reason) = evidence {
-                    if prior.is_some_and(|prior| prior.reason.same_observation(reason)) {
+                    if boot_stamp.is_none()
+                        && prior.is_some_and(|prior| prior.reason.same_observation(reason))
+                    {
                         return None;
                     }
                 }
@@ -458,7 +496,7 @@ impl TaskStore {
                         .iter()
                         .position(|row| row.task_id == target.task_id)?
                 };
-                Some((task_index, target, evidence))
+                Some((task_index, target, evidence, boot_stamp))
             })
             .collect::<Vec<_>>();
         if changes.is_empty() && !migrate && queue_flags.is_empty() && other_interrupted.is_empty()
@@ -489,7 +527,7 @@ impl TaskStore {
             delegation.status = DelegationStatus::Interrupted;
             delegation.updated_at = timestamp.to_string();
         }
-        for (index, target, evidence) in changes.iter().copied() {
+        for (index, target, evidence, boot_stamp) in changes.iter().copied() {
             let task = &mut candidate.tasks[index];
             let delegation = target
                 .delegation_id
@@ -499,8 +537,12 @@ impl TaskStore {
                     changed_delegations.push(index);
                     &mut candidate.delegations[index]
                 });
-            match evidence {
-                WorkerRecoveryEvidence::Fenced(reason) => {
+            let resolution = match (boot_stamp, evidence) {
+                (Some(stamp), _) => WorkerResolution::Boot(stamp),
+                (None, WorkerRecoveryEvidence::Drained(disposition)) => {
+                    WorkerResolution::Observed(Some(*disposition), timestamp)
+                }
+                (None, WorkerRecoveryEvidence::Fenced(reason)) => {
                     let fence = target.fence(reason.clone());
                     if let Some(existing) = task
                         .worker_recovery_fences
@@ -517,29 +559,77 @@ impl TaskStore {
                             delegation.updated_at = timestamp.to_string();
                         }
                     }
+                    continue;
                 }
-                WorkerRecoveryEvidence::Drained(disposition) => {
-                    task.worker_recovery_fences
-                        .retain(|fence| !same_fence(fence, target));
-                    resolve_worker(
-                        task,
-                        target.session_id.as_deref(),
-                        delegation,
-                        Some(*disposition),
-                        timestamp,
-                    );
-                }
-            }
+            };
+            task.worker_recovery_fences
+                .retain(|fence| !same_fence(fence, target));
+            apply_worker_resolution(task, target.session_id.as_deref(), delegation, resolution);
         }
 
         if migrate {
             before_migration()
                 .map_err(|detail| TaskStoreError::new(OPERATION, &self.path, detail))?;
         }
-        let tasks: Vec<_> = changes.iter().map(|(index, _, _)| *index).collect();
+        let tasks: Vec<_> = changes.iter().map(|(index, _, _, _)| *index).collect();
         self.commit_candidate(candidate, &tasks, &changed_delegations)?;
         Ok(changes.len())
     }
+}
+
+fn missing_worker(reason: &WorkerRecoveryReason) -> bool {
+    matches!(
+        reason,
+        WorkerRecoveryReason::MissingIdentity | WorkerRecoveryReason::MissingSession
+    )
+}
+
+fn worker_activity_predates_boot(
+    task: &TaskRecord,
+    target: &WorkerRecoveryTarget,
+    delegations: &HashMap<&str, &Delegation>,
+    cutoff: DateTime<Utc>,
+) -> bool {
+    if matches!(
+        task.lifecycle,
+        TaskLifecycle::Draft | TaskLifecycle::Preparing | TaskLifecycle::Queued
+    ) {
+        return false;
+    }
+    let before_cutoff = |stamp: &str| {
+        stamp
+            .parse::<DateTime<Utc>>()
+            .is_ok_and(|time| time <= cutoff)
+    };
+    // An attempt with no recorded end can belong to a chat reopened since boot.
+    let Some(attempt) = task.attempts.last().filter(|attempt| {
+        !matches!(
+            attempt.state,
+            AttemptState::Preparing | AttemptState::Queued
+        ) && before_cutoff(&attempt.started_at)
+            && attempt.ended_at.as_deref().is_some_and(before_cutoff)
+    }) else {
+        return false;
+    };
+    let session_id = target
+        .session_id
+        .as_deref()
+        .or(attempt.session_ref.as_deref());
+    if session_id.is_some_and(|id| {
+        !task
+            .sessions
+            .iter()
+            .any(|session| session.task_session_id == id && before_cutoff(&session.created_at))
+    }) {
+        return false;
+    }
+    target.delegation_id.as_deref().is_none_or(|id| {
+        delegations.get(id).is_some_and(|delegation| {
+            matches!(&delegation.child, DelegationChild::TaskSession { task_id, task_session_id, .. }
+                if task_id == &task.task_id && task_session_id == &target.session_id)
+                && before_cutoff(&delegation.created_at)
+        })
+    })
 }
 
 fn same_fence(fence: &WorkerRecoveryFence, target: &WorkerRecoveryTarget) -> bool {
@@ -595,16 +685,43 @@ pub(super) fn resolve_worker(
     disposition: Option<WorkerExitDisposition>,
     timestamp: &str,
 ) {
-    let disposition = if matches!(
-        disposition,
-        Some(
-            WorkerExitDisposition::Exited
-                | WorkerExitDisposition::Stopped
-                | WorkerExitDisposition::Interrupted
+    apply_worker_resolution(
+        task,
+        session_id,
+        delegation,
+        WorkerResolution::Observed(disposition, timestamp),
+    );
+}
+
+enum WorkerResolution<'a> {
+    Observed(Option<WorkerExitDisposition>, &'a str),
+    Boot(&'a str),
+}
+
+fn apply_worker_resolution(
+    task: &mut TaskRecord,
+    session_id: Option<&str>,
+    delegation: Option<&mut Delegation>,
+    resolution: WorkerResolution<'_>,
+) {
+    let (disposition, timestamp, boot_release) = match resolution {
+        WorkerResolution::Observed(disposition, timestamp) => (disposition, timestamp, false),
+        WorkerResolution::Boot(timestamp) => {
+            (Some(WorkerExitDisposition::Interrupted), timestamp, true)
+        }
+    };
+    let disposition = if !boot_release
+        && matches!(
+            disposition,
+            Some(
+                WorkerExitDisposition::Exited
+                    | WorkerExitDisposition::Stopped
+                    | WorkerExitDisposition::Interrupted
+            )
         )
-    ) && delegation
-        .as_ref()
-        .is_some_and(|row| row.time_limit_reached_at.is_some())
+        && delegation
+            .as_ref()
+            .is_some_and(|row| row.time_limit_reached_at.is_some())
     {
         Some(WorkerExitDisposition::TimedOut)
     } else {
@@ -628,17 +745,23 @@ pub(super) fn resolve_worker(
             .as_ref()
             .map(|report| report.status)
             .or(final_status);
-        session.updated_at = timestamp.to_string();
+        if !boot_release {
+            session.updated_at = timestamp.to_string();
+        }
     }
     if let Some(delegation) = delegation {
+        // Boot proves the worker is gone without supplying a report to deliver.
+        if boot_release && delegation.status.is_active() {
+            delegation.status = DelegationStatus::Interrupted;
+        }
         if delegation.result.is_some() {
             final_status = match delegation.status {
                 DelegationStatus::Completed => Some(WorkerReportStatus::Done),
                 DelegationStatus::Blocked => Some(WorkerReportStatus::Blocked),
                 _ => final_status,
             };
-        } else if delegation.status.is_active()
-            || delegation.status == DelegationStatus::Interrupted
+        } else if !boot_release
+            && (delegation.status.is_active() || delegation.status == DelegationStatus::Interrupted)
         {
             delegation.status =
                 if matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None) {
@@ -715,6 +838,7 @@ pub(super) fn resolve_worker(
     };
     let lifecycle = match (final_status, disposition) {
         (Some(WorkerReportStatus::Done), _) => TaskLifecycle::Completed,
+        (Some(WorkerReportStatus::Blocked), _) if boot_release => TaskLifecycle::Interrupted,
         (Some(WorkerReportStatus::Blocked), _) => TaskLifecycle::WaitingForInput,
         (None, Some(WorkerExitDisposition::Interrupted) | None) => TaskLifecycle::Interrupted,
         (
@@ -734,8 +858,8 @@ pub(super) fn resolve_worker(
     )
     .then(|| worker_exit_reason(disposition).to_string());
     if let Some(attention) = match lifecycle {
-        TaskLifecycle::Interrupted => Some(TaskAttentionReason::Interrupted),
-        TaskLifecycle::Failed => Some(TaskAttentionReason::ExecutionFailed),
+        TaskLifecycle::Interrupted if !boot_release => Some(TaskAttentionReason::Interrupted),
+        TaskLifecycle::Failed if !boot_release => Some(TaskAttentionReason::ExecutionFailed),
         _ => None,
     } {
         task.attention = TaskAttention::raised(attention, &task.attention, timestamp);
@@ -752,7 +876,9 @@ pub(super) fn resolve_worker(
             task.active_attempt_id = None;
         }
     }
-    task.updated_at = timestamp.into();
+    if !boot_release {
+        task.updated_at = timestamp.into();
+    }
 }
 
 impl TaskStore {

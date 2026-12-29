@@ -80,28 +80,42 @@ impl TaskHostOwner {
     pub(crate) fn archive_finished(
         &self,
         workspace: gitterm_core::remote::client::TaskWorkspaceScope,
-        stopped: Option<Option<String>>,
         cx: &Context<Self>,
     ) -> Result<Task<Result<ArchiveFinishedReceipt, String>>, String> {
-        use gitterm_core::remote::client::{
-            ArchiveFinishedTasksAction, HostAction, StoppedTaskArchive,
-        };
+        use gitterm_core::remote::client::ArchiveFinishedTasksAction;
+        self.archive_task_batch(
+            ArchiveFinishedTasksAction {
+                workspace: Some(workspace),
+                stopped_task_ids: Vec::new(),
+            },
+            cx,
+        )
+    }
+
+    pub(crate) fn archive_worker_tasks(
+        &self,
+        ids: Vec<String>,
+        cx: &App,
+    ) -> Result<Task<Result<ArchiveFinishedReceipt, String>>, String> {
+        self.archive_task_batch(
+            gitterm_core::remote::client::ArchiveFinishedTasksAction {
+                workspace: None,
+                stopped_task_ids: ids,
+            },
+            cx,
+        )
+    }
+
+    fn archive_task_batch(
+        &self,
+        action: gitterm_core::remote::client::ArchiveFinishedTasksAction,
+        cx: &App,
+    ) -> Result<Task<Result<ArchiveFinishedReceipt, String>>, String> {
+        use gitterm_core::remote::client::HostAction;
         let link = self.mirror_link()?;
+        let stopped_archive = !action.stopped_task_ids.is_empty();
+        let action = HostAction::ArchiveFinishedTasks(action);
         Ok(cx.background_spawn(async move {
-            let stopped_archive = stopped.is_some();
-            let action = HostAction::ArchiveFinishedTasks(match stopped {
-                Some(workspace_uid) => ArchiveFinishedTasksAction {
-                    workspace: None,
-                    stopped: Some(StoppedTaskArchive {
-                        workspace: Some(workspace),
-                        workspace_uid,
-                    }),
-                },
-                None => ArchiveFinishedTasksAction {
-                    workspace: Some(workspace),
-                    stopped: None,
-                },
-            });
             let reply = link.host_action(action).map_err(|error| {
                 if error.contains("HostAction requires an action")
                     || (stopped_archive && error.contains("Select a task workspace"))

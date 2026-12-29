@@ -1822,10 +1822,12 @@ fn tru274_local_work_omits_tasks_and_workers_but_keeps_roster() {
     let before = tree_snapshot(fixture.root.path());
     let roster = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
     assert_eq!(roster.workers.len(), 1);
-    let expected_roster =
-        crate::chat::RosterProjection::new(&roster.tasks, &roster.workers, |_| {
-            gitterm_core::delegations::WorkerTab::Closed
-        });
+    let expected_roster = crate::chat::RosterProjection::new(
+        &roster.tasks,
+        &roster.workers,
+        &Default::default(),
+        |_| gitterm_core::delegations::WorkerTab::Closed,
+    );
     assert!(!expected_roster.rows.is_empty());
     let data = fixture.load();
     assert_eq!(data.tasks.len(), 1);
@@ -1853,9 +1855,12 @@ fn tru274_local_work_omits_tasks_and_workers_but_keeps_roster() {
     assert!(!rows.iter().any(|r| r.label.contains("Unread fixture task")));
     let after = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
     assert_eq!(
-        crate::chat::RosterProjection::new(&after.tasks, &after.workers, |_| {
-            gitterm_core::delegations::WorkerTab::Closed
-        }),
+        crate::chat::RosterProjection::new(
+            &after.tasks,
+            &after.workers,
+            &Default::default(),
+            |_| { gitterm_core::delegations::WorkerTab::Closed }
+        ),
         expected_roster
     );
     assert_eq!(tree_snapshot(fixture.root.path()), before);
@@ -3354,9 +3359,12 @@ impl IcedFixture {
         )
         .unwrap();
         let roster = crate::data::RosterFacts::read(&catalog, tasks).unwrap();
-        let projection = crate::chat::RosterProjection::new(&roster.tasks, &roster.workers, |w| {
-            roster.worker_tab(&w.delegation_id, None)
-        });
+        let projection = crate::chat::RosterProjection::new(
+            &roster.tasks,
+            &roster.workers,
+            &Default::default(),
+            |w| roster.worker_tab(&w.delegation_id, None),
+        );
         let mut running: Vec<_> = work.running_task_ids.into_iter().collect();
         running.sort();
         let mut attention: Vec<_> = bar.attention_counts.into_iter().collect();

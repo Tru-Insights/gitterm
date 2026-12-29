@@ -1,4 +1,4 @@
-//! One hourly tick for launchd logs and legacy-root turn snapshots.
+//! One hourly tick for launchd logs, turn snapshots, and stopped workers.
 use std::{
     collections::BTreeSet,
     fs,
@@ -19,6 +19,12 @@ use super::GitTermAgentService;
 mod tests;
 
 const PERIOD: Duration = Duration::from_secs(3600);
+#[cfg(target_os = "macos")]
+const ARCHIVE_WAIT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "macos")]
+const STARTUP_ARCHIVE_BUDGET: Duration = Duration::from_secs(10 * 60);
+#[cfg(target_os = "macos")]
+const STARTUP_ARCHIVE_BACKOFF: Duration = Duration::from_secs(5);
 const STARTUP_MAX_AGE_SECS: i64 = 24 * 3600;
 const SWEEP_STAMP: &str = "last-turn-snapshot-sweep";
 
@@ -100,10 +106,10 @@ async fn run(
     mut closed: mpsc::UnboundedReceiver<ClosedChat>,
 ) {
     let roots = match SnapshotRoots::new(desktop.join("turn-snapshots"), std::env::temp_dir()) {
-        Ok(roots) => roots,
+        Ok(roots) => Some(roots),
         Err(error) => {
             eprintln!("[turns] initialize maintenance: {error}");
-            return;
+            None
         }
     };
     let mut tick = time::interval_at(time::Instant::now() + PERIOD, PERIOD);
@@ -126,7 +132,9 @@ async fn run(
             }
         })
     {
-        sweep_and_record(&service, &desktop, &roots, stamp.as_deref(), &stopping).await;
+        if let Some(roots) = &roots {
+            sweep_and_record(&service, &desktop, roots, stamp.as_deref(), &stopping).await;
+        }
     }
     loop {
         let mut chats = Vec::new();
@@ -136,6 +144,7 @@ async fn run(
             () = stopping.cancelled() => return,
             _ = tick.tick() => {}
             Some(chat) = closed.recv() => {
+                let Some(roots) = &roots else { continue };
                 let mut capture = |chat: ClosedChat| {
                     dirs.insert(chat.checkout);
                     chats.push(chat.id);
@@ -151,7 +160,7 @@ async fn run(
                     cancelled: Arc::new(move || cancel.is_cancelled()),
                 };
                 if let Err(error) = turn_snapshots::maintain_projected_cancellable(
-                    &roots, dirs, Some(chats), control,
+                    roots, dirs, Some(chats), control,
                 ).await {
                     if !stopping.is_cancelled() {
                         eprintln!("[turns] close snapshot maintenance: {error}");
@@ -161,13 +170,73 @@ async fn run(
             }
         };
         #[cfg(target_os = "macos")]
+        archive_old_workers(&service, &stopping).await;
+        if stopping.is_cancelled() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
         if let Some(logs) = &logs {
             let logs = logs.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || logs.rotate()).await {
                 eprintln!("[agent] rotate launchd logs: {error}");
             }
         }
-        sweep_and_record(&service, &desktop, &roots, stamp.as_deref(), &stopping).await;
+        if let Some(roots) = &roots {
+            sweep_and_record(&service, &desktop, roots, stamp.as_deref(), &stopping).await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn archive_workers_at_startup(
+    service: &GitTermAgentService,
+    stopping: &CancellationToken,
+) {
+    let retry = async {
+        let mut backoff = STARTUP_ARCHIVE_BACKOFF;
+        while archive_old_workers(service, stopping).await {
+            time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopping.cancelled() => {}
+        result = time::timeout(STARTUP_ARCHIVE_BUDGET, retry) => {
+            if result.is_err() {
+                eprintln!("[tasks] Startup worker archive retry window expired");
+            }
+        }
+    }
+}
+
+/// Returns whether startup should retry this pass.
+#[cfg(target_os = "macos")]
+async fn archive_old_workers(service: &GitTermAgentService, stopping: &CancellationToken) -> bool {
+    use super::super::task_panel::AutomaticArchiveError;
+
+    let Some(owner) = service.task_host() else {
+        return false;
+    };
+    let result = tokio::select! {
+        biased;
+        () = stopping.cancelled() => return false,
+        result = time::timeout(ARCHIVE_WAIT, owner.archive_old_workers()) => result,
+    };
+    // The owner still publishes an admitted write if this wait expires.
+    match result {
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) => {
+            eprintln!("[tasks] Automatically archive stopped workers: {error}");
+            matches!(
+                error,
+                AutomaticArchiveError::CatalogUnavailable(_) | AutomaticArchiveError::Updating
+            )
+        }
+        Err(_) => {
+            eprintln!("[tasks] Automatically archive stopped workers: task host did not reply within 60 seconds");
+            false
+        }
     }
 }
 

@@ -1179,6 +1179,10 @@ impl GitTermAgentService {
                 (backoff * 2).min(std::time::Duration::from_secs(15))
             };
         }
+        // The startup pass follows the existing ownership retry, including a
+        // delayed handoff from the desktop.
+        #[cfg(target_os = "macos")]
+        maintenance::archive_workers_at_startup(&self, &stopping).await;
         Ok(())
     }
 

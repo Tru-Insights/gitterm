@@ -128,6 +128,7 @@ fn roster_clock_ticks_reuse_transcript_but_content_changes_invalidate_it(cx: &mu
                     ended_at_ms: None,
                     duration_ms: None,
                     tokens: None,
+                    recovery_held: false,
                     sequence: 0,
                 })
                 .collect(),
