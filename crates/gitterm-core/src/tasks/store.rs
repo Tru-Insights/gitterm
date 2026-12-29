@@ -1008,9 +1008,7 @@ impl TaskStore {
     pub fn delegations_blocking_stopped_archive(&self) -> HashSet<&str> {
         self.delegations()
             .iter()
-            .filter(|delegation| {
-                delegation.status.is_active() || delegation.worker_recovery_required
-            })
+            .filter(|delegation| delegation.blocks_stopped_archive())
             .filter_map(|delegation| delegation.child.task_id())
             .collect()
     }

@@ -376,6 +376,7 @@ fn subagent_roster_updates_background_state_reveals_and_dismisses_locally(cx: &m
                 ended_at_ms: None,
                 duration_ms: None,
                 tokens: None,
+                recovery_held: false,
                 sequence: 0,
             }],
             cx,

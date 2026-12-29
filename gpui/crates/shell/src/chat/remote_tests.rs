@@ -1687,6 +1687,7 @@ fn agent_hosted_reopen_places_late_roster_without_an_app_task_store(cx: &mut gpu
     pane.update(cx, |pane, cx| {
         pane.set_roster(
             RosterProjection {
+                archive_ids: Vec::new(),
                 ready: true,
                 rows: vec![],
                 cards: vec![card("worker", "55"), card("page", "40")],

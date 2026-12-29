@@ -74,9 +74,11 @@ pub(crate) fn render_summary(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     input: &[RosterEntry],
     hidden: &std::collections::HashSet<String>,
+    archive_count: usize,
     now_ms: u64,
     appearance: crate::ChatAppearance,
     scroll: &gpui::ScrollHandle,
@@ -145,18 +147,42 @@ pub(crate) fn render(
                         .py(px(3.))
                         .text_color(rgb(palette.fg))
                         .child("Agents")
-                        .children(hide_finished.then(|| {
-                            Button::new("roster-hide-finished")
-                                .debug_selector(|| "roster-hide-finished".into())
-                                .label("Hide finished")
-                                .accessibility_label("Hide finished agent rows")
-                                .px(px(7.))
-                                .py(px(2.))
-                                .h_auto()
-                                .on_click(
-                                    cx.listener(|view, _, _, cx| view.hide_finished_roster(cx)),
-                                )
-                        })),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .children((archive_count > 0).then(|| {
+                                    let label = format!("Archive {archive_count} stopped");
+                                    Button::new("roster-archive-stopped")
+                                        .debug_selector(|| "roster-archive-stopped".into())
+                                        .label(label.clone())
+                                        .accessibility_label(label)
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .h_auto()
+                                        // The chat stays dark in the Light theme.
+                                        .bg(rgb(palette.alt))
+                                        .border_color(rgb(palette.warn))
+                                        .text_color(rgb(palette.warn))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(RosterOutcome::ArchiveStopped);
+                                        }))
+                                }))
+                                .children(hide_finished.then(|| {
+                                    Button::new("roster-hide-finished")
+                                        .debug_selector(|| "roster-hide-finished".into())
+                                        .label("Hide finished")
+                                        .accessibility_label("Hide finished agent rows")
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .h_auto()
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.hide_finished_roster(cx)
+                                        }))
+                                })),
+                        ),
                 )
                 .children(rows.into_iter().map(|row| {
                     let id = row.id.clone();
@@ -313,6 +339,7 @@ mod clock_tests {
             ended_at_ms: None,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let clock = cx.new(|cx| Clock::new(row.clone(), cx));

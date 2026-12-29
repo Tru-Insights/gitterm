@@ -59,7 +59,15 @@ impl ActionResult {
 }
 
 pub(super) type ActionReply = oneshot::Sender<Result<Value, String>>;
-pub(super) type ActionRequest = (HostActionRequest, Option<TaskConversationFact>, ActionReply);
+pub(super) enum ActionRequest {
+    Host(
+        HostActionRequest,
+        Option<Box<TaskConversationFact>>,
+        ActionReply,
+    ),
+    #[cfg(target_os = "macos")]
+    ArchiveOldWorkers(oneshot::Sender<Result<usize, super::task_panel::AutomaticArchiveError>>),
+}
 pub(super) struct LaunchInputs {
     root: PathBuf,
     home: PathBuf,

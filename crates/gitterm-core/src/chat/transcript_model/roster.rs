@@ -33,6 +33,7 @@ pub struct RosterEntry {
     pub tokens: Option<u64>,
     /// Appearance order, shared with transcript cards for missing/equal times.
     pub sequence: u64,
+    pub recovery_held: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct RosterRow {
@@ -53,10 +54,11 @@ pub struct RosterCounts {
     pub done: usize,
 }
 
-const STOPPED_ROW_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+pub const STOPPED_ROW_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 
 fn expired_stopped(row: &RosterEntry, now_ms: u64) -> bool {
-    matches!(row.state, WorkerState::Blocked | WorkerState::Failed)
+    !row.recovery_held
+        && matches!(row.state, WorkerState::Blocked | WorkerState::Failed)
         && row
             .ended_at_ms
             .is_some_and(|ended| now_ms.saturating_sub(ended) > STOPPED_ROW_MAX_AGE_MS)
@@ -234,6 +236,7 @@ pub fn exec_parent(id: &str) -> Option<&str> {
 /// dismissal hides this chat's roster row without changing the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterOutcome {
+    ArchiveStopped,
     Open {
         id: String,
     },
@@ -285,6 +288,7 @@ mod tests {
             ended_at_ms: None,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let input = [
@@ -358,6 +362,7 @@ mod tests {
             ended_at_ms,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let input = vec![
@@ -409,6 +414,7 @@ mod tests {
             ended_at_ms,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let input = [
@@ -440,6 +446,7 @@ mod tests {
             ended_at_ms,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let input = [
@@ -481,6 +488,7 @@ mod tests {
                 }),
                 duration_ms: None,
                 tokens: None,
+                recovery_held: false,
                 sequence: index,
             })
             .collect();
@@ -504,6 +512,7 @@ mod tests {
             ended_at_ms: None,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let mut input = [
@@ -538,6 +547,7 @@ mod tests {
             ended_at_ms: None,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence,
         };
         let input = [
@@ -585,6 +595,7 @@ mod tests {
                     ended_at_ms: None,
                     duration_ms: None,
                     tokens: None,
+                    recovery_held: false,
                     sequence: 0,
                 }],
                 0,
@@ -610,6 +621,7 @@ mod tests {
             ended_at_ms,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let input = vec![
@@ -658,6 +670,7 @@ mod tests {
             ended_at_ms: None,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
 
@@ -704,6 +717,7 @@ mod tests {
             ended_at_ms,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let iced_order = vec![
@@ -742,6 +756,7 @@ mod external_tests {
             ended_at_ms: None,
             duration_ms: None,
             tokens: None,
+            recovery_held: false,
             sequence: 0,
         };
         let entries = [

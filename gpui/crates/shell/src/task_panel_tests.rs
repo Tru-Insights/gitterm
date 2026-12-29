@@ -169,7 +169,6 @@ fn inputs(open: &[&str]) -> Inputs {
         presence: Default::default(),
         presence_error: None,
         workspace_name: "Fixture".into(),
-        workspace_uid: None,
         has_workspace: true,
         location: Location::local(DIR),
         active_repo: Some(PathBuf::from(DIR)),
@@ -178,7 +177,6 @@ fn inputs(open: &[&str]) -> Inputs {
         compact: false,
         rail_worktrees_stale: false,
         open_sessions: open.iter().map(|id| target(id)).collect(),
-        saved_task_tabs: vec![],
         titles: Default::default(),
         presets: vec![],
         open_chats: vec![],
@@ -2107,25 +2105,11 @@ fn render_archive_chips_fixture() {
 }
 
 #[gpui::test]
-fn archive_stopped_chip_hides_when_no_tasks_are_eligible(cx: &mut TestAppContext) {
+fn task_panel_has_no_archive_stopped_chip(cx: &mut TestAppContext) {
     let _app = crate::test_app::Cleanup::new(cx);
     let fixture = Fixture::new();
-    fixture.write_iced(vec![
-        task("blocked", TaskLifecycle::WaitingForInput),
-        task("interrupted", TaskLifecycle::Interrupted),
-        task("stopped", TaskLifecycle::Stopped),
-        task("queued", TaskLifecycle::Queued),
-    ]);
+    fixture.write_iced(vec![task("stopped", TaskLifecycle::Stopped)]);
     let _host = fixture.start(cx);
-    let (panel, shared, cx, _) = surfaces(cx, inputs(&["blocked"]));
-    assert!(visible("task-archive-stopped", cx));
-    assert_eq!(
-        panel.read_with(cx, |panel, _| {
-            panel.cached_stopped_count(&shared.borrow(), &[])
-        }),
-        Some(2)
-    );
-
-    *shared.borrow_mut() = inputs(&["blocked", "interrupted", "stopped"]);
+    let (_, _, cx, _) = surfaces(cx, inputs(&[]));
     assert!(!visible("task-archive-stopped", cx));
 }

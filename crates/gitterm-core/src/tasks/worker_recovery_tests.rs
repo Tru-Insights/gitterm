@@ -36,7 +36,7 @@ fn task(
         .unwrap();
 }
 
-fn delegate(store: &mut TaskStore, root: &Path, id: &str) -> String {
+fn delegate(store: &mut TaskStore, root: &Path, id: &str, created_at: &str) -> String {
     let delegation = Delegation::new_requested(
         NewDelegation {
             kind: DelegationKind::Implement,
@@ -59,7 +59,7 @@ fn delegate(store: &mut TaskStore, root: &Path, id: &str) -> String {
             previous: None,
             options: Default::default(),
         },
-        OLD,
+        created_at,
     );
     let delegated = delegation.delegation_id.clone();
     store.insert_delegation(delegation).unwrap();
@@ -67,6 +67,121 @@ fn delegate(store: &mut TaskStore, root: &Path, id: &str) -> String {
         .attach_worker_session(&delegated, id, None, OLD)
         .unwrap();
     delegated
+}
+
+#[test]
+fn worker_recovery_releases_only_proven_pre_boot_holds_in_one_write() {
+    use std::sync::atomic::Ordering;
+    use WorkerRecoveryReason::*;
+
+    const BOOT: &str = "2026-12-13T01:00:00Z";
+    const CUTOFF: &str = "2026-12-13T00:55:00Z";
+    const AFTER: &str = "2026-12-13T01:01:00Z";
+    let root = tempfile::tempdir().unwrap();
+    let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    let mut observations = Vec::new();
+    let mut released = Vec::new();
+    for (id, reason, releases) in [
+        ("old-session", MissingIdentity, true),
+        ("old-sessionless", MissingSession, true),
+        ("five-minutes", MissingIdentity, true),
+        ("within-five-minutes", MissingIdentity, false),
+        ("recent-start", MissingIdentity, false),
+        ("recent-end", MissingIdentity, false),
+        ("recent-session", MissingIdentity, false),
+        ("recent-delegation", MissingIdentity, false),
+        ("future", MissingIdentity, false),
+        ("bad-time", MissingIdentity, false),
+        ("missing-end", MissingIdentity, false),
+        ("recent-unended", MissingIdentity, false),
+        ("never-started", MissingSession, false),
+        ("queued", MissingSession, false),
+        ("live", LiveWorker, false),
+        ("tracked", TrackedGroupsLive, false),
+        ("unavailable", InspectionUnavailable, false),
+    ] {
+        let has_session = reason != MissingSession;
+        let lifecycle = match id {
+            "queued" => TaskLifecycle::Queued,
+            "never-started" => TaskLifecycle::Ready,
+            "missing-end" | "recent-unended" => TaskLifecycle::Running,
+            _ => TaskLifecycle::Stopped,
+        };
+        task(&mut store, root.path(), id, lifecycle, None, has_session);
+        let created_at = if id == "recent-delegation" {
+            AFTER
+        } else {
+            OLD
+        };
+        let delegation_id = has_session.then(|| delegate(&mut store, root.path(), id, created_at));
+        let fence = WorkerRecoveryFence {
+            session_id: has_session.then(|| id.to_string()),
+            delegation_id,
+            reason: reason.clone(),
+        };
+        let mut row = store.get(id).unwrap().clone();
+        row.worker_recovery_fences.push(fence.clone());
+        if let Some(attempt) = row.attempts.last_mut() {
+            match id {
+                "five-minutes" => attempt.ended_at = Some(CUTOFF.into()),
+                "within-five-minutes" => attempt.ended_at = Some("2026-12-13T00:55:01Z".into()),
+                "recent-start" | "recent-unended" => attempt.started_at = AFTER.into(),
+                "recent-end" => attempt.ended_at = Some(AFTER.into()),
+                "future" => attempt.ended_at = Some("2026-12-15T00:00:00Z".into()),
+                "bad-time" => attempt.started_at = "invalid".into(),
+                _ => (),
+            }
+        }
+        if id == "recent-session" {
+            row.sessions[0].created_at = AFTER.into();
+        }
+        if id == "missing-end" {
+            row.attempts.last_mut().unwrap().session_ref = Some(id.into());
+            row.sessions[0].worker = Some(Box::new(WorkerSessionFacts {
+                guarded: true,
+                ..Default::default()
+            }));
+        }
+        store.replace(row).unwrap();
+        let target = store.worker_recovery_target_for_fence(id, &fence).unwrap();
+        observations.push((target, WorkerRecoveryEvidence::Fenced(reason)));
+        if releases {
+            released.push(id);
+        }
+    }
+
+    store
+        .reconcile_worker_recovery(&observations, RESTART, true, None, || Ok(()))
+        .unwrap();
+    assert!(store
+        .tasks()
+        .iter()
+        .all(|task| task.worker_recovery_fences.len() == 1));
+    let prior = store.tasks().to_vec();
+    let writes = store.write_count.load(Ordering::Relaxed);
+    let boot = BOOT.parse().unwrap();
+    let no_backup = || panic!("reboot proof must reuse the existing migration backup");
+    assert_eq!(
+        store
+            .reconcile_worker_recovery(&observations, RESTART, true, Some(boot), no_backup)
+            .unwrap(),
+        released.len()
+    );
+    assert_eq!(store.write_count.load(Ordering::Relaxed), writes + 1);
+    for before in prior {
+        let after = store.get(&before.task_id).unwrap();
+        if released.contains(&before.task_id.as_str()) {
+            assert!(
+                after.worker_recovery_fences.is_empty(),
+                "{}",
+                before.task_id
+            );
+            assert_eq!(after.updated_at, before.updated_at);
+            assert_eq!(after.attempts, before.attempts);
+        } else {
+            assert_eq!(after, &before);
+        }
+    }
 }
 
 #[test]
@@ -85,7 +200,7 @@ fn december_worker_recovery_commits_once_and_can_recheck_a_live_fence() {
             Some(pid),
             true,
         );
-        delegations.push(delegate(&mut store, root.path(), &id));
+        delegations.push(delegate(&mut store, root.path(), &id, OLD));
     }
     task(
         &mut store,
@@ -95,7 +210,7 @@ fn december_worker_recovery_commits_once_and_can_recheck_a_live_fence() {
         Some(1000),
         true,
     );
-    let live = delegate(&mut store, root.path(), "live");
+    let live = delegate(&mut store, root.path(), "live", OLD);
     task(
         &mut store,
         root.path(),
@@ -144,7 +259,7 @@ fn december_worker_recovery_commits_once_and_can_recheck_a_live_fence() {
         })
         .collect::<Vec<_>>();
     store
-        .reconcile_worker_recovery(&observations, RESTART, true, || Ok(()))
+        .reconcile_worker_recovery(&observations, RESTART, true, None, || Ok(()))
         .unwrap();
     assert_eq!(
         store.write_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -177,7 +292,9 @@ fn december_worker_recovery_commits_once_and_can_recheck_a_live_fence() {
     let path = store.path().to_owned();
     let mut reopened = TaskStore::load(path).unwrap();
     reopened
-        .reconcile_worker_recovery(&observations, RESTART, true, || panic!("duplicate backup"))
+        .reconcile_worker_recovery(&observations, RESTART, true, None, || {
+            panic!("duplicate backup")
+        })
         .unwrap();
     assert_eq!(std::fs::read(reopened.path()).unwrap(), saved);
     let target = reopened
@@ -193,6 +310,7 @@ fn december_worker_recovery_commits_once_and_can_recheck_a_live_fence() {
             )],
             RESTART,
             false,
+            None,
             || panic!("late receipt must not create another backup"),
         )
         .unwrap();
@@ -219,7 +337,7 @@ fn owner_attestation_clears_the_exact_reservation_and_preserves_worker_history()
         None,
         true,
     );
-    let delegation = delegate(&mut store, root.path(), "missing");
+    let delegation = delegate(&mut store, root.path(), "missing", OLD);
     let observations: Vec<_> = store
         .worker_recovery_targets()
         .into_iter()
@@ -231,7 +349,7 @@ fn owner_attestation_clears_the_exact_reservation_and_preserves_worker_history()
         })
         .collect();
     store
-        .reconcile_worker_recovery(&observations, RESTART, true, || Ok(()))
+        .reconcile_worker_recovery(&observations, RESTART, true, None, || Ok(()))
         .unwrap();
     let before = store.get("missing").unwrap().clone();
     let fence = &before.worker_recovery_fences[0];
@@ -287,7 +405,9 @@ fn owner_attestation_clears_the_exact_reservation_and_preserves_worker_history()
     let revision = store.revision();
     assert!(!attest(&mut store, root.path(), &before.updated_at, fence).unwrap());
     store
-        .reconcile_worker_recovery(&observations, RESTART, true, || panic!("already migrated"))
+        .reconcile_worker_recovery(&observations, RESTART, true, None, || {
+            panic!("already migrated")
+        })
         .unwrap();
     assert_eq!(store.revision(), revision);
 }
@@ -306,7 +426,7 @@ fn guarded_exit_resolves_an_unreported_worker_and_preserves_a_known_timeout() {
             Some(pid),
             true,
         );
-        let delegation = delegate(&mut store, root.path(), id);
+        let delegation = delegate(&mut store, root.path(), id, OLD);
         let mut row = store.get(id).unwrap().clone();
         let session = row.sessions.first_mut().unwrap();
         session.worker = Some(Box::new(WorkerSessionFacts {
@@ -373,6 +493,7 @@ fn guarded_exit_resolves_an_unreported_worker_and_preserves_a_known_timeout() {
             )],
             RESTART,
             true,
+            None,
             || Ok(()),
         )
         .unwrap();
@@ -410,7 +531,7 @@ fn legacy_reports_keep_their_outcome_while_live_checkouts_stay_fenced() {
             Some(1000),
             true,
         );
-        let delegation = delegate(&mut store, root.path(), id);
+        let delegation = delegate(&mut store, root.path(), id, OLD);
         crate::delegations::record_handoff(
             &mut store,
             id,
@@ -449,7 +570,7 @@ fn legacy_reports_keep_their_outcome_while_live_checkouts_stay_fenced() {
         .collect();
     assert_eq!(observations.len(), 3);
     store
-        .reconcile_worker_recovery(&observations, RESTART, true, || Ok(()))
+        .reconcile_worker_recovery(&observations, RESTART, true, None, || Ok(()))
         .unwrap();
     assert_eq!(store.get("reported-gone"), Some(&gone));
     let live = store.get("reported-live").unwrap();

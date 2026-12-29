@@ -1164,7 +1164,7 @@ mod tests {
             let started = Instant::now();
             let mut backup_elapsed = Duration::ZERO;
             let timestamp = "2026-12-14T04:30:00Z";
-            let affected = store.reconcile_worker_recovery(&observations, timestamp, true, || {
+            let affected = store.reconcile_worker_recovery(&observations, timestamp, true, None, || {
                 let backup_started = Instant::now();
                 leases.backup_worker_migration()?;
                 backup_elapsed = backup_started.elapsed();
@@ -1185,7 +1185,7 @@ mod tests {
             let committed = started.elapsed() - backup_elapsed;
             let migrated = fs::read(store.path()).unwrap();
             let prior_revision = store.revision();
-            assert_eq!(store.reconcile_worker_recovery(&observations, timestamp, true, || {
+            assert_eq!(store.reconcile_worker_recovery(&observations, timestamp, true, None, || {
                 panic!("migration repeated its backup");
             }).unwrap(), 0);
             assert_eq!(store.revision(), prior_revision);

@@ -13,7 +13,9 @@ pub(crate) fn navigation(outcome: &RosterOutcome) -> Option<Navigation<'_>> {
         RosterOutcome::OpenFile { path, review, line } => {
             Some(Navigation::File(path, *review, *line))
         }
-        RosterOutcome::Open { .. } | RosterOutcome::Dismiss { .. } => None,
+        RosterOutcome::Open { .. }
+        | RosterOutcome::Dismiss { .. }
+        | RosterOutcome::ArchiveStopped => None,
     }
 }
 pub(crate) fn worker_tab_target<T>(

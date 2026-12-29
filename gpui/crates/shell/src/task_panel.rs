@@ -169,7 +169,6 @@ pub(crate) struct Inputs {
     pub(crate) presence: Rc<std::cell::RefCell<HashSet<String>>>,
     pub(crate) presence_error: Option<String>,
     pub workspace_name: String,
-    pub workspace_uid: Option<String>,
     /// Whether a workspace is active at all (Iced `active_workspace()`).
     pub has_workspace: bool,
     pub location: Location,
@@ -184,8 +183,6 @@ pub(crate) struct Inputs {
     /// The open task sessions in every workspace, in workspace then tab order
     /// (Iced `first_open_task_tab`).
     pub open_sessions: Vec<Target>,
-    /// The catalog also holds open tabs whose panes have not mounted yet.
-    pub(crate) saved_task_tabs: Vec<(Option<String>, Option<String>)>,
     /// Each open session's tab title, by `session_uid`.
     pub titles: std::collections::HashMap<String, String>,
     /// Iced's `agent_presets`, in order.
@@ -414,8 +411,6 @@ struct RailProjection {
     failed: usize,
     finished: std::cell::Cell<usize>,
     finishable: HashSet<String>,
-    stoppable: HashSet<String>,
-    stoppable_sessions: HashMap<String, String>,
     rows: Vec<TaskRecord>,
     unmanaged: Vec<usize>,
 }
@@ -426,38 +421,9 @@ struct CachedRail {
     directories: Rc<DirectorySnapshot>,
     worktrees: Vec<RailWorktree>,
     projection: Rc<RailProjection>,
-    workspace_uid: Option<String>,
     presence: Rc<std::cell::RefCell<HashSet<String>>>,
 }
-impl RailProjection {
-    fn stopped_count(&self, inputs: &Inputs, busy: &[String]) -> usize {
-        let saved = inputs.saved_task_tabs.iter().filter_map(|(task, session)| {
-            task.as_ref().or_else(|| {
-                session
-                    .as_ref()
-                    .and_then(|session| self.stoppable_sessions.get(session))
-            })
-        });
-        let excluded: HashSet<_> = inputs
-            .open_sessions
-            .iter()
-            .filter_map(|target| target.task_id.as_ref())
-            .chain(saved)
-            .chain(busy)
-            .filter(|id| self.stoppable.contains(*id))
-            .collect();
-        self.stoppable.len() - excluded.len()
-    }
-}
-
 impl TaskPanel {
-    pub(crate) fn cached_stopped_count(&self, inputs: &Inputs, busy: &[String]) -> Option<usize> {
-        self.rail_cache
-            .borrow()
-            .as_ref()
-            .map(|cached| cached.projection.stopped_count(inputs, busy))
-    }
-
     pub(crate) fn apply_presence(
         &self,
         presence: &Rc<std::cell::RefCell<HashSet<String>>>,
@@ -488,7 +454,6 @@ impl TaskPanel {
         if let Some(cached) = cache.as_ref()
             && cached.revision == store.revision()
             && cached.location == inputs.location
-            && cached.workspace_uid == inputs.workspace_uid
             && Rc::ptr_eq(&cached.presence, &inputs.presence)
             && cached.filter == self.filter
             && Rc::ptr_eq(&cached.directories, &inputs.directories)
@@ -498,25 +463,6 @@ impl TaskPanel {
         }
         let same = |a: &Path, b: &Path| inputs.directories.same_dir(a, b);
         let model = rail_by(store, &inputs.location, self.filter, same, |_| true);
-        let busy = store.delegations_blocking_stopped_archive();
-        let mut stoppable_sessions = HashMap::new();
-        let stoppable = store
-            .tasks()
-            .iter()
-            .filter(|task| {
-                task.can_archive_stopped(busy.contains(task.task_id.as_str()))
-                    && task.belongs_to_archive_workspace(inputs.workspace_uid.as_deref())
-                    && in_workspace_by(task, &inputs.location, same)
-            })
-            .map(|task| {
-                stoppable_sessions.extend(
-                    task.sessions
-                        .iter()
-                        .map(|session| (session.task_session_id.clone(), task.task_id.clone())),
-                );
-                task.task_id.clone()
-            })
-            .collect();
         let present = inputs.presence.borrow();
         let finished = model
             .finished
@@ -533,8 +479,6 @@ impl TaskPanel {
                 .into_iter()
                 .map(|task| task.task_id.clone())
                 .collect(),
-            stoppable,
-            stoppable_sessions,
             rows: model.rows.into_iter().cloned().collect(),
             unmanaged: inputs
                 .worktrees
@@ -558,7 +502,6 @@ impl TaskPanel {
             filter: self.filter,
             directories: inputs.directories.clone(),
             worktrees: inputs.worktrees.clone(),
-            workspace_uid: inputs.workspace_uid.clone(),
             projection: projection.clone(),
             presence: inputs.presence.clone(),
         });
@@ -961,7 +904,6 @@ pub(crate) fn close_needs_confirm(
 pub(crate) enum Write {
     ArchiveFailed,
     ArchiveFinished,
-    ArchiveStopped,
     Archive(String),
     Publish {
         task_id: String,
@@ -1687,14 +1629,6 @@ impl TaskPanel {
                     model.failed
                 })
             }
-            Write::ArchiveStopped => self
-                .rail_projection(store, inputs)
-                .stoppable
-                .iter()
-                .find(|id| inputs.open_session(id).is_none())
-                .map(|task_id| TaskMutationAction::ArchiveTask {
-                    task_id: task_id.clone(),
-                }),
             Write::Archive(task_id) => {
                 store.get(task_id).map(|_| TaskMutationAction::ArchiveTask {
                     task_id: task_id.clone(),
@@ -1937,32 +1871,22 @@ impl TaskPanel {
         }
         let mut mutations = Vec::new();
         match &write {
-            Write::ArchiveFinished | Write::ArchiveStopped => {
+            Write::ArchiveFinished => {
                 let Some(workspace) = inputs.location.presence_scope() else {
                     return;
                 };
-                let stopped = write == Write::ArchiveStopped;
-                let stopped_workspace = stopped.then(|| inputs.workspace_uid.clone());
-                let key = (
-                    inputs.workspace_name.clone(),
-                    if stopped {
-                        "archive-stopped"
-                    } else {
-                        "archive-finished"
-                    },
-                );
+                let key = (inputs.workspace_name.clone(), "archive-finished");
                 if self.in_flight.contains(&key) {
                     return;
                 }
-                let result = match owner.update(cx, |owner, cx| {
-                    owner.archive_finished(workspace, stopped_workspace, cx)
-                }) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.show_notice(error, cx);
-                        return;
-                    }
-                };
+                let result =
+                    match owner.update(cx, |owner, cx| owner.archive_finished(workspace, cx)) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            self.show_notice(error, cx);
+                            return;
+                        }
+                    };
                 let selected = inputs.selected.clone();
                 self.in_flight.insert(key.clone());
                 cx.spawn(async move |panel, cx| {
@@ -1975,23 +1899,12 @@ impl TaskPanel {
                                     cx.emit(TaskPanelOutcome::Back);
                                 }
                                 if !result.errors.is_empty() {
-                                    let errors = result.errors.join("\n");
-                                    let notice = if stopped {
-                                        format!(
-                                            "Archived {} tasks. {errors}",
-                                            result.archived.len()
-                                        )
-                                    } else {
-                                        errors
-                                    };
-                                    panel.show_notice(notice, cx);
+                                    panel.show_notice(result.errors.join("\n"), cx);
                                 }
                             }
                             Err(error) => panel.show_notice(error, cx),
                         }
-                        if !stopped {
-                            cx.notify();
-                        }
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -2443,10 +2356,6 @@ pub(crate) fn rail_view(
             .child(format!("TASKS · {}", model.active)),
     );
     if !inputs.compact {
-        let busy = cx
-            .try_global::<GpuiTaskHost>()
-            .map_or(&[][..], |host| host.0.read(cx).archive_busy_tasks());
-        let stopped_count = model.stopped_count(&inputs, busy);
         let chip = |id: &'static str, label: String, chip_filter: RailFilter| {
             let active = filter == chip_filter;
             let panel = panel.clone();
@@ -2503,13 +2412,6 @@ pub(crate) fn rail_view(
                         "task-archive-finished",
                         format!("Archive {} finished", model.finished.get()),
                         Write::ArchiveFinished,
-                    ))
-                })
-                .when(stopped_count > 0, |row| {
-                    row.child(danger_chip(
-                        "task-archive-stopped",
-                        format!("Archive {stopped_count} stopped"),
-                        Write::ArchiveStopped,
                     ))
                 }),
         );
@@ -4143,11 +4045,6 @@ impl crate::Shell {
                 })
                 .collect(),
             workspace_name: state.workspace.name.clone(),
-            workspace_uid: self
-                .owner
-                .read(cx)
-                .iced_workspace(workspace)
-                .and_then(|saved| saved.workspace_uid.clone()),
             location,
             selected: self.selected_task.clone(),
             general_sessions: state
@@ -4160,17 +4057,6 @@ impl crate::Shell {
             open_sessions: targets
                 .into_iter()
                 .filter(|target| target.task_id.is_some())
-                .collect(),
-            saved_task_tabs: self
-                .owner
-                .read(cx)
-                .iced_catalog()
-                .into_iter()
-                .flat_map(|catalog| catalog.all())
-                .filter(|(_, workspace)| workspace.may_hold_live_tabs())
-                .flat_map(|(_, workspace)| &workspace.tabs)
-                .filter(|tab| tab.task_id.is_some() || tab.task_session_id.is_some())
-                .map(|tab| (tab.task_id.clone(), tab.task_session_id.clone()))
                 .collect(),
             titles,
         }

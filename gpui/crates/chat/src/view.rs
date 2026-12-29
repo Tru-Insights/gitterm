@@ -186,6 +186,7 @@ pub struct ChatView {
     roster: Vec<roster::RosterEntry>,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
     roster_open: bool,
+    roster_archive_count: usize,
     roster_scroll: gpui::ScrollHandle,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
@@ -375,6 +376,7 @@ impl ChatView {
             roster: vec![],
             roster_clocks: HashMap::new(),
             roster_open: false,
+            roster_archive_count: 0,
             roster_scroll: gpui::ScrollHandle::new(),
             transcript_surface,
             visual_placements: Default::default(),
@@ -513,6 +515,13 @@ impl ChatView {
         }
         self.sync_card_and_activity_clocks(cx);
         Self::notify_transcript(cx);
+    }
+
+    pub fn set_roster_archive_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.roster_archive_count != count {
+            self.roster_archive_count = count;
+            cx.notify();
+        }
     }
 
     pub fn set_delegations(
@@ -2452,6 +2461,7 @@ impl Render for ChatView {
                             .child(roster::render(
                                 &self.roster,
                                 &self.roster_hidden,
+                                self.roster_archive_count,
                                 roster_now_ms,
                                 self.appearance,
                                 &self.roster_scroll,
@@ -2488,6 +2498,7 @@ impl Render for ChatView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_end()
                                     .gap(px(8.))
                                     .w_full()
                                     .children(self.composer_state.activity_visible().then(|| {

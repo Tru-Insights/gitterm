@@ -187,7 +187,7 @@ fn executor(dir: &Path) -> TestExecutor {
     executor.sink.chat(PARENT_UID, Some(false));
     executor
 }
-fn result(executor: &mut TestExecutor, id: &str, uid: &str) {
+fn request(executor: &mut TestExecutor, id: &str, uid: &str) {
     let cwd = executor.host.services().state_root().to_path_buf();
     let store = executor.host.store_mut().as_mut().unwrap();
     if store.get("worker-task").is_none() {
@@ -223,9 +223,15 @@ fn result(executor: &mut TestExecutor, id: &str, uid: &str) {
         "2026-11-20T12:00:00Z",
     );
     delegation.delegation_id = id.into();
-    let store = executor.host.store_mut().as_mut().unwrap();
     store.insert_delegation(delegation).unwrap();
-    store
+}
+fn result(executor: &mut TestExecutor, id: &str, uid: &str) {
+    request(executor, id, uid);
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
         .complete_delegation(
             id,
             crate::delegations::worker_result(TaskHandoff {
@@ -249,6 +255,135 @@ fn delivered(executor: &TestExecutor, id: &str) -> bool {
         .delegation(id)
         .unwrap()
         .is_delivered()
+}
+
+#[tokio::test]
+async fn boot_recovery_delivery_preserves_reports_and_skips_unreported_workers() {
+    use crate::tasks::{
+        DelegationStatus, TaskLifecycle, TaskSessionRecord, WorkerExitDisposition,
+        WorkerRecoveryEvidence, WorkerRecoveryReason, WorkerSessionFacts,
+    };
+
+    const OLD: &str = "2026-11-20T12:00:00Z";
+    const BOOT: &str = "2026-12-01T00:00:00Z";
+    const NOW: &str = "2026-12-02T00:00:00Z";
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = executor(dir.path());
+    let mut task = crate::delegation_test_support::test_task("worker-task", dir.path());
+    task.lifecycle = TaskLifecycle::Ready;
+    e.host.store_mut().as_mut().unwrap().insert(task).unwrap();
+    e.sink.chat(OTHER_UID, Some(false));
+    request(&mut e, "quiet", OTHER_UID);
+    request(&mut e, "normal", PARENT_UID);
+    result(&mut e, "pending-report", PARENT_UID);
+    result(&mut e, "delivered-report", PARENT_UID);
+
+    let store = e.host.store_mut().as_mut().unwrap();
+    store
+        .mark_delegation_delivered("delivered-report", OLD)
+        .unwrap();
+    let mut task = store.get("worker-task").unwrap().clone();
+    for id in ["quiet", "normal", "pending-report", "delivered-report"] {
+        task.sessions.push(TaskSessionRecord {
+            task_session_id: format!("worker-{id}"),
+            label: id.into(),
+            harness: None,
+            conversation: None,
+            objective_delivery: Default::default(),
+            launch_identity: None,
+            worker: Some(Box::new(WorkerSessionFacts {
+                guarded: true,
+                ..Default::default()
+            })),
+            created_at: OLD.into(),
+            updated_at: OLD.into(),
+            extra: Default::default(),
+        });
+    }
+    store.replace(task).unwrap();
+    store
+        .record_lifecycle_signal("worker-task", TaskLifecycle::Stopped, None, OLD)
+        .unwrap();
+    let observations: Vec<_> = store
+        .worker_recovery_targets()
+        .into_iter()
+        .map(|target| {
+            (
+                target,
+                WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::MissingIdentity),
+            )
+        })
+        .collect();
+    assert_eq!(observations.len(), 4);
+    store
+        .reconcile_worker_recovery(&observations, OLD, false, None, || Ok(()))
+        .unwrap();
+    let (normal, boot): (Vec<_>, Vec<_>) = observations
+        .into_iter()
+        .partition(|(target, _)| target.delegation_id.as_deref() == Some("normal"));
+    let existing = ["pending-report", "delivered-report"].map(|id| {
+        let mut row = store.delegation(id).unwrap().clone();
+        assert!(row.worker_recovery_required);
+        row.worker_recovery_required = false;
+        row
+    });
+    let quiet_before = store.delegation("quiet").unwrap().clone();
+    assert!(quiet_before.worker_recovery_required);
+    assert_eq!(
+        store
+            .reconcile_worker_recovery(&boot, NOW, true, Some(BOOT.parse().unwrap()), || Ok(()))
+            .unwrap(),
+        3
+    );
+    let quiet = store.delegation("quiet").unwrap();
+    assert_eq!(quiet.status, DelegationStatus::Interrupted);
+    assert!(!quiet.worker_recovery_required);
+    assert_eq!(quiet.updated_at, quiet_before.updated_at);
+    assert!(quiet.result.is_none());
+    assert!(!quiet.has_result());
+    assert!(store.pending_agent_deliveries().is_empty());
+    for row in existing {
+        assert_eq!(store.delegation(&row.delegation_id), Some(&row));
+    }
+
+    e.deliver_results(true).await.unwrap();
+    assert!(delivered(&e, "pending-report"));
+    assert!(!delivered(&e, "quiet"));
+    let attempts = e.sink.attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].session_uid, PARENT_UID);
+    assert!(attempts[0].prompt.contains("Result of pending-report"));
+    assert!(!attempts[0].prompt.contains("delivered-report"));
+    assert!(!attempts[0].prompt.contains("quiet"));
+
+    let [(target, _)] = normal.as_slice() else {
+        panic!("missing normal recovery target")
+    };
+    let store = e.host.store_mut().as_mut().unwrap();
+    store
+        .reconcile_worker_recovery(
+            &[(
+                target.clone(),
+                WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted),
+            )],
+            NOW,
+            false,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+    let normal = store.delegation("normal").unwrap();
+    assert_eq!(normal.status, DelegationStatus::Interrupted);
+    assert!(normal.has_result());
+    assert_eq!(normal.updated_at, NOW);
+    e.deliver_results(true).await.unwrap();
+    assert!(delivered(&e, "normal"));
+    assert!(!delivered(&e, "quiet"));
+    let attempts = e.sink.attempts();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[1]
+        .prompt
+        .contains("Agent restarted while this worker was active"));
 }
 
 #[tokio::test]

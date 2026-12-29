@@ -59,7 +59,12 @@ use gpui::{
 };
 #[cfg(test)]
 use provider::Provider;
-use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -351,6 +356,7 @@ fn now_ms() -> i64 {
 #[derive(Default, Clone, Debug, PartialEq)]
 pub(crate) struct RosterProjection {
     pub ready: bool,
+    pub archive_ids: Vec<String>,
     pub rows: Vec<gitterm_gpui_chat::model::roster::RosterEntry>,
     pub cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
 }
@@ -361,6 +367,7 @@ pub(crate) struct RosterInputs {
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: HashMap<String, gitterm_core::delegations::WorkerTab>,
+    pub archive_candidates: HashSet<String>,
 }
 impl RosterInputs {
     pub fn changed(
@@ -368,9 +375,14 @@ impl RosterInputs {
         workers: &[&gitterm_core::tasks::Delegation],
         tasks: &[(usize, &gitterm_core::tasks::TaskRecord)],
         tabs: HashMap<&str, gitterm_core::delegations::WorkerTab>,
+        archive_candidates: HashSet<&str>,
     ) -> Option<Self> {
         if previous.is_some_and(|previous| {
             previous.ready
+                && previous.archive_candidates.len() == archive_candidates.len()
+                && archive_candidates
+                    .iter()
+                    .all(|id| previous.archive_candidates.contains(*id))
                 && previous.workers.iter().eq(workers.iter().copied())
                 && previous
                     .tasks
@@ -388,6 +400,7 @@ impl RosterInputs {
             .set(crate::roster_sync_tests::INPUT_CLONES.get() + 1);
         Some(Self {
             ready: true,
+            archive_candidates: archive_candidates.into_iter().map(str::to_owned).collect(),
             workers: workers.iter().copied().cloned().collect(),
             tasks: tasks.iter().map(|(_, task)| (*task).clone()).collect(),
             tabs: tabs
@@ -418,6 +431,7 @@ impl RosterInputs {
                 .cloned()
                 .collect(),
             workers: workers.to_vec(),
+            archive_candidates: HashSet::new(),
             tabs: workers
                 .iter()
                 .map(|worker| (worker.delegation_id.clone(), tab(worker)))
@@ -438,9 +452,15 @@ impl RosterProjection {
     pub fn new(
         tasks: &[gitterm_core::tasks::TaskRecord],
         workers: &[gitterm_core::tasks::Delegation],
+        archive_candidates: &HashSet<String>,
         tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
     ) -> Self {
-        let rows = crate::roster_entries(tasks, workers, &tab);
+        let mut archive_ids = Vec::new();
+        let rows = crate::project_roster(tasks, workers, &tab, |id| {
+            if archive_candidates.contains(id) {
+                archive_ids.push(id.to_owned());
+            }
+        });
         let mut workers: Vec<_> = workers.iter().collect();
         workers.sort_by_key(|worker| {
             std::cmp::Reverse(gitterm_core::work::summary::parse_stamp(&worker.created_at))
@@ -473,6 +493,7 @@ impl RosterProjection {
             ready: true,
             rows,
             cards,
+            archive_ids,
         }
     }
 }
@@ -573,6 +594,8 @@ pub(crate) struct ChatPane {
     /// The roster's cards as last projected, before `held` is applied.
     cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
     cards_ready: bool,
+    roster_archive_ids: Vec<String>,
+    roster_archive_pending: bool,
     /// Delegations whose result waits for this chat's turn end.
     held: std::collections::HashSet<String>,
     /// The cards' ids and states when the checkout's HEAD was last read.
@@ -853,6 +876,8 @@ impl ChatPane {
             shutdown,
             cards: vec![],
             cards_ready: false,
+            roster_archive_ids: Vec::new(),
+            roster_archive_pending: false,
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
@@ -953,8 +978,12 @@ impl ChatPane {
     fn forward_roster(view: &Entity<ChatView>, cx: &mut Context<Self>) -> gpui::Subscription {
         cx.subscribe(
             view,
-            |_, _, outcome: &gitterm_gpui_chat::model::roster::RosterOutcome, cx| {
-                cx.emit(outcome.clone());
+            |pane, _, outcome: &gitterm_gpui_chat::model::roster::RosterOutcome, cx| {
+                if *outcome == gitterm_gpui_chat::model::roster::RosterOutcome::ArchiveStopped {
+                    pane.archive_roster_workers(cx);
+                } else {
+                    cx.emit(outcome.clone());
+                }
             },
         )
     }
@@ -1365,6 +1394,8 @@ impl ChatPane {
             shutdown,
             cards: vec![],
             cards_ready: false,
+            roster_archive_ids: Vec::new(),
+            roster_archive_pending: false,
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
@@ -1387,8 +1418,56 @@ impl ChatPane {
             self.head_read_for = states;
             self.refresh_checkout_head(cx);
         }
-        self.view
-            .update(cx, |view, cx| view.set_roster(projection.rows, cx));
+        self.roster_archive_ids = if self.is_remote() {
+            Vec::new()
+        } else {
+            projection.archive_ids
+        };
+        self.view.update(cx, |view, cx| {
+            view.set_roster_archive_count(self.roster_archive_ids.len(), cx);
+            view.set_roster(projection.rows, cx);
+        });
+    }
+
+    fn archive_roster_workers(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() || self.roster_archive_ids.is_empty() || self.roster_archive_pending {
+            return;
+        }
+        let result = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .ok_or_else(|| crate::task_host::RECONNECT_AGENT.to_owned())
+            .and_then(|host| {
+                host.0
+                    .read(cx)
+                    .archive_worker_tasks(self.roster_archive_ids.clone(), cx)
+            });
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.show_notice(error, cx);
+                return;
+            }
+        };
+        self.roster_archive_pending = true;
+        cx.spawn(async move |pane, cx| {
+            let result = result.await;
+            let _ = pane.update(cx, |pane, cx| {
+                pane.roster_archive_pending = false;
+                match result {
+                    Ok(receipt) if !receipt.errors.is_empty() => pane.show_notice(
+                        format!(
+                            "Archived {} tasks. {}",
+                            receipt.archived.len(),
+                            receipt.errors.join("\n")
+                        ),
+                        cx,
+                    ),
+                    Err(error) => pane.show_notice(error, cx),
+                    Ok(_) => {}
+                }
+            });
+        })
+        .detach();
     }
 
     /// Iced's `refresh_delegation_head`: read the checkout's HEAD off the

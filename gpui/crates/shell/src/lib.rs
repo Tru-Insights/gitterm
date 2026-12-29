@@ -856,16 +856,6 @@ impl Shell {
                     }
                 },
             ));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, host, change: &task_host::ArchiveBusyTasksChanged, cx| {
-                    if let Some(panel) = &shell.task_panel {
-                        shell
-                            .chrome
-                            .archive_busy_tasks_changed(panel, &host, &change.0, cx);
-                    }
-                },
-            ));
             subscriptions.push(
                 cx.subscribe(&host, |shell, _, _: &task_host::AgentReady, cx| {
                     if !safe_mode::active(cx) {
@@ -8504,10 +8494,12 @@ impl Shell {
     fn roster_for_view(&self, inputs: &chat::RosterInputs) -> chat::RosterProjection {
         #[cfg(test)]
         roster_sync_tests::PROJECTIONS.set(roster_sync_tests::PROJECTIONS.get() + 1);
-        let mut projection =
-            chat::RosterProjection::new(&inputs.tasks, &inputs.workers, |worker| {
-                inputs.tabs[&worker.delegation_id]
-            });
+        let mut projection = chat::RosterProjection::new(
+            &inputs.tasks,
+            &inputs.workers,
+            &inputs.archive_candidates,
+            |worker| inputs.tabs[&worker.delegation_id],
+        );
         projection.ready = inputs.ready;
         projection
     }
@@ -8618,7 +8610,8 @@ impl Shell {
             } else if row.live {
                 WorkerTab::Working
             } else {
-                WorkerTab::Idle
+                // The mirror also includes historical sessions with no tab.
+                continue;
             };
             mirror_tabs
                 .entry((row.task_id.as_str(), None))
@@ -8628,8 +8621,16 @@ impl Shell {
                 .or_insert(state);
         }
 
+        let archive_supported = host.is_some_and(|host| host.is_live());
+        let mut archive_blocked = HashSet::new();
         let mut assigned = vec![Vec::new(); views.len()];
         for worker in &facts.workers {
+            if archive_supported
+                && worker.blocks_stopped_archive()
+                && let Some(id) = worker.child.task_id()
+            {
+                archive_blocked.insert(id);
+            }
             #[cfg(test)]
             roster_sync_tests::WORKERS_VISITED.set(roster_sync_tests::WORKERS_VISITED.get() + 1);
             let uid = worker.parent.session_uid.as_str();
@@ -8662,11 +8663,7 @@ impl Shell {
                     {
                         let key = (task_id.as_str(), task_session_id.as_deref());
                         task_ids.insert(key.0);
-                        if mirror.is_some() {
-                            mirror_tabs.get(&key).copied().unwrap_or(WorkerTab::Closed)
-                        } else if let Some(tab) =
-                            host.and_then(|host| host.worker_tab(key.0, key.1, cx))
-                        {
+                        if let Some(&tab) = mirror_tabs.get(&key) {
                             tab
                         } else if !saved_worker_tabs.contains(&key) {
                             WorkerTab::Closed
@@ -8687,11 +8684,28 @@ impl Shell {
                     .copied()
                     .collect();
                 tasks.sort_unstable_by_key(|(index, _)| *index);
+                let archive_candidates = if archive_supported && !view.read(cx).is_remote() {
+                    tasks
+                        .iter()
+                        .map(|(_, task)| *task)
+                        .filter(|task| {
+                            task.is_local_worker_archive_target()
+                                && !saved_worker_tabs.contains(&(task.task_id.as_str(), None))
+                                && task.can_archive_stopped(
+                                    archive_blocked.contains(task.task_id.as_str()),
+                                )
+                        })
+                        .map(|task| task.task_id.as_str())
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 let inputs = chat::RosterInputs::changed(
                     self.roster_inputs_seen.get(&view.entity_id()),
                     &workers,
                     &tasks,
                     tabs,
+                    archive_candidates,
                 );
                 (view, inputs)
             })
@@ -8927,18 +8941,33 @@ fn roster_chat_owner<Id: Copy>(
         })
 }
 
+#[cfg(test)]
 fn roster_entries(
     tasks: &[gitterm_core::tasks::TaskRecord],
     workers: &[gitterm_core::tasks::Delegation],
     tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
 ) -> Vec<gitterm_gpui_chat::model::roster::RosterEntry> {
-    use gitterm_core::tasks::{DelegationChild, DelegationKind, DelegationStatus};
+    project_roster(tasks, workers, tab, |_| {})
+}
+
+fn project_roster(
+    tasks: &[gitterm_core::tasks::TaskRecord],
+    workers: &[gitterm_core::tasks::Delegation],
+    tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
+    mut stopped_task: impl FnMut(&str),
+) -> Vec<gitterm_gpui_chat::model::roster::RosterEntry> {
+    use gitterm_core::delegations::WorkerTab;
+    use gitterm_core::tasks::{DelegationChild, DelegationKind, DelegationStatus, TaskLifecycle};
     use gitterm_gpui_chat::model::roster::{RosterEntry, WorkerState};
     let stamp = |s: &str| {
         gitterm_core::work::summary::parse_stamp(s)
             .and_then(|s| s.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
     };
+    let tasks: HashMap<_, _> = tasks
+        .iter()
+        .map(|task| (task.task_id.as_str(), task))
+        .collect();
     let mut workers: Vec<_> = workers.iter().collect();
     workers.sort_by_key(|worker| std::cmp::Reverse(stamp(&worker.created_at)));
     let mut newer_task_ids = std::collections::HashSet::new();
@@ -8950,7 +8979,7 @@ fn roster_entries(
                 _ => None,
             };
             let has_newer_worker =
-                task_id.is_some_and(|task_id| !newer_task_ids.insert(task_id.clone()));
+                task_id.is_some_and(|task_id| !newer_task_ids.insert(task_id.as_str()));
             // A dismissed worker still replaces the older ones on its task.
             if worker.dismissed_at.is_some() {
                 return None;
@@ -8964,9 +8993,7 @@ fn roster_entries(
                 } => (
                     format!("Worker · {}", preset_name.as_deref().unwrap_or("agent")),
                     model.clone().unwrap_or_else(|| "default model".into()),
-                    tasks
-                        .iter()
-                        .find(|t| t.task_id.as_str() == task_id.as_str()),
+                    tasks.get(task_id.as_str()).copied(),
                 ),
                 DelegationChild::CodexReview { model, .. } => (
                     "Codex review".into(),
@@ -8989,12 +9016,24 @@ fn roster_entries(
                     None,
                 ),
             };
+            if worker.status != DelegationStatus::Completed
+                && task.is_some_and(|task| task.lifecycle == TaskLifecycle::Archived)
+            {
+                return None;
+            }
+            let recovery_held = worker.worker_recovery_required
+                || task.is_some_and(|task| !task.worker_recovery_fences.is_empty());
+            let worker_tab = if task_id.is_some() {
+                tab(worker)
+            } else {
+                WorkerTab::Closed
+            };
             let mut live = false;
-            let state = if matches!(worker.child, DelegationChild::TaskSession { .. }) {
+            let state = if task_id.is_some() {
                 match gitterm_core::delegations::worker_session_state(
                     &worker.status,
                     task.map(|t| t.lifecycle),
-                    tab(worker),
+                    worker_tab,
                 ) {
                     "queued" | "starting" => {
                         live = true;
@@ -9033,6 +9072,14 @@ fn roster_entries(
             if replaced && !state.is_live() {
                 return None;
             }
+            if !has_newer_worker
+                && !recovery_held
+                && state != WorkerState::Done
+                && worker_tab == WorkerTab::Closed
+                && let Some(id) = task_id
+            {
+                stopped_task(id);
+            }
             Some(RosterEntry {
                 id: format!("dlg:{}", worker.delegation_id),
                 name,
@@ -9065,6 +9112,7 @@ fn roster_entries(
                 ended_at_ms: (!live).then(|| stamp(&worker.updated_at)).flatten(),
                 duration_ms: None,
                 tokens: None,
+                recovery_held,
                 sequence: 0,
             })
         })
@@ -9073,7 +9121,7 @@ fn roster_entries(
     rows.sort_by_key(|row| std::cmp::Reverse(row.ended_at_ms.is_none()));
     let mut finished = 0;
     rows.retain(|row| {
-        if row.ended_at_ms.is_some() && row.state != WorkerState::Blocked {
+        if row.ended_at_ms.is_some() && row.state != WorkerState::Blocked && !row.recovery_held {
             finished += 1;
             finished <= 10
         } else {

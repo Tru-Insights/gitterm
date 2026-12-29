@@ -1,5 +1,6 @@
 use std::{io::ErrorKind, path::Path};
 
+use chrono::{DateTime, Utc};
 use gitterm_core::{
     tasks::{
         TaskStore, WorkerExitDisposition, WorkerExitReceipt, WorkerRecoveryEvidence,
@@ -65,7 +66,20 @@ pub(super) fn reconcile(
             current.push(check);
         }
     }
-    commit_observations(store, &observed, receipts, leases, startup)?;
+    let boot_time = if startup
+        && observed.iter().any(|(_, evidence)| {
+            matches!(
+                evidence,
+                WorkerRecoveryEvidence::Fenced(
+                    WorkerRecoveryReason::MissingIdentity | WorkerRecoveryReason::MissingSession
+                )
+            )
+        }) {
+        system_boot_time()
+    } else {
+        None
+    };
+    commit_observations(store, &observed, receipts, leases, startup, boot_time)?;
     Ok(current
         .into_iter()
         .zip(observed)
@@ -81,11 +95,16 @@ pub(super) fn commit_observations(
     receipts: &Path,
     leases: &TaskLeases,
     startup: bool,
+    boot_time: Option<DateTime<Utc>>,
 ) -> Result<(), String> {
     store
-        .reconcile_worker_recovery(observed, &chrono::Utc::now().to_rfc3339(), startup, || {
-            leases.backup_worker_migration()
-        })
+        .reconcile_worker_recovery(
+            observed,
+            &Utc::now().to_rfc3339(),
+            startup,
+            boot_time,
+            || leases.backup_worker_migration(),
+        )
         .map_err(|error| error.to_string())?;
     for (target, evidence) in observed {
         if matches!(evidence, WorkerRecoveryEvidence::Drained(_)) {
@@ -93,6 +112,48 @@ pub(super) fn commit_observations(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn system_boot_time() -> Option<DateTime<Utc>> {
+    let mut boot = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut size = std::mem::size_of_val(&boot);
+    // sysctl writes the timeval and the byte count into caller-owned storage.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            std::ptr::from_mut(&mut boot).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        eprintln!(
+            "[agent] read kern.boottime for worker recovery: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    if size == std::mem::size_of_val(&boot)
+        && boot.tv_sec > 0
+        && (0..1_000_000).contains(&boot.tv_usec)
+    {
+        let time = DateTime::from_timestamp(boot.tv_sec, boot.tv_usec as u32 * 1_000);
+        if time.is_some_and(|time| time <= Utc::now()) {
+            return time;
+        }
+    }
+    eprintln!("[agent] invalid kern.boottime for worker recovery");
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_boot_time() -> Option<DateTime<Utc>> {
+    None
 }
 
 pub(super) fn needs_recheck(

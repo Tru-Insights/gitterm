@@ -121,7 +121,10 @@ impl TaskRecord {
     pub fn stopped_archive_lifecycle(&self) -> bool {
         matches!(
             self.lifecycle,
-            TaskLifecycle::WaitingForInput | TaskLifecycle::Interrupted | TaskLifecycle::Stopped
+            TaskLifecycle::WaitingForInput
+                | TaskLifecycle::Interrupted
+                | TaskLifecycle::Stopped
+                | TaskLifecycle::Failed
         )
     }
 
@@ -138,13 +141,18 @@ impl TaskRecord {
             })
     }
 
-    /// For a task the caller already matched by location. `workspace.name` is
-    /// often the repository's name, so it cannot tell workspaces apart.
-    pub fn belongs_to_archive_workspace(&self, uid: Option<&str>) -> bool {
-        match (self.workspace_uid.as_deref(), uid) {
-            (Some(task), Some(workspace)) => task == workspace,
-            _ => true,
-        }
+    /// A delegation can reuse a person-made task or point to another agent.
+    /// Callers still need to verify that a delegation names this task.
+    pub fn is_local_worker_archive_target(&self) -> bool {
+        self.executor == ExecutorTarget::Local
+            && matches!(
+                self.workspace.location,
+                WorkspaceLocationIdentity::Local { .. }
+            )
+            && self
+                .created_by
+                .as_ref()
+                .is_none_or(|creator| creator.kind != TaskCreatorKind::Manual)
     }
 
     /// The last worker session whose attempt was interrupted by agent restart.
@@ -1287,6 +1295,10 @@ pub struct NewDelegation {
 }
 
 impl Delegation {
+    pub fn blocks_stopped_archive(&self) -> bool {
+        self.status.is_active() || self.worker_recovery_required
+    }
+
     pub fn has_result(&self) -> bool {
         self.status.has_result()
             || (self.status == DelegationStatus::Interrupted
