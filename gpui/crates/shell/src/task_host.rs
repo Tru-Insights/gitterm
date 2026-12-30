@@ -116,6 +116,14 @@ pub(crate) fn revoke_caller(caller: &str, cx: &gpui::App) {
     }
 }
 
+/// A chat pane calls this while it is being updated, so no pane may be read here.
+/// Its own open pane outranks any agent registration of the same caller.
+pub(crate) fn revoke_app_chat(caller: &str, cx: &gpui::App) {
+    if let Some(host) = cx.try_global::<GpuiTaskHost>() {
+        host.0.read(cx).host.revoke_caller(caller);
+    }
+}
+
 /// Where commands come from. Production takes the process ingress; tests
 /// pass their own channel, because the process receiver is take-once.
 pub(crate) enum Ingress {

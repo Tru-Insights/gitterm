@@ -231,6 +231,61 @@ fn tru150_agent_pane_never_confers_authority_and_close_keeps_registration(cx: &m
 }
 
 #[gpui::test]
+fn clearing_a_chat_revokes_only_an_app_owned_caller(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let mut runs = RegistrationFixture::start(cx);
+    close_parent(&mut runs, cx);
+    let old_uid = runs.chats.open_in(&runs.fixture, None, &runs.git.repo, cx);
+    let pane = runs
+        .chats
+        .owner
+        .update(cx, |owner, _| owner.chats.remove(&old_uid).unwrap());
+    let binding = crate::chat::remote::Binding {
+        agent_local: true,
+        tools_workspace: None,
+        agent: crate::local_agent::agent_under(&runs.fixture.iced).unwrap(),
+        client: Arc::new(crate::remote_client::Offline),
+        running_chats: Default::default(),
+    };
+    pane.update(cx, |pane, cx| pane.bind_remote(Some(binding), cx));
+    runs.caller = pane.read_with(cx, |pane, _| pane.target().session_uid);
+    runs.chats.owner.update(cx, |owner, _| {
+        owner.chats.insert(runs.caller.clone(), pane.clone());
+    });
+    let link = FakeLink::default();
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    peer.ready(&runs.owner, cx);
+    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(runs.owner.clone())));
+
+    let app_uid = runs.chats.open_in(&runs.fixture, None, &runs.git.repo, cx);
+    let app_pane = runs
+        .chats
+        .owner
+        .read_with(cx, |owner, _| owner.chats[&app_uid].clone());
+    let issued = |uid: &str, cx: &mut TestAppContext| {
+        runs.owner.read_with(cx, |owner, _| {
+            owner
+                .host()
+                .require_issued_caller(Some(uid), "caller")
+                .is_ok()
+        })
+    };
+    runs.owner.update(cx, |owner, _| {
+        owner.host().issue_caller(&runs.caller);
+        owner.host().issue_caller(&app_uid);
+    });
+    assert!(issued(&runs.caller, cx) && issued(&app_uid, cx));
+
+    pane.update(cx, |pane, cx| pane.test_conversation_reset(cx));
+    app_pane.update(cx, |pane, cx| pane.test_conversation_reset(cx));
+
+    assert!(issued(&runs.caller, cx), "the registration keeps its caller");
+    assert!(!issued(&app_uid, cx), "the app revokes its own caller");
+    runs.owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
 fn tru150_registration_adds_provider_id_and_rejects_identity_replacement(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let mut runs = RegistrationFixture::start(cx);
