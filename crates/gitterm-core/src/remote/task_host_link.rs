@@ -35,7 +35,7 @@ pub struct Deliver {
     pub prompt: String,
 }
 /// P3 link DTOs; pane delivery has the same idempotency contract as Deliver.
-pub use wire::DeliverToPane;
+pub use wire::{acp_chat_binding::CheckoutBinding, AcpChatBinding, DeliverToPane};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneChat {
@@ -144,6 +144,7 @@ pub enum Event {
         claude_session_id: Option<String>,
         workspace: String,
         cwd: PathBuf,
+        acp_binding: Option<AcpChatBinding>,
     },
     Unregistered {
         session_uid: String,
@@ -319,6 +320,7 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
             claude_session_id: r.claude_session_id,
             workspace: r.workspace,
             cwd: r.cwd.into(),
+            acp_binding: r.acp_binding,
         },
         Message::ChatUnregistered(r) => Event::Unregistered {
             session_uid: r.session_uid,

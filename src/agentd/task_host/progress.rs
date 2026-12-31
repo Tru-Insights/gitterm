@@ -277,30 +277,97 @@ impl State {
     }
 
     #[cfg(target_os = "macos")]
-    fn rebind_workspace(&mut self, snapshot: Option<&Snapshot>, workspace: &str) {
-        let Some(chats) = self.admitted_by_workspace.get(workspace) else {
-            return;
-        };
-        let bindings: HashMap<_, _> = snapshot
-            .into_iter()
-            .flat_map(|snapshot| snapshot.task_tab_sessions(workspace))
-            .collect();
-        let changes: Vec<_> = chats
+    fn rebind_workspaces<'a>(
+        &mut self,
+        snapshot: Option<&'a Snapshot>,
+        changed: &BTreeSet<&'a str>,
+    ) {
+        let mut bindings = HashMap::new();
+        for &workspace in changed {
+            for (tab, session) in snapshot
+                .into_iter()
+                .flat_map(|s| s.progress_tab_sessions(workspace))
+            {
+                bindings
+                    .entry(tab)
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some((workspace, session.unwrap_or(tab))));
+            }
+        }
+        let mut ids: BTreeSet<_> = changed
             .iter()
-            .filter_map(|id| {
-                let admission = &self.admitted[id];
-                let session = bindings
-                    .get(admission.tab.as_str())
-                    .copied()
-                    .unwrap_or(&admission.tab);
-                (session != admission.session).then(|| (id.clone(), session.to_owned()))
-            })
+            .flat_map(|workspace| self.admitted_by_workspace.get(*workspace))
+            .flatten()
+            .cloned()
             .collect();
-        for (id, session) in changes {
+        // A move split over two publications temporarily binds the chat by
+        // its tab UID. The destination then finds it without scanning all admissions.
+        let mut source_tabs = HashMap::new();
+        for tab in bindings.keys() {
+            ids.extend(
+                self.admitted_by_session
+                    .get(*tab)
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| {
+                        let admission = &self.admitted[*id];
+                        admission.tab == *tab
+                            && admission.workspace.as_deref().is_some_and(|workspace| {
+                                !source_tabs
+                                    .entry(workspace)
+                                    .or_insert_with(|| {
+                                        snapshot
+                                            .into_iter()
+                                            .flat_map(|s| s.progress_tab_sessions(workspace))
+                                            .map(|(tab, _)| tab)
+                                            .collect::<BTreeSet<_>>()
+                                    })
+                                    .contains(*tab)
+                            })
+                    })
+                    .cloned(),
+            );
+        }
+        for id in ids {
             let admission = self.admitted.get_mut(&id).expect("admitted chat");
-            let previous = std::mem::replace(&mut admission.session, session.clone());
-            self.remove_admitted_session(&id, &previous);
-            self.insert_admitted_session(&id, &session);
+            let (workspace, session) = bindings
+                .get(admission.tab.as_str())
+                .copied()
+                .flatten()
+                .map_or(
+                    (admission.workspace.as_deref(), admission.tab.as_str()),
+                    |(workspace, session)| (Some(workspace), session),
+                );
+            let old_workspace = (workspace != admission.workspace.as_deref())
+                .then(|| (admission.workspace.clone(), workspace.map(str::to_owned)));
+            let old_session = (session != admission.session).then(|| {
+                let session = session.to_owned();
+                (
+                    std::mem::replace(&mut admission.session, session.clone()),
+                    session,
+                )
+            });
+            if let Some((previous, next)) = old_workspace {
+                admission.workspace.clone_from(&next);
+                if let Some(previous) = previous {
+                    if let Some(ids) = self.admitted_by_workspace.get_mut(&previous) {
+                        ids.remove(&id);
+                        if ids.is_empty() {
+                            self.admitted_by_workspace.remove(&previous);
+                        }
+                    }
+                }
+                if let Some(next) = next {
+                    self.admitted_by_workspace
+                        .entry(next)
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+            if let Some((previous, next)) = old_session {
+                self.remove_admitted_session(&id, &previous);
+                self.insert_admitted_session(&id, &next);
+            }
         }
     }
 
@@ -572,19 +639,24 @@ impl Inbox {
             return;
         }
         let snapshot = snapshot();
-        if let Some(delta) = delta {
-            for changed in &delta.rows {
-                state.rebind_workspace(snapshot.as_deref(), &changed.workspace_uid);
-            }
-            for workspace in &delta.removed {
-                state.rebind_workspace(snapshot.as_deref(), workspace);
-            }
+        let workspaces: BTreeSet<_> = if let Some(delta) = delta {
+            delta
+                .rows
+                .iter()
+                .map(|row| row.workspace_uid.as_str())
+                .chain(delta.removed.iter().map(String::as_str))
+                .collect()
+        } else if let Some(snapshot) = &snapshot {
+            snapshot.row_positions.keys().map(String::as_str).collect()
         } else {
-            let workspaces: Vec<_> = state.admitted_by_workspace.keys().cloned().collect();
-            for workspace in workspaces {
-                state.rebind_workspace(snapshot.as_deref(), &workspace);
-            }
-        }
+            let previous = state
+                .admitted_by_workspace
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            return state.rebind_workspaces(None, &previous.iter().map(String::as_str).collect());
+        };
+        state.rebind_workspaces(snapshot.as_deref(), &workspaces);
     }
 
     pub(super) fn chat(&self, chat_id: &str, event: &HarnessEvent) {
@@ -1060,6 +1132,7 @@ pub(in crate::agentd) mod tests {
                 80,
                 24,
                 Some(WorkerLaunch {
+                    expected_checkout: root.path().canonicalize().unwrap(),
                     session_id: "session-a".into(),
                     exit_tx,
                     receipt_dir: None,

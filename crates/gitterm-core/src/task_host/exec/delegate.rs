@@ -29,7 +29,7 @@ pub(super) struct PendingWorker {
     caller: CallerTab,
     choice: WorkerChoice,
     /// The request's run options, checked.
-    options: DelegationRunOptions,
+    pub(super) options: DelegationRunOptions,
     /// Where the worker acts: the repository and each extra folder, then
     /// the prepared worktree.
     targets: Vec<PathBuf>,
@@ -49,6 +49,8 @@ struct Targets {
     authorized: AuthorizedTargets,
     /// How to set a task up around the requested checkout.
     adoption: Option<AdoptedWorktreeResolution>,
+    #[cfg(test)]
+    adoption_resolution_hook: Option<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl PendingWorker {
@@ -130,6 +132,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 options,
                 authorized,
                 adoption: None,
+                #[cfg(test)]
+                adoption_resolution_hook: self.effects.adoption_resolution_hook.take(),
             })
         })();
         let targets = match prepared {
@@ -234,14 +238,17 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 checkout,
                 worker_targets,
                 authorized,
-            }) => self.delegate_in_checkout(
-                targets,
-                checkout,
-                worker_targets,
-                authorized,
-                reply,
-                label,
-            ),
+            }) => {
+                self.delegate_in_checkout(
+                    targets,
+                    checkout,
+                    worker_targets,
+                    authorized,
+                    reply,
+                    label,
+                )
+                .await
+            }
             Err(error) => {
                 self.cancel_worker_preparation(authority);
                 reply.send(Err(error));
@@ -257,7 +264,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     /// not create. The checkout passes the guard before each write, and
     /// the launch rechecks it right before the child starts.
     #[allow(clippy::too_many_arguments)]
-    fn delegate_in_checkout(
+    async fn delegate_in_checkout(
         &mut self,
         targets: Targets,
         checkout: PathBuf,
@@ -281,12 +288,73 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             ..
         } = targets;
         let uid = tab.session_uid.clone();
+        let name = request
+            .workspace_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let caller_guard = self.callers.task_caller_guard(caller.as_deref());
+        let workspace_uid = {
+            let callers = self.callers.clone();
+            let guard = caller_guard.clone();
+            let add_dirs = options.add_dirs.clone();
+            let adoption = adoption.clone();
+            let caller = caller.clone();
+            let checkout = checkout.clone();
+            let repo = adoption
+                .as_ref()
+                .map(|resolution| resolution.repository.top_level.clone())
+                .or_else(|| {
+                    self.worktree_task(&checkout)
+                        .and_then(|task| match &task.workspace.location {
+                            WorkspaceLocationIdentity::Local { directory } => {
+                                Some(directory.clone())
+                            }
+                            _ => None,
+                        })
+                });
+            let name = name.map(str::to_owned);
+            blocking(move || {
+                let repo = repo.as_deref().unwrap_or(&checkout);
+                let name = name.unwrap_or_else(|| crate::checkout_name::repo_name(repo));
+                let workspace_uid = callers.task_workspace_uid(caller.as_deref(), &name, repo)?;
+                if let Some(resolution) = &adoption {
+                    crate::task_worktree::verify_worker_checkout(
+                        &resolution.repository.top_level,
+                        &resolution.repository.identity.common_dir,
+                        &resolution.path,
+                    )?;
+                }
+                if let Some(expected) = guard? {
+                    if crate::delegations::resolve_checkout("checkout", &checkout, &expected.tab)?
+                        != checkout
+                    {
+                        return Err("The selected worker checkout changed".into());
+                    }
+                    super::effects::recheck_acp_task_grant(
+                        callers.as_ref(),
+                        &expected,
+                        workspace_uid.as_deref(),
+                        repo,
+                        &add_dirs,
+                    )?;
+                }
+                Ok(workspace_uid)
+            })
+            .await
+        };
         let prepared = (|| {
             let facts = self.worker_facts(&uid, false)?;
             self.reduce(
                 TaskMutation::CheckWorkerPreparation { id: authority },
                 &facts,
             )?;
+            let workspace_uid = workspace_uid?;
+            if self.callers.task_caller_guard(caller.as_deref())? != caller_guard? {
+                return Err(
+                    "The calling GitTerm tab changed before saving the worker checkout".into(),
+                );
+            }
             let title = request.title.trim().to_string();
             let objective = request.objective.trim().to_string();
             let issue_key = request
@@ -332,6 +400,21 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             });
             match owner {
                 Some(mut task) => {
+                    if task.worktree.path.as_deref() != Some(checkout.as_path())
+                        || adoption.as_ref().is_some_and(|resolution| {
+                            task.repository.common_dir != resolution.repository.identity.common_dir
+                        })
+                    {
+                        return Err("The saved task checkout changed before reuse".into());
+                    }
+                    if let Some(caller) = self.callers.task_caller_guard(caller.as_deref())? {
+                        if task.workspace_uid != workspace_uid || workspace_uid.is_none() {
+                            return Err(format!(
+                                "Calling workspace {:?} does not own this task",
+                                caller.tab.workspace
+                            ));
+                        }
+                    }
                     self.check_worktree_cleanup(&task_id)?;
                     // An imported task stays as Iced wrote it.
                     if self.host.services().is_preview()
@@ -427,11 +510,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                         },
                         timestamp.clone(),
                     );
-                    record.workspace_uid = self.callers.task_workspace_uid(
-                        caller.as_deref(),
-                        &record.workspace.name,
-                        &resolution.repository.top_level,
-                    );
+                    record.workspace_uid = workspace_uid;
                     record.created_by = Some(TaskCreator {
                         kind: TaskCreatorKind::Coordinator,
                         session_id: caller.clone(),
@@ -757,6 +836,24 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 "Task {task_id} disappeared after worktree preparation"
             )));
         };
+        let caller_guard = match self
+            .callers
+            .task_caller_guard(Some(&worker.caller.session_uid))
+        {
+            Ok(guard)
+                if guard.as_ref().is_none_or(|current| {
+                    self.effects.worker_callers.get(&worker.authority) == Some(current)
+                }) =>
+            {
+                guard.map(Box::new)
+            }
+            _ => {
+                self.cancel_worker_preparation(worker.authority);
+                return reply.send(Err(
+                    "The calling GitTerm tab changed before worker launch".into()
+                ));
+            }
+        };
         let new = match crate::delegations::worker_delegation(
             &worker.caller,
             task_id,
@@ -807,6 +904,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             launch,
             preset_index: worker.choice.preset_index,
             delegation_id,
+            caller_guard,
             response,
         });
     }
@@ -891,15 +989,30 @@ fn check_targets(targets: &mut Targets) -> Result<(), String> {
                 repository_path: crate::workers::main_checkout(&checkout),
                 worktree_path: checkout.clone(),
             };
-            let resolution = crate::task_worktree::resolve_worktree_adoption_blocking(&request)
-                .map_err(|error| {
-                    format!(
-                        "checkout {} cannot carry a worker: {error}",
-                        checkout.display()
-                    )
-                })?;
-            targets.adoption = Some(resolution);
+            #[cfg(test)]
+            if let Some(hook) = &targets.adoption_resolution_hook {
+                hook(true);
+            }
+            let resolution = crate::task_worktree::resolve_worktree_adoption_blocking(&request);
+            #[cfg(test)]
+            if let Some(hook) = &targets.adoption_resolution_hook {
+                hook(false);
+            }
+            let resolution = resolution.map_err(|error| {
+                format!(
+                    "checkout {} cannot carry a worker: {error}",
+                    checkout.display()
+                )
+            })?;
+            if resolution.path != checkout {
+                return Err(format!(
+                    "Worker checkout resolution changed from {} to {} during adoption",
+                    checkout.display(),
+                    resolution.path.display()
+                ));
+            }
             targets.place = WorkerPlace::Checkout(checkout);
+            targets.adoption = Some(resolution);
         }
     }
     Ok(())

@@ -351,9 +351,7 @@ fn adopted_task(
         worktree_path: worktree.into(),
     })
     .map_err(|error| Status::failed_precondition(error.to_string()))?;
-    let worktree = worktree.canonicalize().map_err(|error| {
-        Status::failed_precondition(format!("resolve adopted worktree: {error}"))
-    })?;
+    let worktree = resolution.path.clone();
     let task_id = format!("task-{}", &TaskRecord::fresh_id()[..8]);
     let timestamp = chrono::Utc::now().to_rfc3339();
     let mut task = task_worktree::adopted_task_record(

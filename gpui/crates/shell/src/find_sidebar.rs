@@ -1657,7 +1657,14 @@ fn preview_actions(
         };
     }
     let mut controls = vec![resume("Resume as Session", ResumeMode::Session)];
-    if entry.backend == ChatBackend::Claude && (!remote || machine.is_some_and(|m| m.claude_chat)) {
+    let host = if remote {
+        gitterm_core::chats::ChatMachine::Remote {
+            claude_chat: machine.is_some_and(|m| m.claude_chat),
+        }
+    } else {
+        gitterm_core::chats::ChatMachine::Local
+    };
+    if gitterm_core::chats::can_resume_as_chat(entry, host, false) {
         controls.push(resume("Resume as Chat", ResumeMode::Chat));
     }
     let note = if entry.possibly_running() {

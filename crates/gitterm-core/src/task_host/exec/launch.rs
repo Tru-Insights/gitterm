@@ -51,6 +51,43 @@ enum WorkerObjective<'a> {
 
 const RESUME_PROMPT: &str = "The GitTerm agent restarted while you were working. Continue the task from where you stopped and report back as before.";
 
+#[derive(Default)]
+struct WorkerUsage {
+    slot_holders: Vec<String>,
+    claude: usize,
+    codex: usize,
+}
+
+impl WorkerUsage {
+    fn provider_count(&self, provider: Provider) -> usize {
+        match provider {
+            Provider::Claude => self.claude,
+            Provider::Codex => self.codex,
+        }
+    }
+}
+
+fn holds_local_slot(task: &crate::tasks::TaskRecord) -> bool {
+    task.executor == ExecutorTarget::Local && task.lifecycle == TaskLifecycle::Running
+}
+
+async fn verify_launch_checkout(task: &crate::tasks::TaskRecord) -> Result<(), String> {
+    let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location else {
+        return Err("Task checkout is not local".into());
+    };
+    let repository = directory.clone();
+    let common_dir = task.repository.common_dir.clone();
+    let worktree = task
+        .worktree
+        .path
+        .clone()
+        .ok_or("Task has no prepared checkout")?;
+    super::effects::blocking(move || {
+        crate::task_worktree::verify_worker_checkout(&repository, &common_dir, &worktree)
+    })
+    .await
+}
+
 impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     /// Must run before any worker is spawned. Repeated initialization preserves
     /// the one lossless receiver; the constructor itself remains side-effect free.
@@ -63,6 +100,14 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     }
 
     pub fn worker_launch_facts(&self, settings: &DesktopSettings) -> TaskMutationFacts {
+        self.worker_launch_facts_with_slots(settings, self.worker_slot_holders())
+    }
+
+    fn worker_launch_facts_with_slots(
+        &self,
+        settings: &DesktopSettings,
+        slot_holders: Vec<String>,
+    ) -> TaskMutationFacts {
         TaskMutationFacts {
             sessions: self
                 .callers
@@ -79,7 +124,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     command: preset.command.clone(),
                 })
                 .collect(),
-            slot_holders: self.worker_slot_holders(),
+            slot_holders,
             queue: self
                 .host
                 .launch_queue()
@@ -101,26 +146,58 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     }
 
     pub fn worker_slot_holders(&self) -> Vec<String> {
+        self.working_worker_usage().slot_holders
+    }
+
+    fn working_worker_usage(&self) -> WorkerUsage {
+        let store = self.host.store().as_ref();
+        let mut usage = WorkerUsage::default();
+        for worker in self.workers.launched.values().filter(|worker| {
+            !worker.exited && crate::task_host::worker_session_is_working(store, &worker.worker())
+        }) {
+            match worker.provider {
+                Some(Provider::Claude) => usage.claude += 1,
+                Some(Provider::Codex) => usage.codex += 1,
+                None => {}
+            }
+            if store
+                .and_then(|store| store.get(&worker.task_id))
+                .is_some_and(holds_local_slot)
+            {
+                usage.slot_holders.push(worker.task_id.clone());
+            }
+        }
+        usage.slot_holders.sort();
+        usage.slot_holders.dedup();
+        usage
+    }
+
+    fn may_fill_worker_slots(&self, limit: usize) -> bool {
         let Some(store) = self.host.store().as_ref() else {
-            return Vec::new();
+            return false;
         };
-        let mut holders: Vec<_> = self
+        // Finality can only shrink this upper bound. Sessions of the same
+        // running task share one local slot regardless of their provider.
+        let mut tasks: HashSet<_> = self
             .workers
             .launched
             .values()
             .filter(|worker| {
                 !worker.exited
-                    && crate::task_host::worker_session_is_working(Some(store), &worker.worker())
+                    && crate::task_host::worker_session_is_working(None, &worker.worker())
             })
-            .filter_map(|worker| store.get(&worker.task_id))
-            .filter(|task| {
-                task.executor == ExecutorTarget::Local && task.lifecycle == TaskLifecycle::Running
-            })
-            .map(|task| task.task_id.clone())
+            .map(|worker| worker.task_id.as_str())
             .collect();
-        holders.sort();
-        holders.dedup();
-        holders
+        // When capacity is possible, match through the task records once.
+        // Looking up each live worker separately would rescan the task list.
+        tasks.len() >= limit
+            && store
+                .tasks()
+                .iter()
+                .filter(|task| holds_local_slot(task) && tasks.remove(task.task_id.as_str()))
+                .take(limit)
+                .count()
+                == limit
     }
 
     /// Live workers spending `provider`, for plan limits and headless-run
@@ -147,7 +224,18 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         launch: &SessionLaunch,
         context: &LaunchContext<'_>,
     ) -> Result<Started, String> {
-        self.launch_worker_at(launch, context, None).await
+        self.launch_worker_at(launch, context, None, None, None)
+            .await
+    }
+
+    pub async fn launch_delegated_worker(
+        &mut self,
+        launch: &SessionLaunch,
+        context: &LaunchContext<'_>,
+        caller_guard: Option<&crate::delegation_state::Caller>,
+    ) -> Result<Started, String> {
+        self.launch_worker_at(launch, context, None, caller_guard, None)
+            .await
     }
 
     async fn launch_worker_at(
@@ -155,14 +243,19 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         launch: &SessionLaunch,
         context: &LaunchContext<'_>,
         queued_preset: Option<Option<usize>>,
+        caller_guard: Option<&crate::delegation_state::Caller>,
+        assessed_usage: Option<WorkerUsage>,
     ) -> Result<Started, String> {
         self.check_worktree_cleanup(&launch.task_id)?;
         self.initialize_workers()?;
-        self.drain_worker_exits()?;
-        let caller = context
-            .caller
-            .map(|uid| self.callers.caller(uid))
-            .transpose()?;
+        let exits = self.drain_worker_exits()?;
+        let usage = assessed_usage
+            .filter(|_| exits == 0)
+            .unwrap_or_else(|| self.working_worker_usage());
+        let uid = caller_guard
+            .map(|guard| guard.tab.session_uid.as_str())
+            .or(context.caller);
+        let caller = uid.map(|uid| self.callers.caller(uid)).transpose()?;
         let missing = || format!("Task {} is not available", launch.task_id);
         let store = self.host.store().as_ref().ok_or_else(missing)?;
         let task = store.get(&launch.task_id).cloned().ok_or_else(missing)?;
@@ -210,10 +303,16 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 worktree.display()
             ));
         }
-        let WorkspaceLocationIdentity::Local { .. } = task.workspace.location else {
+        let WorkspaceLocationIdentity::Local { ref directory } = task.workspace.location else {
             return Err("Remote task sessions require the later remote-executor slice".into());
         };
-        let facts = self.worker_launch_facts(context.settings);
+        let captured = self.callers.task_caller_guard(uid)?;
+        if caller_guard.is_some_and(|expected| captured.as_ref() != Some(expected)) {
+            return Err("The calling GitTerm tab changed before worker launch".into());
+        }
+        let caller_guard = caller_guard.or(captured.as_ref());
+        let facts =
+            self.worker_launch_facts_with_slots(context.settings, usage.slot_holders.clone());
         // The reducer resolves explicit preset names with the shell's matching rules.
         let preset_idx = if let Some(index) = queued_preset {
             index
@@ -259,25 +358,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             }
             None => (None, "Terminal".into(), None, None),
         };
-        let worker = command.as_ref().and_then(|_| {
-            self.host
-                .worker_awaiting_launch(&launch.task_id, &label, |session| {
-                    self.workers.launched.contains_key(session)
-                })
-                .filter(|worker| {
-                    !self.terminals.uses_worker_guard()
-                        || self
-                            .host
-                            .store()
-                            .as_ref()
-                            .and_then(|store| store.delegation(&worker.delegation_id))
-                            .is_some_and(|delegation| delegation.result.is_none())
-                })
-        });
+        let worker = command
+            .as_ref()
+            .and_then(|_| self.awaiting_worker(&launch.task_id, &label));
         let options = worker
             .as_ref()
             .map(|worker| worker.options.clone())
             .unwrap_or_default();
+        self.check_worker_task_grant(caller_guard, &task, directory, &options.add_dirs)
+            .await?;
         let model = worker.as_ref().and_then(|worker| worker.model.as_deref());
         if let (Some(value), Some(model)) = (&mut command, model) {
             *value = crate::workers::with_model_flag(value, model).map_err(|error| {
@@ -320,7 +409,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let policy = LaunchPolicy {
             reason: evaluation.report.routing.reason.clone(),
             evaluation,
-            running_workers: provider.map_or(0, |provider| self.running_worker_count(provider)),
+            running_workers: provider.map_or(0, |provider| usage.provider_count(provider)),
             codex_runs: context.codex_runs,
         };
         let ticket = match self.host.admit_launch(
@@ -330,6 +419,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 preset_name: preset_idx.map(|_| label.clone()),
                 origin: launch.origin,
                 user_model_choice: launch.user_model_choice,
+                caller_guard: caller_guard.cloned().map(Box::new),
                 worker,
                 provider,
                 harness: harness.clone(),
@@ -342,6 +432,18 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             LaunchAdmission::Queued { position } => return Ok(Started::Queued(position)),
             LaunchAdmission::Open(ticket) => ticket,
         };
+        let checked = verify_launch_checkout(&task).await;
+        if let Err(error) = checked {
+            self.host.abandon_launch(ticket);
+            return Err(error);
+        }
+        if let Err(error) = self
+            .check_worker_task_grant(caller_guard, &task, directory, &options.add_dirs)
+            .await
+        {
+            self.host.abandon_launch(ticket);
+            return Err(error);
+        }
         let session_id = ticket.session_id().to_string();
         let guarded = self.terminals.uses_worker_guard();
         let managed_acp = guarded
@@ -411,6 +513,17 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 return Err(error);
             }
         }
+        if let Err(error) = verify_launch_checkout(&task).await {
+            self.host.abandon_launch(ticket);
+            return Err(error);
+        }
+        if let Err(error) = self
+            .check_worker_task_grant(caller_guard, &task, directory, &options.add_dirs)
+            .await
+        {
+            self.host.abandon_launch(ticket);
+            return Err(error);
+        }
         let id = match self.terminals.spawn(terminal, session_id.clone()).await {
             Ok(id) => id,
             Err(error) => {
@@ -424,19 +537,22 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         if guarded && matches!(identity, Ok(None)) {
             identity = Err("worker guard exited before launch was committed".into());
         }
-        let checked = (|| {
-            if let Some(before) = &caller {
-                if self.callers.caller(&before.tab.session_uid)? != *before {
-                    return Err(
-                        "The calling GitTerm tab changed; request the delegation again".into(),
-                    );
+        let checked = self
+            .check_worker_task_grant(caller_guard, &task, directory, &options.add_dirs)
+            .await
+            .and_then(|()| {
+                if let Some(before) = &caller {
+                    if self.callers.caller(&before.tab.session_uid)? != *before {
+                        return Err(
+                            "The calling GitTerm tab changed; request the delegation again".into(),
+                        );
+                    }
                 }
-            }
-            self.host
-                .services()
-                .recheck(&authorized)
-                .map_err(|denied| denied.notice().to_string())
-        })();
+                self.host
+                    .services()
+                    .recheck(&authorized)
+                    .map_err(|denied| denied.notice().to_string())
+            });
         let timestamp = chrono::Utc::now().to_rfc3339();
         let conversation = conversation_id.map(|id| HarnessConversationRef {
             backend: backend.unwrap_or(HarnessConversationBackend::Claude),
@@ -703,7 +819,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let saved_command = guarded.then(|| launch_command.unwrap_or_else(|| command.clone()));
         let backend = Some(conversation.backend);
         let provider = crate::task_host::launch_provider(&command);
-        let targets: Vec<_> = std::iter::once(worktree.clone()).chain(add_dirs).collect();
+        let targets: Vec<_> = std::iter::once(worktree.clone())
+            .chain(add_dirs.iter().cloned())
+            .collect();
         let authorized = self
             .host
             .services()
@@ -715,6 +833,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 &targets,
             )
             .map_err(|error| error.notice().to_owned())?;
+        let WorkspaceLocationIdentity::Local { ref directory } = task.workspace.location else {
+            return Err("Remote task sessions require the later remote-executor slice".into());
+        };
+        let caller_guard = self.callers.task_caller_guard(context.caller)?;
+        verify_launch_checkout(&task).await?;
+        self.check_worker_task_grant(caller_guard.as_ref(), &task, directory, &add_dirs)
+            .await?;
         let (terminal, _) = self.prepare_worker_command(
             Some(command),
             backend,
@@ -737,9 +862,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     .recheck_git_work_trees(&authorized, &env)
             })
             .map_err(|error| error.notice().to_owned())?;
+        verify_launch_checkout(&task).await?;
+        self.check_worker_task_grant(caller_guard.as_ref(), &task, directory, &add_dirs)
+            .await?;
         let id = self.terminals.spawn(terminal, session_id.clone()).await?;
         let identity = self.terminals.child_identity(&id);
-        let saved = identity.clone().and_then(|identity| {
+        let checked = self
+            .check_worker_task_grant(caller_guard.as_ref(), &task, directory, &add_dirs)
+            .await;
+        let saved = checked.and(identity.clone()).and_then(|identity| {
             session.launch_identity = identity;
             let store = self.host.store_mut().as_mut().expect("resume task store");
             if guarded {
@@ -849,13 +980,35 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .path
             .as_deref()
             .ok_or("task worktree disappeared")?;
+        crate::task_worktree::check_canonical_checkout_path(cwd)?;
         let file = self
             .callers
             .workspace_document()
             .ok_or("workspace catalog unavailable")??;
-        let mut env: Vec<_> = file
-            .workspace_env(&task.workspace.name, Some(cwd))
+        let saved = if let Some(uid) = task.workspace_uid.as_deref() {
+            let mut rows = file
+                .workspaces
+                .iter()
+                .filter(|row| row.workspace_uid.as_deref() == Some(uid));
+            let row = rows.next().ok_or("task workspace is missing")?;
+            if rows.next().is_some()
+                || row.remote_session.is_some()
+                || !matches!(
+                    row.location,
+                    None | Some(crate::remote::config::WorkspaceLocationConfig::Local { .. })
+                )
+            {
+                return Err("task workspace is remote or ambiguous".into());
+            }
+            Some(row)
+        } else {
+            file.workspaces
+                .iter()
+                .find(|workspace| workspace.name == task.workspace.name)
+        };
+        let mut env: Vec<_> = saved
             .into_iter()
+            .flat_map(|row| file.env_for_workspace(row, Some(cwd)))
             .collect();
         env.extend_from_slice(context.env);
         for (key, value) in &mut env {
@@ -944,10 +1097,6 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .flat_map(|workspace| std::iter::once(&workspace.dir).chain(&workspace.repos))
             .map(PathBuf::from)
             .collect();
-        let saved = file
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.name == task.workspace.name);
         let command = command
             .map(|command| {
                 let command = worker_trust_command(&command, cwd, context.home, &roots, &env)?;
@@ -1018,25 +1167,131 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         Ok((terminal, delivery))
     }
 
+    fn awaiting_worker(
+        &self,
+        task: &str,
+        preset: &str,
+    ) -> Option<crate::task_host::AwaitingWorker> {
+        self.host
+            .worker_awaiting_launch(task, preset, |session| {
+                self.workers.launched.contains_key(session)
+            })
+            .filter(|worker| {
+                !self.terminals.uses_worker_guard()
+                    || self
+                        .host
+                        .store()
+                        .as_ref()
+                        .and_then(|store| store.delegation(&worker.delegation_id))
+                        .is_some_and(|delegation| delegation.result.is_none())
+            })
+    }
+
+    async fn check_worker_task_grant(
+        &self,
+        expected: Option<&crate::delegation_state::Caller>,
+        task: &crate::tasks::TaskRecord,
+        repository: &Path,
+        add_dirs: &[PathBuf],
+    ) -> Result<(), String> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let workspace_uid = task.workspace_uid.clone();
+        let repository = repository.to_path_buf();
+        let caller = expected.clone();
+        let add_dirs = add_dirs.to_vec();
+        let callers = self.callers.clone();
+        super::effects::blocking(move || {
+            super::effects::recheck_acp_task_grant(
+                callers.as_ref(),
+                &caller,
+                workspace_uid.as_deref(),
+                &repository,
+                &add_dirs,
+            )
+        })
+        .await?;
+        if self
+            .callers
+            .task_caller_guard(Some(&expected.tab.session_uid))?
+            .as_ref()
+            != Some(expected)
+        {
+            return Err("The ACP caller changed before launch".into());
+        }
+
+        Ok(())
+    }
+
     pub async fn promote_worker_queue(
         &mut self,
         context: &LaunchContext<'_>,
     ) -> Result<(), String> {
-        for _ in 0..self.host.launch_queue().len() {
-            let entry = match self.host.next_queued_launch(
-                self.worker_slot_holders().len(),
-                context.settings.max_concurrent_local_tasks,
-            ) {
+        let queued = self.host.launch_queue().len();
+        if queued == 0 {
+            return Ok(());
+        }
+        let limit = context.settings.max_concurrent_local_tasks.max(1);
+        let mut usage: Option<WorkerUsage> = None;
+        let mut may_fill_slots = self.may_fill_worker_slots(limit);
+        for _ in 0..queued {
+            let slots = if may_fill_slots {
+                usage
+                    .get_or_insert_with(|| self.working_worker_usage())
+                    .slot_holders
+                    .len()
+            } else {
+                // No finality decision can make the upper bound reach the limit.
+                0
+            };
+            let entry = match self.host.next_queued_launch(slots, limit) {
                 Promotion::Stop => break,
                 Promotion::Skip => continue,
                 Promotion::Start(entry) => entry,
             };
+            let preset = entry
+                .preset_idx
+                .and_then(|index| context.settings.agent_presets.get(index));
+            if let Some(provider) =
+                preset.and_then(|preset| crate::task_host::launch_provider(&preset.command))
+            {
+                let evaluation = self.workers.plan_limits.evaluation_for_launch();
+                let user_choice = entry.user_model_choice || entry.worker_model_choice;
+                let blocked = |parallel| {
+                    entry
+                        .origin
+                        .policy_blocked(&evaluation, provider, parallel, user_choice)
+                };
+                let held = match (blocked(false), blocked(true)) {
+                    (true, true) => true,
+                    (false, false) => false,
+                    _ => {
+                        let policy = LaunchPolicy {
+                            reason: evaluation.report.routing.reason.clone(),
+                            evaluation,
+                            running_workers: usage
+                                .get_or_insert_with(|| self.working_worker_usage())
+                                .provider_count(provider),
+                            codex_runs: context.codex_runs,
+                        };
+                        self.host.launch_policy_blocked(
+                            &policy,
+                            provider,
+                            entry.origin,
+                            user_choice,
+                        )
+                    }
+                };
+                if held {
+                    // Let other providers take an available slot.
+                    self.host.launch_queue_mut().push(entry);
+                    continue;
+                }
+            }
             let launch = SessionLaunch {
                 task_id: entry.task_id.clone(),
-                preset_name: entry
-                    .preset_idx
-                    .and_then(|index| context.settings.agent_presets.get(index))
-                    .map(|preset| preset.name.clone()),
+                preset_name: preset.map(|preset| preset.name.clone()),
                 origin: entry.origin,
                 user_model_choice: entry.user_model_choice,
             };
@@ -1046,13 +1301,21 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             {
                 Err("The selected agent preset is unavailable".into())
             } else {
-                self.launch_worker_at(&launch, context, Some(entry.preset_idx))
-                    .await
-                    .map(|_| ())
+                self.launch_worker_at(
+                    &launch,
+                    context,
+                    Some(entry.preset_idx),
+                    entry.caller_guard.as_deref(),
+                    usage.take(),
+                )
+                .await
+                .map(|_| ())
             };
             if let Err(error) = result {
                 self.host.fail_queued_launch(&entry.task_id, &error);
             }
+            usage = None;
+            may_fill_slots = self.may_fill_worker_slots(limit);
         }
         Ok(())
     }
@@ -1296,9 +1559,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             })
             .chain(
                 self.callers
-                    .chat_sessions()
+                    .task_chat_sessions(task)
                     .iter()
-                    .filter(|chat| chat.target.task_id.as_deref() == Some(task))
                     .map(|chat| LinkedSession {
                         live: None,
                         is_final: store

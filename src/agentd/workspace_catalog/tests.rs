@@ -905,3 +905,68 @@ async fn legacy_intents_replay_and_shrink_on_the_next_commit() {
     }
     assert!(serde_json::to_vec(intents).unwrap().len() < 256 * (count + 1));
 }
+
+#[tokio::test]
+async fn incomplete_acp_transfer_keeps_tab_and_chat_membership_at_source() {
+    use gitterm_core::remote::catalog::{ChangedRow, OwnerWorkspaceEdit};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut document = fixture();
+    let rows = document["workspaces"].as_array_mut().unwrap();
+    rows[0]["tabs"][0] = json!({
+        "dir": root.path(), "session_uid": "10000000-0000-4000-8000-000000000007", "tab_kind": "agent",
+        "agent_config": {"backend":"acp", "agent":"codex", "model":"fixture"},
+        "chat_session_id": "fixture-provider"
+    });
+    rows[0]["chats"] = json!(["fixture-provider"]);
+    rows[3]["chats"] = json!([]);
+    rows[3]["dir"] = json!(root.path());
+    let first = initialize(root.path(), activation(root.path()), document).unwrap();
+    let mut source = first.document["workspaces"][0].clone();
+    let mut target = first.document["workspaces"][3].clone();
+    let tab = source["tabs"].as_array_mut().unwrap().remove(0);
+    source["chats"] = json!([]);
+    target["tabs"].as_array_mut().unwrap().push(tab.clone());
+    target["chats"] = json!(["fixture-provider"]);
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    for operation in [
+        Mutation::MoveTab {
+            workspace_uid: "row-0".into(),
+            destination_uid: "row-3".into(),
+            catalog_tab_id: tab["catalog_tab_id"].as_str().unwrap().into(),
+            before_tab_id: None,
+        },
+        Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+            workspaces: vec![
+                ChangedRow {
+                    workspace_uid: "row-0".into(),
+                    row: source,
+                },
+                ChangedRow {
+                    workspace_uid: "row-3".into(),
+                    row: target,
+                },
+            ],
+            work_park_claim: None,
+            claims_new_chats: None,
+            opened_folder: None,
+            closed: vec![],
+            order: None,
+            active_workspace: None,
+            repos: None,
+            collapsed_repo_groups: None,
+        }),
+    ] {
+        let result = writer
+            .mutate(
+                None,
+                "owner".into(),
+                uuid::Uuid::new_v4().to_string(),
+                1,
+                operation,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(writer.snapshot().unwrap().document, first.document);
+    }
+}

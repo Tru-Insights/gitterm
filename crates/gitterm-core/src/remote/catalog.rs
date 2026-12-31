@@ -239,7 +239,7 @@ pub struct OwnerWorkspaceEdit {
     pub collapsed_repo_groups: Option<Vec<String>>,
 }
 
-pub const CATALOG_TAB_ID: &str = "catalog_tab_id";
+pub use crate::workspace_config::CATALOG_TAB_ID;
 pub const CATALOG_TERMINAL_SESSION: &str = "agent_terminal_session";
 
 /// Read and edit the stable presentation fields without exporting saved

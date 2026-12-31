@@ -219,6 +219,98 @@ pub(super) fn edit_desktop(
     Ok(true)
 }
 
+pub(super) fn validate_moved_tab(
+    rows: &[Value],
+    original: &Value,
+    tab: &Value,
+    target: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+) -> Result<()> {
+    let next_config = &tab["agent_config"];
+    let old_config = &original["agent_config"];
+    let acp = old_config["backend"] == "acp" || next_config["backend"] == "acp";
+    if acp {
+        let keys = [
+            TAB_UID,
+            "tab_kind",
+            "dir",
+            "repo_dir",
+            "session_uid",
+            "chat_session_id",
+            "agent_chat_session_id",
+            "acp_owner_workspace_uid",
+        ];
+        let session = tab["session_uid"]
+            .as_str()
+            .filter(|uid| gitterm_core::session::valid_task_host_uid(uid))
+            .ok_or(CatalogError::Target)?;
+        if tab["tab_kind"] != "agent"
+            || tab[TAB_UID]
+                .as_str()
+                .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            || tab["chat_session_id"].as_str().is_none_or(str::is_empty)
+            || tab["agent_chat_session_id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("acp-"))
+                != Some(session)
+            || !matches!(
+                serde_json::from_value::<gitterm_core::chat::types::AgentBackendConfig>(
+                    old_config.clone()
+                )
+                .map(|config| config.backend()),
+                Ok(gitterm_core::chat::types::AgentBackend::Acp(_))
+            )
+            || next_config["backend"] != old_config["backend"]
+            || next_config["agent"] != old_config["agent"]
+            || keys.iter().any(|key| original[*key] != tab[*key])
+            || target.remote_session.is_some()
+            || !matches!(
+                target.location,
+                None | Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. })
+            )
+        {
+            return Err(CatalogError::Target);
+        }
+        let mut related = rows
+            .iter()
+            .flat_map(|row| {
+                ["tabs", "bottom_terminals"]
+                    .into_iter()
+                    .filter_map(|key| row[key].as_array())
+                    .flatten()
+            })
+            .filter(|other| {
+                [TAB_UID, "session_uid", "agent_chat_session_id"]
+                    .iter()
+                    .any(|key| !tab[*key].is_null() && tab[*key] == other[*key])
+                    || (!tab["chat_session_id"].is_null()
+                        && tab["chat_session_id"] == other["chat_session_id"]
+                        && other["agent_config"]["backend"] == "acp"
+                        && other["agent_config"]["agent"] == old_config["agent"])
+            });
+        if related.next().is_none() || related.next().is_some() {
+            return Err(CatalogError::Target);
+        }
+    }
+    let check = |cwd| {
+        gitterm_core::remote::phone::agent_host::workspace_cwd(cwd, &target.dir, &target.repos)
+            .map_err(|error| CatalogError::Invalid(error.message().into()))
+    };
+    let dir = tab["dir"].as_str().ok_or(CatalogError::Target)?;
+    let cwd = check(dir)?;
+    if acp {
+        let repo = match tab.get("repo_dir") {
+            None | Some(Value::Null) => dir,
+            Some(Value::String(repo)) if repo.is_empty() => dir,
+            Some(Value::String(repo)) => repo,
+            _ => return Err(CatalogError::Target),
+        };
+        if check(repo)? != cwd {
+            return Err(CatalogError::Target);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn move_tab(
     rows: &mut [Value],
     source: usize,
@@ -270,13 +362,7 @@ pub(super) fn move_tab(
     }
     let destination_workspace: gitterm_core::workspace_config::WorkspaceConfig<String> =
         serde_json::from_value(rows[destination].clone()).map_err(|_| CatalogError::Target)?;
-    let cwd = tab["dir"].as_str().ok_or(CatalogError::Target)?;
-    gitterm_core::remote::phone::agent_host::workspace_cwd(
-        cwd,
-        &destination_workspace.dir,
-        &destination_workspace.repos,
-    )
-    .map_err(|error| CatalogError::Invalid(error.message().into()))?;
+    validate_moved_tab(rows, tab, tab, &destination_workspace)?;
     let destination_selected = selected_tab(&rows[destination]);
     let tab = rows[source]["tabs"]
         .as_array_mut()

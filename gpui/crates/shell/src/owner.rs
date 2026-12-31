@@ -740,6 +740,34 @@ impl WorkspaceOwner {
         true
     }
 
+    pub(crate) async fn reconcile_chat_move(
+        owner: &WeakEntity<Self>,
+        store: &gitterm_core::desktop_store::DesktopStore,
+        mut acknowledgement: WorkspaceAcknowledgement,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        loop {
+            let current = owner
+                .update(cx, |owner, cx| {
+                    if acknowledgement.0 > owner.full_publication_order {
+                        owner.apply_desktop_ack(store.root(), acknowledgement, cx);
+                    }
+                    owner.full_publication_order >= owner.publication_order
+                })
+                .map_err(|error| error.to_string())?;
+            if current {
+                return Ok(());
+            }
+            // A newer row did not reconcile the source of the move. Read
+            // behind that publication in the same store's edit queue.
+            let receipt = store.committed_workspaces();
+            acknowledgement = cx
+                .background_executor()
+                .spawn(async move { receipt.wait_ordered() })
+                .await?;
+        }
+    }
+
     fn refresh_desktop_catalog(&mut self, cx: &mut Context<Self>) {
         if self.catalog_refresh_pending {
             return;

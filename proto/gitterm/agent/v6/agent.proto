@@ -1194,6 +1194,15 @@ message ChatRegistered {
   string cwd = 4;
   string agent_chat_id = 5;
   optional string claude_session_id = 6;
+  AcpChatBinding acp_binding = 7;
+}
+message AcpChatBinding {
+  string origin_workspace_uid = 1;
+  string agent = 2;
+  oneof checkout_binding {
+    string catalog_tab_id = 3;
+    bool no_tab = 4;
+  }
 }
 message ChatUnregistered { string session_uid = 1; }
 message ChatClosed { string session_uid = 1; }

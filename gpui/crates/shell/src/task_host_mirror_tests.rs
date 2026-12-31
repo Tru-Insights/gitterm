@@ -454,6 +454,7 @@ fn tru150_delivery_results_do_not_save_or_accumulate(cx: &mut TestAppContext) {
     // The rejected registration fences the batch without a UI notification.
     peer.events
         .send(MirrorEvent::Registered {
+            acp_binding: None,
             session_uid: "invalid".into(),
             agent_chat_id: String::new(),
             claude_session_id: None,

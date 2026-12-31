@@ -52,6 +52,7 @@ pub fn auth_hint(agent: AcpAgent) -> &'static str {
     match agent {
         AcpAgent::Antigravity => ". Run `agy` in a terminal and sign in.",
         AcpAgent::OpenCode => ". Sign in with `opencode auth login` in a terminal.",
+        AcpAgent::Codex => ". Sign in with `codex login` in a terminal.",
         AcpAgent::Gemini => GEMINI_REPLACED_NOTE,
     }
 }
@@ -935,13 +936,17 @@ impl HistoryBuilder {
 // Prompt queue
 // ---------------------------------------------------------------------------
 
-/// Prompts waiting for the running turn (or the session's startup) to end.
-/// ACP has no mid-turn queue, so GitTerm holds them and sends them one turn
-/// at a time, reporting each through `MessageLifecycle` the way Claude
-/// reports its own queue, so the page's queued-message UI applies as is.
+/// Prompts held by GitTerm until they can be steered or start their own turn.
+/// Both paths use the existing queued-message lifecycle.
 #[derive(Debug, Default)]
 pub struct PromptQueue {
-    waiting: VecDeque<UserPrompt>,
+    waiting: VecDeque<QueuedPrompt>,
+}
+
+#[derive(Debug)]
+struct QueuedPrompt {
+    prompt: UserPrompt,
+    steer_turn: Option<u64>,
 }
 
 impl PromptQueue {
@@ -952,6 +957,7 @@ impl PromptQueue {
         &mut self,
         prompt: UserPrompt,
         idle: bool,
+        steer_turn: Option<u64>,
     ) -> (Option<UserPrompt>, Vec<HarnessEvent>) {
         if idle && self.waiting.is_empty() {
             return (Some(prompt), Vec::new());
@@ -964,7 +970,7 @@ impl PromptQueue {
                 state: MessageState::Queued,
             })
             .collect();
-        self.waiting.push_back(prompt);
+        self.waiting.push_back(QueuedPrompt { prompt, steer_turn });
         (None, events)
     }
 
@@ -972,7 +978,8 @@ impl PromptQueue {
     /// was already sent (or never queued).
     pub fn withdraw(&mut self, id: &str) -> HarnessEvent {
         let before = self.waiting.len();
-        self.waiting.retain(|p| p.id.as_deref() != Some(id));
+        self.waiting
+            .retain(|waiting| waiting.prompt.id.as_deref() != Some(id));
         if self.waiting.len() < before {
             HarnessEvent::MessageLifecycle {
                 id: id.to_string(),
@@ -988,7 +995,15 @@ impl PromptQueue {
 
     /// The next prompt to send, oldest first.
     pub fn pop_next(&mut self) -> Option<UserPrompt> {
-        self.waiting.pop_front()
+        self.waiting.pop_front().map(|waiting| waiting.prompt)
+    }
+
+    /// Take the oldest prompt only if it was queued for this turn.
+    pub fn pop_steerable(&mut self, turn: u64) -> Option<UserPrompt> {
+        if self.waiting.front().and_then(|waiting| waiting.steer_turn) == Some(turn) {
+            return self.pop_next();
+        }
+        None
     }
 
     pub fn len(&self) -> usize {
@@ -1696,11 +1711,11 @@ mod tests {
     fn prompts_wait_for_the_turn_and_go_out_in_order() {
         let mut queue = PromptQueue::default();
         // Idle: straight out, no lifecycle noise.
-        let (now, events) = queue.submit(prompt("a"), true);
+        let (now, events) = queue.submit(prompt("a"), true, None);
         assert_eq!(now, Some(prompt("a")));
         assert!(events.is_empty());
         // Mid-turn: queued, and the page is told.
-        let (now, events) = queue.submit(prompt("b"), false);
+        let (now, events) = queue.submit(prompt("b"), false, None);
         assert_eq!(now, None);
         assert_eq!(
             events,
@@ -1709,9 +1724,9 @@ mod tests {
                 state: MessageState::Queued
             }]
         );
-        queue.submit(prompt("c"), false);
+        queue.submit(prompt("c"), false, None);
         // Even when idle, a newer prompt does not jump the queue.
-        let (now, _) = queue.submit(prompt("d"), true);
+        let (now, _) = queue.submit(prompt("d"), true, None);
         assert_eq!(now, None);
         assert_eq!(queue.len(), 3);
         assert_eq!(

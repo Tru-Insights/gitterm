@@ -1,6 +1,7 @@
 //! Native chat composition. The shared workspace owner retains these entities;
 //! docking/hiding never installs another runtime receiver.
 mod acp;
+pub(crate) use acp::OWNER_WORKSPACE_UID as ACP_OWNER_WORKSPACE_UID;
 #[cfg(all(test, unix))]
 pub(crate) mod agent_fixture;
 #[cfg(test)]
@@ -2537,6 +2538,10 @@ enum ShutdownCommand {
         gitterm_core::desktop_store::Receipt<()>,
         std::sync::mpsc::Sender<std::result::Result<(), String>>,
     ),
+    PersistAcp(
+        gitterm_core::desktop_store::Receipt<crate::workspace_config::LiveWorkspaceSaved>,
+        tokio::sync::oneshot::Sender<Result<crate::workspace_config::LiveWorkspaceSaved, String>>,
+    ),
     #[cfg(test)]
     Wait(std::sync::mpsc::Receiver<()>),
     Drain(std::sync::mpsc::SyncSender<std::result::Result<(), String>>),
@@ -2635,6 +2640,13 @@ impl RuntimeShutdown {
                         }
                         let _ = reply.send(result);
                     }
+                    ShutdownCommand::PersistAcp(receipt, reply) => {
+                        let result = crate::workspace_config::LiveWorkspaceSaved::wait(receipt);
+                        if let Err(error) = &result {
+                            errors.push(error.clone());
+                        }
+                        let _ = reply.send(result);
+                    }
                     #[cfg(test)]
                     ShutdownCommand::Wait(gate) => {
                         let _ = gate.recv();
@@ -2684,6 +2696,7 @@ impl RuntimeShutdown {
                 ShutdownCommand::SnapshotMaintenance(_)
                 | ShutdownCommand::Drain(_)
                 | ShutdownCommand::Persist(..)
+                | ShutdownCommand::PersistAcp(..)
                 | ShutdownCommand::StopRemote(_)
                 | ShutdownCommand::StopAcp(_) => unreachable!(),
                 #[cfg(test)]

@@ -8,10 +8,14 @@ use crate::{
     workspace_config::{LiveWorkspaceSaved, LiveWorkspaces},
 };
 use gitterm_core::{
+    chat::types::AcpAgent,
     remote::{
+        catalog::CATALOG_TAB_ID,
         client::{AgentWorkspace, RunningClaudeChat, watch_rpc_failed},
         config::{RemoteAgentAuthConfig, RemoteAgentConfig, WorkspaceLocationConfig},
+        task_host_link::{AcpChatBinding, CheckoutBinding},
     },
+    tasks::AgentDeliveryRecipient,
     workspace_config::{WorkspaceConfig, WorkspaceTabConfig, WorkspacesFile},
 };
 use gpui::{
@@ -2765,10 +2769,603 @@ pub(crate) fn adopt_registered(
     })
     .detach();
 }
+type TabPosition = (usize, usize);
+
+/// Temporary index of one ordered catalog. A duplicate key is ambiguous even
+/// when the duplicate is in a closed or remote workspace.
+pub(crate) struct SavedAcpTabs<'a> {
+    workspaces: &'a [WorkspaceConfig],
+    sessions: HashMap<&'a str, Option<TabPosition>>,
+    handles: HashMap<&'a str, Option<TabPosition>>,
+    providers: HashMap<(&'a str, AcpAgent), Option<TabPosition>>,
+    tab_ids: HashMap<&'a str, Option<TabPosition>>,
+    workspaces_by_uid: HashMap<&'a str, Option<usize>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ACP_TAB_INDEX_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> SavedAcpTabs<'a> {
+    pub(crate) fn new(workspaces: &'a [WorkspaceConfig]) -> Self {
+        #[cfg(test)]
+        ACP_TAB_INDEX_PASSES.with(|passes| passes.set(passes.get() + 1));
+        let mut index = Self {
+            workspaces,
+            sessions: HashMap::new(),
+            handles: HashMap::new(),
+            providers: HashMap::new(),
+            tab_ids: HashMap::new(),
+            workspaces_by_uid: HashMap::new(),
+        };
+        for (row, workspace) in workspaces.iter().enumerate() {
+            if let Some(uid) = workspace.workspace_uid.as_deref() {
+                index
+                    .workspaces_by_uid
+                    .entry(uid)
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some(row));
+            }
+            let mut add = |session,
+                           extra: &'a serde_json::Map<String, serde_json::Value>,
+                           provider,
+                           position| {
+                add_tab_identity(&mut index.sessions, session, position);
+                add_tab_identity(
+                    &mut index.handles,
+                    extra
+                        .get(crate::local_agent::CHAT_ID)
+                        .and_then(|value| value.as_str()),
+                    position,
+                );
+                add_tab_identity(
+                    &mut index.tab_ids,
+                    extra.get(CATALOG_TAB_ID).and_then(|value| value.as_str()),
+                    position,
+                );
+                add_tab_identity(&mut index.providers, provider, position);
+            };
+            for (tab_index, tab) in workspace.tabs.iter().enumerate() {
+                add(
+                    tab.session_uid.as_deref(),
+                    &tab.extra,
+                    tab.chat_session_id.as_deref().zip(tab.acp_agent()),
+                    Some((row, tab_index)),
+                );
+            }
+            for tab in &workspace.bottom_terminals {
+                let provider = tab.extra.get("chat_session_id").and_then(|id| id.as_str());
+                let agent = bottom_acp_agent(&tab.extra);
+                add(
+                    tab.extra
+                        .get("session_uid")
+                        .and_then(|value| value.as_str()),
+                    &tab.extra,
+                    provider.zip(agent),
+                    None,
+                );
+            }
+        }
+        index
+    }
+
+    pub(crate) fn get(
+        &self,
+        uid: &str,
+        handle: &str,
+        provider: Option<&str>,
+    ) -> Result<Option<TabPosition>, String> {
+        let session = self.sessions.get(uid);
+        let saved_handle = self.handles.get(handle);
+        let position = match (session, saved_handle) {
+            (None, None) => return Ok(None),
+            (Some(Some(position)), None) => *position,
+            (Some(Some(position)), Some(Some(other))) if position == other => *position,
+            _ => return Err(acp_registration_conflict()),
+        };
+        let (row, index) = position;
+        let workspace = &self.workspaces[row];
+        let tab = &workspace.tabs[index];
+        let agent = tab.acp_agent().ok_or_else(acp_registration_conflict)?;
+        if workspace.is_legacy_remote()
+            || remote_id(workspace).is_some()
+            || tab.tab_kind.as_deref() != Some("agent")
+            || tab
+                .extra
+                .get(crate::local_agent::CHAT_ID)
+                .is_some_and(|value| value.as_str() != Some(handle))
+            || matches!((tab.chat_session_id.as_deref(), provider), (Some(saved), Some(reported)) if saved != reported)
+            || tab
+                .extra
+                .get(CATALOG_TAB_ID)
+                .and_then(|id| id.as_str())
+                .is_some_and(|id| self.tab_ids.get(id) != Some(&Some(position)))
+            || tab
+                .chat_session_id
+                .as_deref()
+                .or(provider)
+                .is_some_and(|id| {
+                    self.providers
+                        .get(&(id, agent))
+                        .is_some_and(|owner| *owner != Some(position))
+                })
+            || workspace
+                .workspace_uid
+                .as_deref()
+                .is_some_and(|uid| self.workspaces_by_uid.get(uid) != Some(&Some(row)))
+        {
+            return Err(acp_registration_conflict());
+        }
+        Ok(Some(position))
+    }
+}
+
+fn add_tab_identity<K: std::hash::Hash + Eq>(
+    index: &mut HashMap<K, Option<TabPosition>>,
+    key: Option<K>,
+    position: Option<TabPosition>,
+) {
+    if let Some(key) = key {
+        index
+            .entry(key)
+            .and_modify(|existing| *existing = None)
+            .or_insert(position);
+    }
+}
+
+fn acp_registration_conflict() -> String {
+    "Agent ACP registration conflicts with its saved tab".into()
+}
+
+pub(crate) fn saved_acp_tab(
+    workspaces: &[WorkspaceConfig],
+    uid: &str,
+    handle: &str,
+    provider: Option<&str>,
+) -> Result<Option<TabPosition>, String> {
+    SavedAcpTabs::new(workspaces).get(uid, handle, provider)
+}
+
+pub(crate) fn bottom_acp_agent(
+    extra: &serde_json::Map<String, serde_json::Value>,
+) -> Option<AcpAgent> {
+    let config = extra.get("agent_config")?;
+    if config["backend"] != "acp" {
+        return None;
+    }
+    acp_agent_name(config["agent"].as_str()?)
+}
+
+fn acp_agent_name(name: &str) -> Option<AcpAgent> {
+    use serde::Deserialize as _;
+    AcpAgent::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+        .ok()
+}
+
+fn valid_catalog_uid(uid: &str) -> bool {
+    uuid::Uuid::parse_str(uid).is_ok()
+}
+
+/// Proof is link-scoped; the durable delivery tuple has a separate lifecycle.
+#[derive(Clone)]
+pub(crate) struct AcpRegistration {
+    pub(crate) recipient: AgentDeliveryRecipient,
+    pub(crate) binding: Option<AcpChatBinding>,
+}
+
+impl SavedAcpTabs<'_> {
+    fn registration_position(&self, registration: &AcpRegistration) -> AcpRegistrationCheck {
+        let recipient = &registration.recipient;
+        let provider = recipient.claude_session_id.as_deref();
+        // A missing proof is expected from older agents and from legacy
+        // registrations whose first binding hasn't been committed yet.
+        let compatibility = || {
+            AcpRegistrationCheck::Unavailable(
+            "ACP registration has no catalog binding proof. Update the agent or reopen the original saved chat.".into()
+        )
+        };
+        let conflict = || AcpRegistrationCheck::Conflict(acp_registration_conflict());
+        if recipient.agent_chat_id.strip_prefix("acp-") != Some(&recipient.session_uid) {
+            return conflict();
+        }
+        let position = match self.get(&recipient.session_uid, &recipient.agent_chat_id, provider) {
+            Ok(position) => position,
+            Err(error) => return AcpRegistrationCheck::Conflict(error),
+        };
+        if let Some(binding) = &registration.binding {
+            let origin = binding.origin_workspace_uid.as_str();
+            let Some(agent) = acp_agent_name(&binding.agent) else {
+                return conflict();
+            };
+            if !valid_catalog_uid(origin) || self.workspaces_by_uid.get(origin) == Some(&None) {
+                return conflict();
+            }
+            match (&binding.checkout_binding, position) {
+                (Some(CheckoutBinding::NoTab(true)), None)
+                    if provider.is_none_or(|id| !self.providers.contains_key(&(id, agent))) =>
+                {
+                    if let Some(Some(row)) = self.workspaces_by_uid.get(origin) {
+                        let workspace = &self.workspaces[*row];
+                        if !workspace.is_legacy_remote() && remote_id(workspace).is_none() {
+                            return AcpRegistrationCheck::Absent(*row);
+                        }
+                    }
+                    return conflict();
+                }
+                (Some(CheckoutBinding::CatalogTabId(id)), Some((row, index))) => {
+                    let workspace = &self.workspaces[row];
+                    let tab = &workspace.tabs[index];
+                    let owner = workspace.workspace_uid.as_deref();
+                    if !valid_catalog_uid(id)
+                        || tab.extra.get(CATALOG_TAB_ID).and_then(|id| id.as_str()) != Some(id)
+                        || self.tab_ids.get(id.as_str()) != Some(&Some((row, index)))
+                        || tab.acp_agent() != Some(agent)
+                        || !owner.is_some_and(valid_catalog_uid)
+                        || tab
+                            .extra
+                            .get(crate::chat::ACP_OWNER_WORKSPACE_UID)
+                            .is_some_and(|saved| saved.as_str() != Some(origin))
+                        || (owner != Some(origin) && !complete_acp_tab(tab, recipient))
+                    {
+                        return conflict();
+                    }
+                    return AcpRegistrationCheck::Saved((row, index));
+                }
+                // A first binding can arrive after the no-tab event and before
+                // the check. Wait for the agent to advertise its durable pin.
+                (Some(CheckoutBinding::NoTab(true)), Some((row, index)))
+                    if self.workspaces[row].workspace_uid.as_deref() == Some(origin)
+                        && self.workspaces[row].tabs[index].acp_agent() == Some(agent) =>
+                {
+                    return AcpRegistrationCheck::Unavailable(
+                        "ACP registration is awaiting its first durable catalog binding".into(),
+                    );
+                }
+                _ => return conflict(),
+            }
+        }
+        if let Some((row, index)) = position {
+            let workspace = &self.workspaces[row];
+            let tab = &workspace.tabs[index];
+            if complete_acp_tab(tab, recipient)
+                && workspace
+                    .workspace_uid
+                    .as_deref()
+                    .is_some_and(valid_catalog_uid)
+                && tab
+                    .extra
+                    .get(CATALOG_TAB_ID)
+                    .and_then(|id| id.as_str())
+                    .is_some_and(valid_catalog_uid)
+                && tab
+                    .extra
+                    .get(crate::chat::ACP_OWNER_WORKSPACE_UID)
+                    .is_none_or(|origin| {
+                        origin.as_str().is_some_and(|uid| {
+                            valid_catalog_uid(uid) && self.workspaces_by_uid.get(uid) != Some(&None)
+                        })
+                    })
+            {
+                return AcpRegistrationCheck::Saved((row, index));
+            }
+        }
+        compatibility()
+    }
+
+    pub(crate) fn registration_workspace(
+        &self,
+        registration: &AcpRegistration,
+        keys: Option<&gitterm_core::desktop_store::RepoKeys>,
+    ) -> Result<usize, String> {
+        match self.registration_position(registration) {
+            AcpRegistrationCheck::Saved((row, tab)) => self
+                .check_checkout(row, tab, &registration.recipient.cwd, keys)
+                .map(|()| row)
+                .map_err(|check| match check {
+                    AcpRegistrationCheck::Conflict(reason)
+                    | AcpRegistrationCheck::Unavailable(reason) => reason,
+                    _ => "Agent ACP checkout is awaiting catalog evidence".into(),
+                }),
+            AcpRegistrationCheck::Conflict(reason) | AcpRegistrationCheck::Unavailable(reason) => {
+                Err(reason)
+            }
+            _ => Err("Agent ACP registration has no saved tab".into()),
+        }
+    }
+
+    fn check_checkout(
+        &self,
+        row: usize,
+        tab: usize,
+        cwd: &Path,
+        keys: Option<&gitterm_core::desktop_store::RepoKeys>,
+    ) -> Result<(), AcpRegistrationCheck> {
+        let workspace = &self.workspaces[row];
+        match local_registration_checkout(workspace, cwd, keys, true) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(checkout_unavailable(keys));
+            }
+            Err(reason) => return Err(AcpRegistrationCheck::Conflict(reason)),
+        }
+        let tab = &workspace.tabs[tab];
+        let current_keys = keys.filter(|keys| keys.error().is_none());
+        let configured_checkout = |path: &str| {
+            current_keys
+                .and_then(|keys| keys.canonical_path(path))
+                .map_or_else(|| Path::new(path) == cwd, |canonical| canonical == cwd)
+        };
+        let repo = tab
+            .repo_dir
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .unwrap_or(&tab.dir);
+        if configured_checkout(&tab.dir) && configured_checkout(repo) {
+            return Ok(());
+        }
+        // The alias feed covers configured workspace roots. Wait for a root
+        // whose evidence is still in flight, but don't wait on arbitrary paths.
+        let is_pending_root = |path: &str| {
+            (path == workspace.dir || workspace.repos.iter().any(|root| root == path))
+                && current_keys.is_none_or(|keys| keys.canonical_path(path).is_none())
+        };
+        if is_pending_root(&tab.dir) || is_pending_root(repo) {
+            return Err(checkout_unavailable(keys));
+        }
+        Err(AcpRegistrationCheck::Conflict(
+            "Saved ACP checkout does not match the registration".into(),
+        ))
+    }
+}
+
+fn complete_acp_tab(tab: &WorkspaceTabConfig, recipient: &AgentDeliveryRecipient) -> bool {
+    recipient
+        .claude_session_id
+        .as_ref()
+        .is_some_and(|provider| {
+            !provider.is_empty() && tab.chat_session_id.as_ref() == Some(provider)
+        })
+        && tab
+            .extra
+            .get(crate::local_agent::CHAT_ID)
+            .and_then(|id| id.as_str())
+            == Some(recipient.agent_chat_id.as_str())
+}
+
+fn checkout_unavailable(
+    keys: Option<&gitterm_core::desktop_store::RepoKeys>,
+) -> AcpRegistrationCheck {
+    match keys {
+        Some(keys) => keys
+            .error()
+            .map_or(AcpRegistrationCheck::AwaitingCheckout, |error| {
+                AcpRegistrationCheck::CheckoutUnavailable(format!(
+                    "Agent ACP checkout evidence is unavailable: {error}"
+                ))
+            }),
+        None => {
+            AcpRegistrationCheck::Unavailable("Agent ACP checkout evidence is unavailable".into())
+        }
+    }
+}
+
+pub(crate) fn check_local_registration_checkout(
+    workspace: &WorkspaceConfig,
+    cwd: &Path,
+    keys: Option<&gitterm_core::desktop_store::RepoKeys>,
+) -> Result<(), String> {
+    if local_registration_checkout(workspace, cwd, keys, false)? {
+        Ok(())
+    } else {
+        Err("Agent chat checkout evidence is unavailable".into())
+    }
+}
+
+fn local_registration_checkout(
+    workspace: &WorkspaceConfig,
+    cwd: &Path,
+    keys: Option<&gitterm_core::desktop_store::RepoKeys>,
+    defer: bool,
+) -> Result<bool, String> {
+    if !cwd.is_absolute()
+        || cwd
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("Agent chat cwd is outside its registered workspace".into());
+    }
+    let roots =
+        std::iter::once(workspace.dir.as_str()).chain(workspace.repos.iter().map(String::as_str));
+    if roots.clone().any(|root| cwd.starts_with(root)) {
+        return Ok(true);
+    }
+    let canonical = match keys {
+        Some(keys) if defer => keys.contains_checkout(roots, cwd),
+        Some(keys) => Some(roots.into_iter().any(|root| {
+            keys.canonical_path(root)
+                .is_some_and(|canonical| cwd.starts_with(canonical))
+        })),
+        None if defer => None,
+        None => Some(false),
+    };
+    match canonical {
+        Some(false) => Err("Agent chat cwd is outside its registered workspace".into()),
+        confirmed => Ok(confirmed.is_some()),
+    }
+}
+
+pub(crate) enum AcpRegistrationCheck {
+    Saved(TabPosition),
+    Absent(usize),
+    Stale,
+    AwaitingCheckout,
+    CheckoutUnavailable(String),
+    Unavailable(String),
+    Conflict(String),
+}
+
+pub(crate) struct AcpAdoption {
+    pub(crate) checks: Vec<AcpRegistrationCheck>,
+    pub(crate) changed_tabs: Vec<(String, String)>,
+    pub(crate) document: Option<WorkspacesFile>,
+}
+
+fn check_acp_registrations(
+    index: &SavedAcpTabs<'_>,
+    registrations: &[AcpRegistration],
+    current: impl Fn(usize) -> bool,
+    checkout: impl Fn(usize, Option<usize>, &Path) -> Result<(), AcpRegistrationCheck>,
+) -> Vec<AcpRegistrationCheck> {
+    let positions: Vec<_> = registrations
+        .iter()
+        .enumerate()
+        .map(|(i, registration)| {
+            if current(i) {
+                index.registration_position(registration)
+            } else {
+                AcpRegistrationCheck::Stale
+            }
+        })
+        .collect();
+    let provider_key = |i: usize, (row, tab): TabPosition| {
+        registrations[i]
+            .recipient
+            .claude_session_id
+            .as_deref()
+            .zip(index.workspaces[row].tabs[tab].acp_agent())
+    };
+    let mut reported = HashMap::new();
+    for (i, check) in positions.iter().enumerate() {
+        if let AcpRegistrationCheck::Saved(position) = check {
+            add_tab_identity(&mut reported, provider_key(i, *position), Some(*position));
+        }
+    }
+    positions
+        .into_iter()
+        .enumerate()
+        .map(|(i, check)| match check {
+            AcpRegistrationCheck::Saved(position) => {
+                if provider_key(i, position)
+                    .is_some_and(|key| reported.get(&key) != Some(&Some(position)))
+                {
+                    return AcpRegistrationCheck::Conflict(acp_registration_conflict());
+                }
+                let (row, tab) = position;
+                match checkout(row, Some(tab), &registrations[i].recipient.cwd) {
+                    Ok(()) => AcpRegistrationCheck::Saved(position),
+                    Err(check) => check,
+                }
+            }
+            AcpRegistrationCheck::Absent(row) => {
+                match checkout(row, None, &registrations[i].recipient.cwd) {
+                    Ok(()) => AcpRegistrationCheck::Absent(row),
+                    Err(check) => check,
+                }
+            }
+            check => check,
+        })
+        .collect()
+}
+
+pub(crate) fn adopt_acp_batch(
+    store: &gitterm_core::desktop_store::DesktopStore,
+    batch: Vec<(AcpRegistration, std::sync::Weak<()>)>,
+    retry: bool,
+) -> gitterm_core::desktop_store::Receipt<AcpAdoption> {
+    let keys = store.repo_keys();
+    store.transact_workspaces_with(
+        move |file| {
+            let index = SavedAcpTabs::new(&file.workspaces);
+            let (registrations, fences): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let mut checks = check_acp_registrations(
+                &index,
+                &registrations,
+                |i| fences[i].strong_count() != 0,
+                |row, tab, cwd| {
+                    if let Some(tab) = tab {
+                        return index.check_checkout(row, tab, cwd, keys.as_deref());
+                    }
+                    match local_registration_checkout(
+                        &index.workspaces[row],
+                        cwd,
+                        keys.as_deref(),
+                        true,
+                    ) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(checkout_unavailable(keys.as_deref())),
+                        Err(reason) => Err(AcpRegistrationCheck::Conflict(reason)),
+                    }
+                },
+            );
+            let mut changed_tabs = Vec::new();
+            for ((registration, fence), check) in registrations.iter().zip(fences).zip(&mut checks)
+            {
+                if fence.strong_count() == 0 {
+                    *check = AcpRegistrationCheck::Stale;
+                    continue;
+                }
+                if let AcpRegistrationCheck::Saved((row, tab)) = check {
+                    let workspace = &mut file.workspaces[*row];
+                    let recipient = &registration.recipient;
+                    let changed = registration.binding.is_some()
+                        && adopt_acp_tab(&mut workspace.tabs[*tab], recipient);
+                    if changed && let Some(workspace_uid) = &workspace.workspace_uid {
+                        changed_tabs.push((workspace_uid.clone(), recipient.session_uid.clone()));
+                    }
+                }
+            }
+            Ok((checks, changed_tabs))
+        },
+        move |file, (checks, changed_tabs)| {
+            // The host may have committed on the first attempt before the
+            // presentation failed. Reconcile its document without a new write
+            // or another adoption event for an already adopted tab.
+            let reconcile = !changed_tabs.is_empty()
+                || retry
+                    && checks
+                        .iter()
+                        .any(|check| matches!(check, AcpRegistrationCheck::Saved(_)));
+            AcpAdoption {
+                checks,
+                document: reconcile.then(|| file.clone()),
+                changed_tabs,
+            }
+        },
+    )
+}
+
+fn adopt_acp_tab(
+    tab: &mut WorkspaceTabConfig,
+    recipient: &gitterm_core::tasks::AgentDeliveryRecipient,
+) -> bool {
+    let mut changed = false;
+    if tab
+        .extra
+        .get(crate::local_agent::CHAT_ID)
+        .and_then(|id| id.as_str())
+        != Some(&recipient.agent_chat_id)
+    {
+        tab.extra.insert(
+            crate::local_agent::CHAT_ID.into(),
+            recipient.agent_chat_id.clone().into(),
+        );
+        changed = true;
+    }
+    if recipient.claude_session_id.is_some() && tab.chat_session_id != recipient.claude_session_id {
+        tab.chat_session_id.clone_from(&recipient.claude_session_id);
+        changed = true;
+    }
+    changed
+}
+
 fn adopt(
     file: &mut WorkspacesFile,
     recipient: &gitterm_core::tasks::AgentDeliveryRecipient,
 ) -> Result<Option<usize>, String> {
+    if recipient.agent_chat_id.strip_prefix("acp-") == Some(recipient.session_uid.as_str()) {
+        return Ok(None); // ACP registrations use the ordered, proof-checked batch.
+    }
     let candidates: Vec<_> = file
         .workspaces
         .iter()
@@ -2792,7 +3389,6 @@ fn adopt(
         return Err("Agent session identity is already saved in another workspace".into());
     }
     let w = &mut file.workspaces[i];
-    let acp = recipient.agent_chat_id.strip_prefix("acp-") == Some(recipient.session_uid.as_str());
     let mut next = crate::chat::resume::tab(
         &recipient.cwd,
         recipient.session_uid.clone(),
@@ -2808,8 +3404,7 @@ fn adopt(
                 .get(crate::local_agent::CHAT_ID)
                 .and_then(|v| v.as_str())
                 == Some(&recipient.agent_chat_id)
-            || (!acp
-                && crate::local_agent::is_agent_tab(t)
+            || (crate::local_agent::is_agent_tab(t)
                 && recipient.claude_session_id.is_some()
                 && t.chat_session_id == recipient.claude_session_id)
     }) {
@@ -2821,10 +3416,6 @@ fn adopt(
         if recipient.claude_session_id.is_some() {
             old.chat_session_id = recipient.claude_session_id.clone();
         }
-    } else if acp {
-        // ACP saves its backend and provider settings before requesting an open.
-        // A registration alone does not carry the configuration to recreate it.
-        return Ok(None);
     } else {
         w.tabs.push(next);
     }
@@ -2837,6 +3428,85 @@ mod tests {
 
     use super::*;
     use gitterm_core::remote::client::{RemoteAgentClientError, rpc_failed};
+
+    fn acp_registration(
+        uid: &str,
+        binding: Option<CheckoutBinding>,
+        provider: Option<&str>,
+    ) -> AcpRegistration {
+        AcpRegistration {
+            binding: binding.map(|checkout_binding| AcpChatBinding {
+                origin_workspace_uid: "00000000-0000-4000-8000-000000000001".into(),
+                agent: "codex".into(),
+                checkout_binding: Some(checkout_binding),
+            }),
+            recipient: AgentDeliveryRecipient {
+                session_uid: uid.into(),
+                agent_chat_id: format!("acp-{uid}"),
+                workspace: "Alias".into(),
+                cwd: "/canonical/checkout".into(),
+                claude_session_id: provider.map(str::to_owned),
+            },
+        }
+    }
+
+    #[test]
+    fn acp_batch_distinguishes_absence_pending_checkout_and_identity_conflict() {
+        use AcpRegistrationCheck::*;
+        let workspaces: Vec<WorkspaceConfig> = serde_json::from_value(serde_json::json!([
+            {"name":"Alias", "abbrev":"A", "color":"blue", "dir":"/alias",
+             "workspace_uid":"00000000-0000-4000-8000-000000000001", "tabs":[
+                {"dir":"/alias", "tab_kind":"agent", "session_uid":"aliased",
+                 "catalog_tab_id":"00000000-0000-4000-8000-000000000002",
+                 "agent_config":{"backend":"acp","agent":"codex","model":"fixture"}},
+                {"dir":"/alias", "session_uid":"conflict"},
+                {"dir":"/alias", "tab_kind":"agent", "session_uid":"waiting-one",
+                 "catalog_tab_id":"00000000-0000-4000-8000-000000000003",
+                 "agent_config":{"backend":"acp","agent":"codex","model":"fixture"}},
+                {"dir":"/alias", "tab_kind":"agent", "session_uid":"waiting-two",
+                 "catalog_tab_id":"00000000-0000-4000-8000-000000000004",
+                 "agent_config":{"backend":"acp","agent":"codex","model":"fixture"}}
+            ]}
+        ]))
+        .unwrap();
+        let bound = |id| {
+            Some(CheckoutBinding::CatalogTabId(format!(
+                "00000000-0000-4000-8000-00000000000{id}"
+            )))
+        };
+        let registrations = [
+            acp_registration("aliased", bound(2), None),
+            acp_registration("no-tab", Some(CheckoutBinding::NoTab(true)), None),
+            acp_registration("conflict", None, None),
+            acp_registration("waiting-one", bound(3), Some("same-provider")),
+            acp_registration("waiting-two", bound(4), Some("same-provider")),
+        ];
+        let passes_before = ACP_TAB_INDEX_PASSES.with(|passes| passes.get());
+        let index = SavedAcpTabs::new(&workspaces);
+        let checks = check_acp_registrations(
+            &index,
+            &registrations,
+            |_| true,
+            |_, tab, _| tab.map_or(Ok(()), |_| Err(AwaitingCheckout)),
+        );
+        assert!(matches!(
+            checks.as_slice(),
+            [
+                AwaitingCheckout,
+                Absent(0),
+                Conflict(_),
+                Conflict(_),
+                Conflict(_)
+            ]
+        ));
+        assert_eq!(
+            ACP_TAB_INDEX_PASSES.with(|passes| passes.get()),
+            passes_before + 1
+        );
+        let checks =
+            check_acp_registrations(&index, &registrations[..1], |_| true, |_, _, _| Ok(()));
+        assert!(matches!(checks.as_slice(), [Saved((0, 0))]));
+    }
 
     fn remote() -> RemoteAgentConfig {
         serde_json::from_value(serde_json::json!({"id":"mini","name":"Mac Mini","endpoint":"http://127.0.0.1:1","auth":{"type":"token","token_ref":"fixture"}})).unwrap()
@@ -3533,49 +4203,64 @@ mod tests {
         assert_eq!(file.workspaces[0].tabs.len(), 2);
     }
     #[test]
-    fn acp_adoption_updates_its_saved_tab_without_creating_a_claude_tab() {
-        use gitterm_core::chat::types::{AcpAgent, AgentBackendConfig};
-
-        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({
-            "active_workspace": 0,
-            "workspaces": [{"name": "Garden", "abbrev": "A", "dir": "/host/work",
-                "color": "blue", "tabs": []}]
-        }))
+    fn acp_registration_requires_its_exact_pin_or_complete_legacy_evidence() {
+        use AcpRegistrationCheck::*;
+        let mut workspaces: Vec<WorkspaceConfig> = serde_json::from_value(serde_json::json!([
+            {"name":"Moved", "abbrev":"B", "color":"blue", "dir":"/canonical/checkout",
+             "workspace_uid":"00000000-0000-4000-8000-000000000009", "tabs":[
+                {"dir":"/canonical/checkout", "tab_kind":"agent", "session_uid":"moved",
+                 "catalog_tab_id":"00000000-0000-4000-8000-000000000002",
+                 "acp_owner_workspace_uid":"00000000-0000-4000-8000-000000000001",
+                 "agent_config":{"backend":"acp","agent":"codex","model":"fixture"}}
+            ]}
+        ]))
         .unwrap();
-        let session_uid = chat().session_uid;
-        let recipient = gitterm_core::tasks::AgentDeliveryRecipient {
-            agent_chat_id: format!("acp-{session_uid}"),
-            session_uid: session_uid.clone(),
-            workspace: "Garden".into(),
-            cwd: "/host/repo".into(),
-            claude_session_id: Some("acp-provider".into()),
-        };
-        assert_eq!(adopt(&mut file, &recipient).unwrap(), None);
-        assert!(file.workspaces[0].tabs.is_empty());
-
-        let mut tab = crate::chat::resume::tab(&recipient.cwd, session_uid, None);
-        let config = AgentBackendConfig::Acp {
-            agent: AcpAgent::OpenCode,
-            model: "fixture-model".into(),
-            mode: None,
-            effort: None,
-        };
-        tab.agent_config = Some(config);
-        file.workspaces[0].tabs.push(tab);
-
-        assert_eq!(adopt(&mut file, &recipient).unwrap(), Some(0));
-        assert_eq!(file.workspaces[0].tabs.len(), 1);
-        let tab = &file.workspaces[0].tabs[0];
+        let mut registration = acp_registration(
+            "moved",
+            Some(CheckoutBinding::CatalogTabId(
+                "00000000-0000-4000-8000-000000000003".into(),
+            )),
+            Some("provider"),
+        );
         assert!(matches!(
-            tab.agent_config.as_ref(),
-            Some(AgentBackendConfig::Acp {
-                agent: AcpAgent::OpenCode,
-                model,
-                mode: None,
-                effort: None,
-            }) if model == "fixture-model"
+            SavedAcpTabs::new(&workspaces).registration_position(&registration),
+            Conflict(_)
         ));
-        assert_eq!(tab.chat_session_id.as_deref(), Some("acp-provider"));
+        registration.binding = None;
+        assert!(matches!(
+            SavedAcpTabs::new(&workspaces).registration_position(&registration),
+            Unavailable(_)
+        ));
+
+        // A legacy event can recognize a complete moved tab but cannot fill in
+        // the missing proof on the incomplete replacement above.
+        let tab = &mut workspaces[0].tabs[0];
+        tab.extra
+            .insert(crate::local_agent::CHAT_ID.into(), "acp-moved".into());
+        tab.chat_session_id = Some("provider".into());
+        assert!(matches!(
+            SavedAcpTabs::new(&workspaces).registration_position(&registration),
+            Saved((0, 0))
+        ));
+        workspaces[0].tabs[0]
+            .extra
+            .remove(crate::chat::ACP_OWNER_WORKSPACE_UID);
+        assert!(matches!(
+            SavedAcpTabs::new(&workspaces).registration_position(&registration),
+            Saved((0, 0))
+        ));
+        // A malformed model on a bottom terminal still claims this provider.
+        workspaces[0].bottom_terminals.push(
+            serde_json::from_value(serde_json::json!({
+                "dir":"/canonical/checkout", "chat_session_id":"provider",
+                "agent_config":{"backend":"acp", "agent":"codex", "model":{"malformed":true}}
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(
+            SavedAcpTabs::new(&workspaces).registration_position(&registration),
+            Conflict(_)
+        ));
     }
 
     #[derive(Default)]

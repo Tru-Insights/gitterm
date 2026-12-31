@@ -7,6 +7,8 @@ use std::{
 };
 #[derive(Default)]
 pub struct EffectsState {
+    #[cfg(test)]
+    pub(super) adoption_resolution_hook: Option<Box<dyn Fn(bool) + Send + Sync>>,
     pub prs: Option<std::sync::Arc<crate::work::pr_watch::LivePrs>>,
     pub worktree_cleanups: HashSet<String>,
     /// Preview composition supplies the same scoped root as ServiceContext.

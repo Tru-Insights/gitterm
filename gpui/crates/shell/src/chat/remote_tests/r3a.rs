@@ -260,6 +260,7 @@ fn tru150_r3a_history_reopen_starts_and_registration_persists(cx: &mut TestAppCo
             host.agent_event(
                 link.generation,
                 local_agent::Event::Registered {
+                    acp_binding: None,
                     session_uid: uid.clone(),
                     agent_chat_id: "r3a-handle".into(),
                     claude_session_id: Some("r3a-history".into()),
@@ -348,6 +349,7 @@ fn tru150_r3a_ready_mounts_background_chats_without_opening_them(cx: &mut TestAp
                 host.agent_event(
                     link.generation,
                     local_agent::Event::Registered {
+                        acp_binding: None,
                         session_uid: uid.clone(),
                         agent_chat_id: format!("handle-{uid}"),
                         claude_session_id: id,
@@ -585,6 +587,7 @@ fn tru150_restored_agent_chats_accept_registered_replay_before_attaching(cx: &mu
                 host.agent_event(
                     link.generation,
                     local_agent::Event::Registered {
+                        acp_binding: None,
                         session_uid: uid.clone(),
                         agent_chat_id: format!("handle-{uid}"),
                         claude_session_id: Some(id),
@@ -790,6 +793,7 @@ fn tru150_adopted_tab_removes_only_on_requested_close(cx: &mut TestAppContext) {
     let (f, shell, link, cx) = fixture(cx, true, true, true, 0);
     let uid = "10000000-0000-4000-8000-000000000001";
     let registered = || local_agent::Event::Registered {
+        acp_binding: None,
         session_uid: uid.into(),
         agent_chat_id: "adopted-handle".into(),
         claude_session_id: Some("adopted-conversation".into()),

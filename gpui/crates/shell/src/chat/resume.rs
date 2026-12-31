@@ -1,10 +1,12 @@
 //! Local Claude resume metadata and confirmed identity writes.
 use super::*;
+use crate::workspace_config::LiveWorkspaceSaved;
 #[cfg(test)]
 use gitterm_core::chat::history::load_claude_session_with_delegations;
 use gitterm_core::{
     chat::types::{AgentBackend, AgentBackendConfig},
     preview::service::ServiceContext,
+    remote::catalog::CATALOG_TAB_ID,
     workspace_config::{WorkspaceConfig, WorkspaceTabConfig},
 };
 use std::path::Path;
@@ -28,6 +30,65 @@ pub(super) struct LiveTab {
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
     pub(super) legacy_session: Option<String>,
+    pub(super) acp_reservation: Option<Arc<std::sync::OnceLock<AcpReservation>>>,
+}
+
+pub(super) struct AcpReservation {
+    pub(super) id: String,
+    origin: Option<String>,
+    checkout: PathBuf,
+}
+
+impl AcpReservation {
+    fn check_origin(&self, tab: &WorkspaceTabConfig) -> Result<()> {
+        anyhow::ensure!(
+            tab.extra
+                .get(super::acp::OWNER_WORKSPACE_UID)
+                .map(serde_json::Value::as_str)
+                == self.origin.as_deref().map(Some),
+            "Saved ACP tab origin changed while saving"
+        );
+        Ok(())
+    }
+
+    fn check_tab(&self, tab: &WorkspaceTabConfig) -> Result<()> {
+        self.check_origin(tab)?;
+        let [dir, repo] = acp_tab_checkout_paths(tab);
+        for path in std::iter::once(dir).chain((repo != dir).then_some(repo)) {
+            anyhow::ensure!(
+                canonical_acp_checkout(path)? == self.checkout,
+                "Saved ACP tab checkout changed while saving"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn canonical_acp_checkout(path: &str) -> Result<PathBuf> {
+    let path = Path::new(path);
+    anyhow::ensure!(
+        path.is_absolute(),
+        "Saved ACP tab checkout must be absolute"
+    );
+    let checkout = path
+        .canonicalize()
+        .with_context(|| format!("Resolve ACP checkout {}", path.display()))?;
+    anyhow::ensure!(
+        checkout.is_dir(),
+        "ACP checkout {} is not a directory",
+        checkout.display()
+    );
+    Ok(checkout)
+}
+
+pub(crate) fn acp_tab_checkout_paths(tab: &WorkspaceTabConfig) -> [&str; 2] {
+    [
+        &tab.dir,
+        tab.repo_dir
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .unwrap_or(&tab.dir),
+    ]
 }
 impl LiveTab {
     pub fn new(
@@ -41,6 +102,7 @@ impl LiveTab {
             workspace_uid: workspace.workspace_uid.clone(),
             workspace_dir: workspace.dir.clone(),
             tab,
+            acp_reservation: None,
             location: workspace.location.clone(),
             legacy_session: workspace
                 .remote_session
@@ -55,6 +117,92 @@ impl LiveTab {
         store: &gitterm_core::desktop_store::DesktopStore,
     ) -> gitterm_core::desktop_store::Receipt<()> {
         self.submit_with(store, true, |_, _| ())
+    }
+
+    pub(super) fn submit_acp_open(
+        &self,
+        store: &gitterm_core::desktop_store::DesktopStore,
+    ) -> gitterm_core::desktop_store::Receipt<Result<AcpReservation, String>> {
+        let live = self.clone();
+        let receipt_binding = self.clone();
+        let root = store.root().to_path_buf();
+        store.transact_workspaces_with(
+            move |file| {
+                live.validate_store_root(&root)
+                    .map_err(|error| format!("{error:#}"))?;
+                live.update_document_for_claim(file, true, true, false)
+                    .map_err(|error| format!("{error:#}"))?;
+                let tab = live.reserved_acp_tab(file)?;
+                let checkout = canonical_acp_checkout(acp_tab_checkout_paths(&live.tab)[1])
+                    .map_err(|error| format!("{error:#}"))?;
+                let origin = tab
+                    .extra
+                    .get(super::acp::OWNER_WORKSPACE_UID)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or("Saved ACP tab origin is invalid")
+                    })
+                    .transpose()?;
+                let reservation = AcpReservation {
+                    id: catalog_tab_id(tab)
+                        .ok_or("The reserved ACP tab has no catalog ID")?
+                        .into(),
+                    origin,
+                    checkout,
+                };
+                reservation
+                    .check_tab(tab)
+                    .map_err(|error| format!("{error:#}"))?;
+                Ok(reservation)
+            },
+            move |file, expected| {
+                let saved = receipt_binding.reserved_acp_tab(file)?;
+                if catalog_tab_id(saved) != Some(expected.id.as_str()) {
+                    return Err("The ACP tab reservation changed while saving".into());
+                }
+                expected
+                    .check_tab(saved)
+                    .map_err(|error| format!("{error:#}"))?;
+                Ok(expected)
+            },
+        )
+    }
+
+    fn reserved_acp_tab<'a>(
+        &self,
+        file: &'a gitterm_core::workspace_config::WorkspacesFile,
+    ) -> Result<&'a WorkspaceTabConfig, String> {
+        let uid = self
+            .tab
+            .session_uid
+            .as_deref()
+            .ok_or("Missing ACP caller UID")?;
+        let (row, tab) = crate::remote_workspaces::saved_acp_tab(
+            &file.workspaces,
+            uid,
+            &format!("acp-{uid}"),
+            self.tab.chat_session_id.as_deref(),
+        )?
+        .ok_or("The reserved ACP tab is unavailable")?;
+        let tab = &file.workspaces[row].tabs[tab];
+        if !catalog_tab_id(tab).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) {
+            return Err("The reserved ACP tab has no valid catalog ID".into());
+        }
+        Ok(tab)
+    }
+
+    fn validate_store_root(&self, root: &Path) -> Result<()> {
+        anyhow::ensure!(
+            !self.services.is_preview(),
+            "Cannot persist Live chat in Preview"
+        );
+        anyhow::ensure!(
+            std::fs::canonicalize(self.services.state_root())? == root,
+            "Live chat persistence owner belongs to another state root"
+        );
+        Ok(())
     }
 
     pub(super) fn submit_durable_open(
@@ -86,20 +234,25 @@ impl LiveTab {
         + Send
         + 'static,
     ) -> gitterm_core::desktop_store::Receipt<T> {
+        self.submit_with_claim(store, record_chat_owner, false, acknowledge)
+    }
+
+    fn submit_with_claim<T: Send + 'static>(
+        &self,
+        store: &gitterm_core::desktop_store::DesktopStore,
+        record_chat_owner: bool,
+        claim_workspace: bool,
+        acknowledge: impl FnOnce(&gitterm_core::workspace_config::WorkspacesFile, usize) -> T
+        + Send
+        + 'static,
+    ) -> gitterm_core::desktop_store::Receipt<T> {
         let live = self.clone();
         let root = store.root().to_path_buf();
         store.transact_workspaces_with(
             move |file| {
                 (|| -> Result<usize> {
-                    anyhow::ensure!(
-                        !live.services.is_preview(),
-                        "Cannot persist Live chat in Preview"
-                    );
-                    anyhow::ensure!(
-                        std::fs::canonicalize(live.services.state_root())? == root,
-                        "Live chat persistence owner belongs to another state root"
-                    );
-                    live.update_document(file, record_chat_owner)
+                    live.validate_store_root(&root)?;
+                    live.update_document_for_claim(file, record_chat_owner, false, claim_workspace)
                 })()
                 .map_err(|error| format!("{error:#}"))
             },
@@ -110,10 +263,22 @@ impl LiveTab {
     pub fn persist(&self, store: &gitterm_core::desktop_store::DesktopStore) -> Result<()> {
         self.submit(store).wait().map_err(anyhow::Error::msg)
     }
+    #[cfg(test)]
     fn update_document(
         &self,
         file: &mut gitterm_core::workspace_config::WorkspacesFile,
         record_chat_owner: bool,
+        reserve_acp: bool,
+    ) -> Result<usize> {
+        self.update_document_for_claim(file, record_chat_owner, reserve_acp, false)
+    }
+
+    fn update_document_for_claim(
+        &self,
+        file: &mut gitterm_core::workspace_config::WorkspacesFile,
+        record_chat_owner: bool,
+        reserve_acp: bool,
+        claim_workspace: bool,
     ) -> Result<usize> {
         let uid = self.tab.session_uid.as_deref();
         let same_location = |workspace: &WorkspaceConfig| {
@@ -136,7 +301,149 @@ impl LiveTab {
                     .filter(|tab| uid.is_some() && tab.session_uid.as_deref() == uid)
                     .map(move |_| index)
             });
-        let index = if let Some(index) = bound.next() {
+        let acp = matches!(
+            self.tab
+                .agent_config
+                .as_ref()
+                .map(AgentBackendConfig::backend),
+            Some(AgentBackend::Acp(_))
+        );
+        let reservation = self
+            .acp_reservation
+            .as_ref()
+            .and_then(|reservation| reservation.get());
+        let mut acp_tab_index = None;
+        let index = if acp {
+            let incoming_backend = self
+                .tab
+                .agent_config
+                .as_ref()
+                .map(AgentBackendConfig::backend);
+            let provider = self.tab.chat_session_id.as_deref();
+            let saved_id = reservation
+                .map(|reservation| reservation.id.as_str())
+                .or_else(|| catalog_tab_id(&self.tab));
+            if !reserve_acp && (provider.is_some() || self.acp_reservation.is_some()) {
+                anyhow::ensure!(
+                    saved_id.is_some() && (self.acp_reservation.is_none() || reservation.is_some()),
+                    "ACP tab reservation is not confirmed"
+                );
+            }
+            let conflicts_with_handle = |extra: &serde_json::Map<String, serde_json::Value>| {
+                extra
+                    .get(crate::local_agent::CHAT_ID)
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| id.strip_prefix("acp-").is_some_and(|id| Some(id) == uid))
+            };
+            anyhow::ensure!(
+                !file
+                    .workspaces
+                    .iter()
+                    .flat_map(|row| &row.bottom_terminals)
+                    .any(|tab| {
+                        let value = |key| tab.extra.get(key).and_then(|value| value.as_str());
+                        (uid.is_some() && value("session_uid") == uid)
+                            || (saved_id.is_some() && value(CATALOG_TAB_ID) == saved_id)
+                            || conflicts_with_handle(&tab.extra)
+                            || (provider.is_some()
+                                && value("chat_session_id") == provider
+                                && crate::remote_workspaces::bottom_acp_agent(&tab.extra)
+                                    .map(AgentBackend::Acp)
+                                    == incoming_backend)
+                    }),
+                "Saved ACP tab identity conflicts with a bottom terminal"
+            );
+            let mut matches = file.workspaces.iter().enumerate().flat_map(|(index, row)| {
+                row.tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(tab_index, tab)| {
+                        let same_session = uid.is_some() && tab.session_uid.as_deref() == uid;
+                        let same_id = saved_id.is_some() && catalog_tab_id(tab) == saved_id;
+                        let same_provider = provider.is_some()
+                            && tab.chat_session_id.as_deref() == provider
+                            && tab.agent_config.as_ref().map(AgentBackendConfig::backend)
+                                == incoming_backend;
+                        (same_session
+                            || same_id
+                            || same_provider
+                            || conflicts_with_handle(&tab.extra))
+                        .then_some((index, row, tab_index, tab))
+                    })
+            });
+            match matches.next() {
+                Some((index, row, tab_index, tab)) => {
+                    let legacy_open = reserve_acp
+                        && tab.session_uid.is_none()
+                        && provider.is_some()
+                        && tab.chat_session_id.as_deref() == provider
+                        && tab.extra.get(crate::local_agent::CHAT_ID).is_none_or(|id| {
+                            id.as_str().and_then(|id| id.strip_prefix("acp-")) == uid
+                        })
+                        && self.workspace_uid.is_some()
+                        && row.workspace_uid == self.workspace_uid
+                        && same_location(row);
+                    anyhow::ensure!(
+                        matches.next().is_none()
+                            && (tab.session_uid.as_deref() == uid || legacy_open)
+                            && saved_id.is_none_or(|id| catalog_tab_id(tab) == Some(id))
+                            && tab.tab_kind.as_deref() == Some("agent")
+                            && tab.agent_config.as_ref().map(AgentBackendConfig::backend)
+                                == self
+                                    .tab
+                                    .agent_config
+                                    .as_ref()
+                                    .map(AgentBackendConfig::backend)
+                            && !matches!((&tab.chat_session_id, &self.tab.chat_session_id), (Some(a), Some(b)) if a != b)
+                            && tab.extra.get(crate::local_agent::CHAT_ID).is_none_or(|id| {
+                                id.as_str().and_then(|id| id.strip_prefix("acp-")) == uid
+                            })
+                            && row.workspace_uid.as_ref().is_some_and(|id| {
+                                file.workspaces
+                                    .iter()
+                                    .filter(|row| row.workspace_uid.as_ref() == Some(id))
+                                    .count()
+                                    == 1
+                            })
+                            && row.remote_session.is_none()
+                            && crate::workspace_config::workspace_remote_id(row).is_none(),
+                        "Saved ACP tab identity changed while saving"
+                    );
+                    if !reserve_acp && let Some(reservation) = reservation {
+                        if provider.is_some() && tab.chat_session_id.as_deref() == provider {
+                            // Already confirmed. Its checkout paths are not rewritten here,
+                            // so settings still save after the folder is deleted.
+                            reservation.check_origin(tab)?;
+                        } else {
+                            reservation.check_tab(tab)?;
+                        }
+                    }
+                    acp_tab_index = Some(tab_index);
+                    index
+                }
+                None => {
+                    anyhow::ensure!(
+                        reserve_acp && saved_id.is_none(),
+                        "Saved ACP tab disappeared while saving"
+                    );
+                    let workspace_uid = self
+                        .workspace_uid
+                        .as_ref()
+                        .context("ACP workspace has no saved UID")?;
+                    let mut rows = file
+                        .workspaces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.workspace_uid.as_ref() == Some(workspace_uid));
+                    let (index, row) = rows.next().context("Live chat workspace disappeared")?;
+                    anyhow::ensure!(
+                        rows.next().is_none() && same_location(row),
+                        "ACP workspace identity changed while saving"
+                    );
+                    index
+                }
+            }
+        } else if let Some(index) = bound.next() {
             anyhow::ensure!(bound.next().is_none(), "Workspace identity is ambiguous");
             index
         } else {
@@ -198,19 +505,24 @@ impl LiveTab {
             .context("Live chat has no caller identity")?;
         // An unsent chat may bind its checkout before a provider identity exists.
         let id = self.tab.chat_session_id.as_deref();
-        anyhow::ensure!(
-            !tabs.iter().any(|tab| id.is_some()
-                && tab.chat_session_id.as_deref() == id
-                && tab.session_uid.is_some()
-                && tab.session_uid.as_deref() != Some(uid)),
-            "Confirmed Claude session already belongs to another tab"
-        );
-        if let Some(tab) = tabs.iter_mut().find(|tab| {
-            tab.session_uid.as_deref() == Some(uid)
-                || (id.is_some()
+        let matched_tab = if acp {
+            acp_tab_index.map(|index| &mut tabs[index])
+        } else {
+            anyhow::ensure!(
+                !tabs.iter().any(|tab| id.is_some()
                     && tab.chat_session_id.as_deref() == id
-                    && tab.session_uid.is_none())
-        }) {
+                    && tab.session_uid.is_some()
+                    && tab.session_uid.as_deref() != Some(uid)),
+                "Confirmed Claude session already belongs to another tab"
+            );
+            tabs.iter_mut().find(|tab| {
+                tab.session_uid.as_deref() == Some(uid)
+                    || (id.is_some()
+                        && tab.chat_session_id.as_deref() == id
+                        && tab.session_uid.is_none())
+            })
+        };
+        if let Some(tab) = matched_tab {
             // Iced also drops nested agent_config unknowns by re-serializing its typed config.
             // Preserve other fields a newer desktop may have written.
             let mut value = serde_json::to_value(&*tab)?;
@@ -219,26 +531,63 @@ impl LiveTab {
                 .as_object()
                 .context("Invalid live tab")?
             {
+                if acp
+                    && !reserve_acp
+                    && (matches!(key.as_str(), "dir" | "repo_dir")
+                        || (reservation.is_some() && key == super::acp::OWNER_WORKSPACE_UID))
+                    || acp
+                        && matches!(
+                            key.as_str(),
+                            super::acp::OWNER_WORKSPACE_UID
+                                | CATALOG_TAB_ID
+                                | crate::local_agent::CHAT_ID
+                        )
+                        && object.contains_key(key)
+                {
+                    continue;
+                }
                 object.insert(key.clone(), value.clone());
             }
             *tab = serde_json::from_value(value)?;
-        } else if !tabs
-            .iter()
-            .any(|tab| id.is_some() && tab.chat_session_id.as_deref() == id)
+            if reserve_acp && catalog_tab_id(tab).is_none() {
+                tab.extra.insert(
+                    CATALOG_TAB_ID.into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                );
+            }
+        } else if acp
+            || !tabs
+                .iter()
+                .any(|tab| id.is_some() && tab.chat_session_id.as_deref() == id)
         {
-            tabs.push(self.tab.clone());
+            let mut tab = self.tab.clone();
+            if reserve_acp {
+                tab.extra.insert(
+                    CATALOG_TAB_ID.into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                );
+            }
+            tabs.push(tab);
         } else {
             anyhow::bail!("Confirmed Claude session already belongs to another tab");
         }
         if let Some(id) = owner_to_record
             && !owned
-            && !workspace.chats.is_empty()
+            && (!workspace.chats.is_empty()
+                || (claim_workspace && workspace.workspace_uid == self.workspace_uid))
             && !workspace.chats.iter().any(|chat| chat == id)
         {
             workspace.chats.push(id.into());
         }
         Ok(index)
     }
+}
+
+fn catalog_tab_id(tab: &WorkspaceTabConfig) -> Option<&str> {
+    tab.extra
+        .get(CATALOG_TAB_ID)?
+        .as_str()
+        .filter(|id| !id.is_empty())
 }
 
 pub(super) fn default_config() -> AgentBackendConfig {
@@ -271,8 +620,13 @@ impl ChatPane {
         next: &WorkspaceConfig,
     ) {
         if let Some(live) = &mut self.live_tab
-            && live.workspace_name == previous.name
-            && live.workspace_dir == previous.dir
+            && (live
+                .workspace_uid
+                .as_ref()
+                .is_some_and(|uid| previous.workspace_uid.as_ref() == Some(uid))
+                || live.workspace_uid.is_none()
+                    && live.workspace_name == previous.name
+                    && live.workspace_dir == previous.dir)
         {
             live.workspace_name = next.name.clone();
             live.workspace_uid = next.workspace_uid.clone();
@@ -332,6 +686,9 @@ impl ChatPane {
             .0
             .clone();
         self.persisted_id = tab.tab.chat_session_id.clone();
+        if matches!(self.controller.config.backend(), AgentBackend::Acp(_)) {
+            return self.persist_acp_tab(tab, &store, cx);
+        }
         let (reply, saved) = std::sync::mpsc::channel();
         self.shutdown
             .sender
@@ -374,6 +731,66 @@ impl ChatPane {
                     pane.view
                         .update(cx, |view, cx| view.set_status_error(error, cx))
                 });
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn persist_acp_tab(
+        &mut self,
+        tab: LiveTab,
+        store: &gitterm_core::desktop_store::DesktopStore,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let owner = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .map(|source| source.owner.clone());
+        let workspace = self
+            .tab_context
+            .map(|(workspace, _)| workspace)
+            .or_else(|| {
+                self.deferred_live
+                    .as_ref()
+                    .and_then(|launch| launch.workspace)
+            });
+        let claimed = owner
+            .as_ref()
+            .and_then(|owner| owner.upgrade())
+            .is_some_and(|owner| {
+                workspace.is_some_and(|workspace| {
+                    owner
+                        .read(cx)
+                        .iced_catalog()
+                        .is_some_and(|catalog| catalog.claims.contains(&workspace))
+                })
+            });
+        let receipt =
+            tab.submit_with_claim(store, true, claimed, LiveWorkspaceSaved::from_document);
+        let (reply, saved) = tokio::sync::oneshot::channel();
+        self.shutdown
+            .sender
+            .send(ShutdownCommand::PersistAcp(receipt, reply))
+            .map_err(|_| anyhow::anyhow!("Live chat persistence queue stopped"))?;
+        cx.spawn(async move |pane, cx| {
+            let result = saved
+                .await
+                .unwrap_or_else(|_| Err("Live chat persistence queue stopped".into()));
+            match result {
+                Ok(saved) => {
+                    if let Some(owner) = owner {
+                        let _ = owner.update(cx, |owner, cx| {
+                            owner.publish_workspace(saved, false, cx);
+                        });
+                    }
+                }
+                Err(error) => {
+                    let _ = pane.update(cx, |pane, cx| {
+                        pane.persisted_id = None;
+                        pane.view
+                            .update(cx, |view, cx| view.set_status_error(error, cx));
+                    });
+                }
             }
         })
         .detach();
@@ -453,10 +870,20 @@ impl ChatPane {
         if !acp {
             pane.bind_remote(remote, cx);
         }
+        let legacy_acp_uid = acp
+            .then(|| {
+                tab.extra
+                    .get(crate::local_agent::CHAT_ID)?
+                    .as_str()?
+                    .strip_prefix("acp-")
+                    .filter(|uid| gitterm_core::session::valid_task_host_uid(uid))
+            })
+            .flatten();
         pane.controller.target.session_uid = tab
             .session_uid
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .as_deref()
+            .or(legacy_acp_uid)
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
         pane.controller.target.task_id = tab.task_id.clone();
         pane.controller.target.task_session_id = tab.task_session_id.clone();
         pane.saved.uid = pane.controller.target.session_uid.clone();

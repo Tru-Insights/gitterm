@@ -18,6 +18,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STDERR_TAIL_LINES: usize = 20;
 // session/load replay can arrive after its response; wait for quiet as Iced did.
 const HISTORY_QUIET: Duration = Duration::from_millis(400);
+const STEERING_METHOD: &str = "_session/steering";
+// Allow a racing steer reply to arrive without letting it hold a finished turn indefinitely.
+const STEERING_REPLY_GRACE: Duration = Duration::from_secs(10);
 /// A request GitTerm sent and is waiting on.
 #[derive(Debug)]
 enum Call {
@@ -29,6 +32,22 @@ enum Call {
     /// A change the human asked for.
     Change(Setting, Option<String>),
     Prompt,
+    Steer,
+}
+
+enum Steering {
+    InFlight {
+        request_id: u64,
+        prompt: UserPrompt,
+        turn_end: Option<DeferredTurnEnd>,
+    },
+    Fallback(UserPrompt),
+}
+
+struct DeferredTurnEnd {
+    status: TurnStatus,
+    usage: Value,
+    deadline: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,10 +159,13 @@ struct Session {
     load_session: bool,
     http_mcp: bool,
     images: bool,
+    supports_steering: bool,
+    steering: Option<Steering>,
     queue: PromptQueue,
     in_turn: bool,
-    /// The id of the prompt the running turn answers.
-    turn_message: Option<String>,
+    turn_number: u64,
+    /// The prompts accepted by the running turn, in order.
+    turn_messages: Vec<String>,
     interrupted: bool,
     permissions: HashMap<String, PendingPermission>,
     next_request: u64,
@@ -164,11 +186,8 @@ impl Session {
 
     async fn write(&mut self, frame: Value) -> Result<(), String> {
         if let Some(wire) = self.wire.as_mut() {
-            if let Err(e) = writeln!(
-                wire.stdin,
-                "{}",
-                self.secrets.redact(&redact_frame(&frame).to_string())
-            ) {
+            let logged = redact_frame(&frame);
+            if let Err(e) = writeln!(wire.stdin, "{}", self.secrets.redact(&logged.to_string())) {
                 self.secrets.log(&format!("wire log write failed: {e}"));
             }
         }
@@ -360,19 +379,31 @@ impl Session {
     }
 
     async fn pump_queue(&mut self) -> Result<(), String> {
-        if self.phase != Phase::Ready || self.in_turn {
+        if self.phase != Phase::Ready
+            || self.stdin.is_none()
+            || matches!(self.steering, Some(Steering::InFlight { .. }))
+        {
             return Ok(());
         }
-        let Some(prompt) = self.queue.pop_next() else {
+        if self.in_turn {
+            if self.supports_steering && !self.interrupted && self.steering.is_none() {
+                if let Some(prompt) = self.queue.pop_steerable(self.turn_number) {
+                    return self.send_steer(prompt).await;
+                }
+            }
             return Ok(());
+        }
+        let next = match self.steering.take() {
+            Some(Steering::Fallback(prompt)) => Some(prompt),
+            _ => self.queue.pop_next(),
         };
-        self.send_prompt(prompt).await
+        match next {
+            Some(prompt) => self.send_prompt(prompt).await,
+            None => Ok(()),
+        }
     }
 
-    async fn send_prompt(&mut self, prompt: UserPrompt) -> Result<(), String> {
-        let session_id = self.session_id.clone().unwrap_or_default();
-        self.snapshots.bind(&session_id).await;
-        self.snapshots.begin().await;
+    fn warn_about_omitted_images(&self, prompt: &UserPrompt) {
         if !prompt.images.is_empty() && !self.images {
             self.error(format!(
                 "{} takes no images; this message went without its {} image(s).",
@@ -380,22 +411,87 @@ impl Session {
                 prompt.images.len()
             ));
         }
+    }
+
+    fn start_message(&mut self, id: Option<String>) {
+        if let Some(id) = id {
+            self.emit(HarnessEvent::MessageLifecycle {
+                id: id.clone(),
+                state: MessageState::Started,
+            });
+            self.turn_messages.push(id);
+        }
+    }
+
+    async fn send_steer(&mut self, prompt: UserPrompt) -> Result<(), String> {
+        let params = json!({
+            "sessionId": self.session_id,
+            "prompt": prompt_blocks(&prompt, self.images),
+            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+        });
+        let result = self.call(STEERING_METHOD, params, Call::Steer).await;
+        self.steering = Some(Steering::InFlight {
+            request_id: self.next_id,
+            prompt,
+            turn_end: None,
+        });
+        if let Err(error) = result {
+            // A partial write leaves the transport unusable. The exit event
+            // returns this and other waiting prompts to the client as unsent.
+            self.stdin = None;
+            return Err(format!("{STEERING_METHOD}: {error}"));
+        }
+        Ok(())
+    }
+
+    fn steering_deadline(&self) -> Option<Instant> {
+        match &self.steering {
+            Some(Steering::InFlight { turn_end, .. }) => turn_end.as_ref().map(|end| end.deadline),
+            _ => None,
+        }
+    }
+
+    async fn settle_unanswered_steer(&mut self) -> Result<(), String> {
+        let Some(Steering::InFlight {
+            request_id,
+            prompt,
+            turn_end: Some(end),
+        }) = self.steering.take()
+        else {
+            unreachable!("settling a steer requires a deferred turn end");
+        };
+        self.calls.remove(&request_id);
+        self.end_turn(end.status, end.usage).await;
+        if let Some(id) = prompt.id {
+            // Clear the queued marker and keep the message visible for the user.
+            self.emit(HarnessEvent::MessageLifecycle {
+                id,
+                state: MessageState::Completed,
+            });
+        }
+        self.error(
+            "The agent did not confirm this message. Check its answer and send it again if needed."
+                .into(),
+        );
+        self.pump_queue().await
+    }
+
+    async fn send_prompt(&mut self, prompt: UserPrompt) -> Result<(), String> {
+        let session_id = self.session_id.clone().unwrap_or_default();
+        self.snapshots.bind(&session_id).await;
+        self.snapshots.begin().await;
+        self.warn_about_omitted_images(&prompt);
+        let blocks = prompt_blocks(&prompt, self.images);
         self.secrets.log(&format!(
             "prompt ({} chars, {} images, id {:?})",
             prompt.text.len(),
             prompt.images.len(),
             prompt.id
         ));
-        let blocks = prompt_blocks(&prompt, self.images);
         self.in_turn = true;
+        self.turn_number += 1;
         self.interrupted = false;
-        self.turn_message = prompt.id.clone();
-        if let Some(id) = &prompt.id {
-            self.emit(HarnessEvent::MessageLifecycle {
-                id: id.clone(),
-                state: MessageState::Started,
-            });
-        }
+        self.start_message(prompt.id);
         self.emit(HarnessEvent::TurnStarted {
             session_id: Some(session_id.clone()),
             model: self.settings.current(Setting::Model),
@@ -440,8 +536,8 @@ impl Session {
             cost_usd: self.mapper.cost_usd,
             rate_limit: None,
         });
-        if let Some(id) = self.turn_message.take() {
-            self.emit(HarnessEvent::MessageLifecycle {
+        for id in self.turn_messages.drain(..) {
+            self.events.emit(HarnessEvent::MessageLifecycle {
                 id,
                 state: MessageState::Completed,
             });
@@ -504,6 +600,7 @@ impl Session {
                     return Ok(());
                 }
                 self.images = caps["promptCapabilities"]["image"] == true;
+                self.supports_steering = result["_meta"]["steering"]["supported"] == true;
                 self.secrets.log(&format!(
                     "initialized {} {} (protocol {}, loadSession {}, http MCP {}, images {})",
                     result["agentInfo"]["name"].as_str().unwrap_or("?"),
@@ -641,7 +738,48 @@ impl Session {
                 }
                 let (status, usage) =
                     prompt_reply(msg, self.interrupted, |error| self.rpc_error_text(error));
+                if let Some(Steering::InFlight { turn_end, .. }) = &mut self.steering {
+                    // Keep the queue and turn open until we know which
+                    // turn accepted the in-flight message.
+                    *turn_end = Some(DeferredTurnEnd {
+                        status,
+                        usage,
+                        deadline: Instant::now() + STEERING_REPLY_GRACE,
+                    });
+                    return Ok(());
+                }
                 self.end_turn(status, usage).await;
+                self.pump_queue().await
+            }
+            Call::Steer => {
+                let Some(Steering::InFlight {
+                    prompt, turn_end, ..
+                }) = self.steering.take()
+                else {
+                    return Err(format!("{STEERING_METHOD}: no steer in flight"));
+                };
+                if error.is_none() && result["outcome"] == "injected" {
+                    // The host already journaled UserMessageEcho on admission,
+                    // just as it does for prompts that start their own turn.
+                    self.warn_about_omitted_images(&prompt);
+                    self.start_message(prompt.id);
+                } else {
+                    let reason = match (error, result["outcome"].as_str()) {
+                        (Some(error), _) => {
+                            format!("RPC error (code {:?})", error["code"].as_i64())
+                        }
+                        (None, Some("promptRequired")) => "promptRequired".into(),
+                        (None, Some("failed")) => "failed".into(),
+                        _ => "unexpected outcome".into(),
+                    };
+                    self.secrets.log(&format!(
+                        "{STEERING_METHOD}: {reason}; keeping prompt queued"
+                    ));
+                    self.steering = Some(Steering::Fallback(prompt));
+                }
+                if let Some(end) = turn_end {
+                    self.end_turn(end.status, end.usage).await;
+                }
                 self.pump_queue().await
             }
         }
@@ -846,8 +984,15 @@ impl Session {
                         self.config.agent.label()
                     ));
                 }
-                let idle = self.phase == Phase::Ready && !self.in_turn;
-                let (now, events) = self.queue.submit(prompt, idle);
+                let ready = self.phase == Phase::Ready;
+                let idle = ready && !self.in_turn && self.steering.is_none();
+                let steer_turn = (self.supports_steering
+                    && ready
+                    && self.in_turn
+                    && !self.interrupted
+                    && !prompt.text.trim_start().starts_with('/'))
+                .then_some(self.turn_number);
+                let (now, events) = self.queue.submit(prompt, idle, steer_turn);
                 for ev in events {
                     self.emit(ev);
                 }
@@ -856,7 +1001,7 @@ impl Session {
                     None => {
                         self.secrets
                             .log(&format!("queued a prompt ({} waiting)", self.queue.len()));
-                        Ok(())
+                        self.pump_queue().await
                     }
                 }
             }
@@ -864,7 +1009,7 @@ impl Session {
                 let ev = self.queue.withdraw(&id);
                 self.secrets.log(&format!("withdraw {id}: {ev:?}"));
                 self.emit(ev);
-                Ok(())
+                self.pump_queue().await
             }
             HarnessCommand::Answer {
                 request_id,
@@ -890,6 +1035,9 @@ impl Session {
                 }
             }
             HarnessCommand::Interrupt => {
+                if self.steering_deadline().is_some() {
+                    return self.settle_unanswered_steer().await;
+                }
                 if !self.in_turn {
                     self.secrets
                         .log("interrupt with no turn running; nothing to cancel");
@@ -988,6 +1136,7 @@ impl Session {
                 kill_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_GRACE);
             }
             let history_deadline = self.history_deadline;
+            let steering_deadline = self.steering_deadline();
             tokio::select! {
                 line = lines.next_line() => {
                     let line = match line {
@@ -1033,6 +1182,15 @@ impl Session {
                         self.error(e);
                     }
                 }
+                _ = async {
+                    if let Some(deadline) = steering_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if steering_deadline.is_some() && kill_deadline.is_none() => {
+                    if let Err(e) = self.settle_unanswered_steer().await {
+                        self.error(e);
+                    }
+                }
                 _ = tokio::time::sleep_until(kill_deadline.unwrap_or_else(tokio::time::Instant::now)),
                     if kill_deadline.is_some() => {
                     break;
@@ -1056,6 +1214,7 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         snapshots,
         strict_resume,
         history_only,
+        check_spawn,
         register_process,
         confirm_identity,
     } = launch;
@@ -1106,6 +1265,11 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
             .map(|(k, _)| k)
             .collect::<Vec<_>>()
     ));
+    if let Some(check) = check_spawn {
+        if let Err(error) = check() {
+            return fail(error);
+        }
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1198,9 +1362,12 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         load_session: false,
         http_mcp: false,
         images: false,
+        supports_steering: false,
+        steering: None,
         queue: PromptQueue::default(),
         in_turn: false,
-        turn_message: None,
+        turn_number: 0,
+        turn_messages: Vec::new(),
         interrupted: false,
         permissions: HashMap::new(),
         next_request: 0,
@@ -1254,7 +1421,13 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
             format!("{label} exited unexpectedly (code {code:?}):\n{tail}")
         }));
     }
-    if session.in_turn {
+    if let Some(Steering::InFlight {
+        turn_end: Some(end),
+        ..
+    }) = session.steering.take()
+    {
+        session.end_turn(end.status, end.usage).await;
+    } else if session.in_turn {
         session
             .end_turn(
                 TurnStatus::Failed(format!("{label} exited mid-turn")),

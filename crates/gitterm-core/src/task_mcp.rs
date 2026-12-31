@@ -61,7 +61,9 @@ pub use crate::task_commands::mcp_protocol::{
 const TASK_MCP_BASE_PORT: u16 = 35_030;
 #[cfg(feature = "agent-host")]
 const TASK_MCP_PORTS_PER_INSTANCE: u16 = 10;
-pub use crate::task_commands::runtime::{CommandReply as TaskControlReply, COMMAND_TIMEOUT};
+pub use crate::task_commands::runtime::{
+    CommandReply as TaskControlReply, TaskCallerAdmission, COMMAND_TIMEOUT,
+};
 pub type TaskControlSender = crate::task_commands::runtime::CommandSender<TaskControlOperation>;
 pub type TaskControlReceiver = crate::task_commands::runtime::CommandReceiver<TaskControlOperation>;
 pub type TaskControlEnvelope = crate::task_commands::runtime::CommandEnvelope<TaskControlOperation>;
@@ -472,6 +474,55 @@ pub struct TaskMcpConnection {
     endpoint: String,
     token: String,
     cancellation: CancellationToken,
+    #[cfg(feature = "agent-host")]
+    proxy_admissions: TaskProxyAdmissions,
+}
+
+#[cfg(feature = "agent-host")]
+pub const TASK_PROXY_ADMISSION_HEADER: &str = "x-gitterm-v6-task-admission";
+
+/// The request's proof stays in process. The loopback hop carries only a
+/// single-use reference, consumed by the MCP listener and discarded on drop.
+#[cfg(feature = "agent-host")]
+#[derive(Clone, Default)]
+pub struct TaskProxyAdmissions(
+    Arc<std::sync::Mutex<std::collections::HashMap<Uuid, TaskCallerAdmission>>>,
+);
+
+#[cfg(feature = "agent-host")]
+pub struct TaskProxyTicket {
+    admissions: TaskProxyAdmissions,
+    id: Uuid,
+}
+
+#[cfg(feature = "agent-host")]
+impl TaskProxyAdmissions {
+    pub fn issue(&self, admission: TaskCallerAdmission) -> TaskProxyTicket {
+        let id = Uuid::new_v4();
+        self.0.lock().unwrap().insert(id, admission);
+        TaskProxyTicket {
+            admissions: self.clone(),
+            id,
+        }
+    }
+
+    fn take(&self, id: &Uuid) -> Option<TaskCallerAdmission> {
+        self.0.lock().unwrap().remove(id)
+    }
+}
+
+#[cfg(feature = "agent-host")]
+impl TaskProxyTicket {
+    pub fn header_value(&self) -> String {
+        self.id.to_string()
+    }
+}
+
+#[cfg(feature = "agent-host")]
+impl Drop for TaskProxyTicket {
+    fn drop(&mut self) {
+        self.admissions.take(&self.id);
+    }
 }
 
 impl TaskMcpConnection {
@@ -503,7 +554,14 @@ impl TaskMcpConnection {
             endpoint,
             token,
             cancellation: CancellationToken::new(),
+            #[cfg(feature = "agent-host")]
+            proxy_admissions: TaskProxyAdmissions::default(),
         })
+    }
+
+    #[cfg(feature = "agent-host")]
+    pub fn proxy_admissions(&self) -> TaskProxyAdmissions {
+        self.proxy_admissions.clone()
     }
 
     pub fn endpoint(&self) -> &str {
@@ -585,6 +643,7 @@ pub struct TaskMcpServer {
     commands: TaskControlSender,
     html_preview: HtmlPreviewRunner,
     server_version: &'static str,
+    proxy_admissions: TaskProxyAdmissions,
 }
 
 /// Reserve the loopback listener and token. `server_version` is the host
@@ -668,11 +727,13 @@ pub fn prepare_reserved(
     let address = listener.address();
     let endpoint = format!("http://{address}/mcp");
     let cancellation = CancellationToken::new();
+    let proxy_admissions = TaskProxyAdmissions::default();
     Ok((
         TaskMcpConnection {
             endpoint,
             token: token.clone(),
             cancellation: cancellation.clone(),
+            proxy_admissions: proxy_admissions.clone(),
         },
         TaskMcpServer {
             listener,
@@ -681,6 +742,7 @@ pub fn prepare_reserved(
             commands,
             html_preview,
             server_version,
+            proxy_admissions,
         },
     ))
 }
@@ -739,7 +801,10 @@ impl TaskMcpServer {
                     .with_json_response(true)
                     .with_cancellation_token(self.cancellation.child_token()),
             );
-        let auth = Arc::new(BearerAuth { token: self.token });
+        let auth = Arc::new(BearerAuth {
+            token: self.token,
+            proxy_admissions: self.proxy_admissions,
+        });
         let app = Router::new()
             .nest_service("/mcp", mcp_service)
             .route("/notify", axum::routing::post(notify_session_event))
@@ -756,12 +821,13 @@ impl TaskMcpServer {
 #[cfg(feature = "agent-host")]
 struct BearerAuth {
     token: String,
+    proxy_admissions: TaskProxyAdmissions,
 }
 
 #[cfg(feature = "agent-host")]
 async fn authenticate(
     State(auth): State<Arc<BearerAuth>>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let authorized = request
@@ -770,11 +836,23 @@ async fn authenticate(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .is_some_and(|token| token.as_bytes() == auth.token.as_bytes());
-    if authorized {
-        next.run(request).await
-    } else {
-        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    if !authorized {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    if let Some(ticket) = request.headers_mut().remove(TASK_PROXY_ADMISSION_HEADER) {
+        let admission = ticket
+            .to_str()
+            .ok()
+            .and_then(|ticket| Uuid::parse_str(ticket).ok())
+            .and_then(|id| auth.proxy_admissions.take(&id));
+        let Some(admission) = admission.filter(|admitted| {
+            caller_from_query(request.uri().query()).as_deref() == Some(&admitted.session_uid)
+        }) else {
+            return (StatusCode::UNAUTHORIZED, "invalid task caller admission").into_response();
+        };
+        request.extensions_mut().insert(admission);
+    }
+    next.run(request).await
 }
 
 #[derive(Clone)]
@@ -869,12 +947,13 @@ impl TaskMcpTools {
         operation: TaskControlOperation,
         parts: &Parts,
     ) -> Result<Value, String> {
-        dispatch_operation(
-            &self.commands,
-            operation,
-            caller_from_query(parts.uri.query()),
-        )
-        .await
+        self.commands
+            .dispatch_with_admission(
+                operation,
+                caller_from_query(parts.uri.query()),
+                parts.extensions.get::<TaskCallerAdmission>().cloned(),
+            )
+            .await
     }
 
     /// Like `dispatch`, for tools that act on behalf of the calling tab:
@@ -896,10 +975,10 @@ impl TaskMcpTools {
         parts: &Parts,
         missing: impl FnOnce() -> String,
     ) -> CallToolResult {
-        let Some(caller) = caller_from_query(parts.uri.query()) else {
+        if caller_from_query(parts.uri.query()).is_none() {
             return tool_error(missing());
-        };
-        task_result(dispatch_operation(&self.commands, operation, Some(caller)).await)
+        }
+        task_result(self.dispatch(operation, parts).await)
     }
 }
 

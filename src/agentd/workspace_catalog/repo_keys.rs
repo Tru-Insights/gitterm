@@ -228,9 +228,11 @@ impl Aliases {
             .chain(
                 workspaces
                     .iter()
-                    .filter(|row| row.active && !row.is_legacy_remote() && local(&row.location))
+                    .filter(|row| !row.is_legacy_remote() && local(&row.location))
                     .flat_map(|row| {
-                        std::iter::once(row.home_dir()).chain(row.repos.iter().map(String::as_str))
+                        [row.dir.as_str(), row.home_dir()]
+                            .into_iter()
+                            .chain(row.repos.iter().map(String::as_str))
                     }),
             )
             .collect();
@@ -384,6 +386,42 @@ impl Aliases {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn repo_keys_include_the_distinct_dir_and_home_of_a_parked_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let alias = root.join("alias");
+        let home = root.join("home");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&home).unwrap();
+        symlink(&checkout, &alias).unwrap();
+        let document = serde_json::json!({"active_workspace":0, "workspaces":[{
+            "workspace_uid":"00000000-0000-4000-8000-000000000001",
+            "name":"Parked", "abbrev":"P", "color":"blue", "active":false,
+            "parked":{"note":"waiting", "parked_at":"2026-12-01T00:00:00Z"},
+            "dir":alias, "home":home, "repos":[home], "tabs":[]
+        }]})
+        .as_object()
+        .unwrap()
+        .clone();
+        super::super::initialize(&root, super::super::tests::activation(&root), document).unwrap();
+        let writer = super::super::CatalogWriter::start(root.clone())
+            .await
+            .unwrap();
+        let snapshot = writer.snapshot().unwrap();
+        let (mut watch, _) = Watch::new().unwrap();
+        let rows = Aliases::default().set(&snapshot, &mut watch).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row.configured_path == alias.to_str().unwrap()
+                && row.canonical_path.as_deref() == Some(checkout.as_os_str().as_bytes())));
+        assert!(rows
+            .iter()
+            .any(|row| row.configured_path == home.to_str().unwrap()));
+    }
 
     #[test]
     fn repo_keys_follow_symlink_components_and_a_missing_target() {

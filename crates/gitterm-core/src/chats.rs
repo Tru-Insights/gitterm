@@ -382,18 +382,17 @@ pub enum ChatMachine {
     },
 }
 
-/// Whether the Chats panel offers "Resume as Chat" for an entry: a Claude
-/// conversation whose recorded directory still exists and that no tab owns
-/// yet (an owned one shows "Go to Session"), on this Mac or on a remote
-/// whose agent runs native Claude chats. Codex and pi chats, chats on
-/// older or unreachable agents and dead-cwd chats keep only their
-/// existing action.
+/// Only local workspaces can launch ACP chats. Remote agents advertise
+/// native Claude support separately.
 pub fn can_resume_as_chat(entry: &ChatIndexEntry, machine: ChatMachine, is_live: bool) -> bool {
-    let machine_ok = match machine {
-        ChatMachine::Local => true,
-        ChatMachine::Remote { claude_chat } => claude_chat,
-    };
-    entry.backend == ChatBackend::Claude && machine_ok && !is_live && !entry.dead_cwd
+    !is_live
+        && !entry.dead_cwd
+        && match machine {
+            ChatMachine::Local => matches!(entry.backend, ChatBackend::Claude | ChatBackend::Codex),
+            ChatMachine::Remote { claude_chat } => {
+                claude_chat && entry.backend == ChatBackend::Claude
+            }
+        }
 }
 
 pub const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "default";

@@ -1627,6 +1627,10 @@ impl Chat {
         !exited && self.process.has_started()
     }
 
+    pub fn runtime_generation(&self) -> Option<&str> {
+        self.runtime_generation.as_deref()
+    }
+
     pub fn info(&self) -> Option<ChatInfo> {
         let state = self.lock();
         if state.exited {

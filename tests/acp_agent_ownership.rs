@@ -20,6 +20,9 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::{tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream};
 use tonic::{client::Grpc, codec::ProstCodec, transport::Channel, Request, Streaming};
 
+#[path = "acp_agent_ownership/steering.rs"]
+mod steering;
+
 const WORKSPACE: &str = "10000000-0000-4000-8000-000000000001";
 const SESSION: &str = "10000000-0000-4000-8000-000000000002";
 const PROVIDER_ID: &str = "fixture-acp-session";
@@ -736,12 +739,21 @@ async fn phone_chat_list(fixture: &Fixture) -> Value {
 
 #[tokio::test]
 async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
-    let fixture = Fixture::new("agy");
+    phone_drives_acp("antigravity", "agy").await;
+}
+
+#[tokio::test]
+async fn phone_lists_and_drives_a_detached_codex_chat() {
+    phone_drives_acp("codex", "codex-acp").await;
+}
+
+async fn phone_drives_acp(agent: &str, program: &str) {
+    let fixture = Fixture::new(program);
     let mut host = fixture.launch();
     let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
     // Legacy phone import briefly holds the desktop lifetime lock before serving.
     phone_chat_list(&fixture).await;
-    let start = fixture.start("antigravity", SESSION, Some(PROVIDER_ID));
+    let start = fixture.start(agent, SESSION, Some(PROVIDER_ID));
     let (desktop_commands, mut desktop) = open(channel, &fixture.token, start.to_string()).await;
     let chat_id = next(&mut desktop).await.opened.unwrap().chat_id;
     wait_for_event(&mut desktop, |event| {

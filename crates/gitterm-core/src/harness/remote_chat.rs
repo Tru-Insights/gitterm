@@ -27,6 +27,8 @@ pub const ACP_CHAT_CAPABILITY: &str = "acp_chat";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteAcpChatStart {
     pub workspace_uid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_tab_id: Option<String>,
     pub session_uid: String,
     pub cwd: String,
     pub resume: Option<String>,
@@ -205,21 +207,26 @@ pub fn spawn_local(
 /// A host-owned ACP session uses the same sequenced client as Claude.
 pub fn spawn_acp(
     backend: RemoteAgentBackend,
-    start: RemoteAcpChatStart,
-    persist: impl FnOnce() -> Result<(), String> + Send + 'static,
+    mut start: RemoteAcpChatStart,
+    persist: impl FnOnce() -> Result<String, String> + Send + 'static,
     visible: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(Session, mpsc::UnboundedReceiver<HarnessEvent>), String> {
-    let start_json = serde_json::to_string(&start).map_err(|error| error.to_string())?;
     Ok(spawn_chat_link(
         "acp-agent-session",
         move |commands, events| async move {
-            if let Err(error) = persist() {
-                let _ = events.send(HarnessEvent::Error(format!(
-                    "Save ACP tab identity: {error}"
-                )));
-                let _ = events.send(HarnessEvent::ProcessExited { code: None });
-                return;
-            }
+            let start_json = match persist().and_then(|id| {
+                start.catalog_tab_id = Some(id);
+                serde_json::to_string(&start).map_err(|error| error.to_string())
+            }) {
+                Ok(json) => json,
+                Err(error) => {
+                    let _ = events.send(HarnessEvent::Error(format!(
+                        "Save ACP tab identity: {error}"
+                    )));
+                    let _ = events.send(HarnessEvent::ProcessExited { code: None });
+                    return;
+                }
+            };
             if commands.is_closed() && commands.is_empty() {
                 return;
             }
@@ -993,14 +1000,17 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                 };
             self.open_requests.clear();
         }
+        let history_gap = restarted || info.gap;
         if first {
             return true;
         }
-        self.disconnected = false;
+        if !std::mem::take(&mut self.disconnected) && !history_gap {
+            return !self.events.is_closed();
+        }
         self.events
             .send(HarnessEvent::RemoteReconnected {
                 machine: self.machine.clone(),
-                history_gap: restarted || info.gap,
+                history_gap,
             })
             .is_ok()
     }

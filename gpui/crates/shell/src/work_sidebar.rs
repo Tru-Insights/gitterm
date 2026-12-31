@@ -4427,15 +4427,23 @@ impl crate::Shell {
                             == Some(&chats::ChatRef::local(id))
                     })
                 {
-                    moving.push((workspace.workspace.id, session.id, saved.clone()));
+                    let acp = saved
+                        .tabs
+                        .iter()
+                        .find(|tab| {
+                            tab.acp_agent().is_some() && tab.chat_session_id.as_deref() == Some(id)
+                        })
+                        .cloned();
+                    moving.push((workspace.workspace.id, session.id, saved.clone(), acp));
                     break;
                 }
             }
         }
         self.owner.update(cx, |o, _| o.begin_workspace_save());
-        let root = store.0.root().to_path_buf();
+        let owner = self.owner.downgrade();
         let folder_query = made.then(|| crate::content::client::FolderQuery::for_app(cx));
         let chat = shown.clone();
+        let recovery_store = store.0.clone();
         let save = cx.background_executor().spawn(async move {
             let (edit, claim) = match edit {
                 ChatWorkspaceSave::Make { root, name, parent } => {
@@ -4483,44 +4491,134 @@ impl crate::Shell {
             saved
         });
         cx.spawn_in(window, async move |shell, cx| {
-            let result = save.await;
+            let acp_move = moving.iter().any(|(_, _, _, acp)| acp.is_some());
+            let (result, recovered) = match save.await {
+                Ok((order, (file, target))) => {
+                    let result = crate::owner::WorkspaceOwner::reconcile_chat_move(
+                        &owner,
+                        &recovery_store,
+                        (order, file),
+                        cx,
+                    )
+                    .await
+                    .map(|()| target);
+                    (result, false)
+                }
+                Err(error) if acp_move => {
+                    let receipt = recovery_store.committed_workspaces();
+                    let recovery = cx
+                        .background_executor()
+                        .spawn(async move { receipt.wait_ordered() })
+                        .await;
+                    let recovery = match recovery {
+                        Ok(ack) => {
+                            crate::owner::WorkspaceOwner::reconcile_chat_move(
+                                &owner,
+                                &recovery_store,
+                                ack,
+                                cx,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match recovery {
+                        Ok(()) => (Err(error), true),
+                        Err(recovery_error) => (
+                            Err(format!(
+                                "{error}. Could not reconcile the saved move: {recovery_error}"
+                            )),
+                            false,
+                        ),
+                    }
+                }
+                Err(error) => (Err(error), false),
+            };
             _ = shell.update_in(cx, |shell, window, cx| {
                 shell.owner.update(cx, |o, cx| o.finish_workspace_save(cx));
-                let (order, (file, target)) = match result {
-                    Ok(saved) => saved,
+                let requested = match result {
+                    Ok(target) => shell.owner.update(cx, |owner, cx| {
+                        owner.claim_chat_workspace(&target, made, cx)
+                    }),
                     Err(error) => {
                         shell.repo_error(error, cx);
-                        return;
+                        if !recovered {
+                            return;
+                        }
+                        None
                     }
                 };
-                let destination = shell.owner.update(cx, |owner, cx| {
-                    if !owner.apply_desktop_ack(&root, (order, file), cx) {
-                        return None;
+                let committed = requested.is_some();
+                let mut moved = None;
+                let mut destination = requested;
+                for (from, session, previous, acp) in moving {
+                    let current = if let Some(acp) = acp {
+                        let Some(uid) = acp.session_uid.as_deref() else {
+                            continue;
+                        };
+                        let host = format!("acp-{uid}");
+                        let resolved = cx.try_global::<IcedWorkSource>().and_then(|source| {
+                            let (row, _) = crate::remote_workspaces::saved_acp_tab(
+                                &source.workspaces,
+                                uid,
+                                &host,
+                                acp.chat_session_id.as_deref(),
+                            )
+                            .ok()??;
+                            Some(source.workspaces[row].clone())
+                        });
+                        resolved.and_then(|row| {
+                            let target = shell.owner.update(cx, |owner, cx| {
+                                owner.claim_chat_workspace(&row, false, cx)
+                            })?;
+                            Some((target, row))
+                        })
+                    } else {
+                        requested.and_then(|target| {
+                            Some((target, shell.owner.read(cx).iced_workspace(target)?.clone()))
+                        })
+                    };
+                    let Some((target, row)) = current else {
+                        continue;
+                    };
+                    if from != target {
+                        if let Err(error) = shell.mount_workspace(target, window, cx) {
+                            if let Some(pane) = shell
+                                .workspaces
+                                .iter()
+                                .find(|w| w.workspace.id == from)
+                                .and_then(|w| w.panes.get(&crate::session_pane_id(session)))
+                                && let crate::pane::PaneContent::PreviewChat(chat) =
+                                    &pane.read(cx).content
+                            {
+                                chat.clone().update(cx, |chat, _| {
+                                    chat.rebind_live_workspace(&previous, &row)
+                                });
+                            }
+                            shell.repo_error(format!("Open workspace: {error:#}"), cx);
+                            continue;
+                        }
+                        if !shell.move_chat_session(
+                            (from, session, &previous),
+                            target,
+                            &row,
+                            window,
+                            cx,
+                        ) {
+                            continue;
+                        }
+                    } else if !committed {
+                        continue;
                     }
-                    owner.claim_chat_workspace(&target, made, cx)
-                });
+                    destination = Some(target);
+                    moved = Some(session);
+                }
                 let Some(destination) = destination else {
                     return;
                 };
                 if let Err(error) = shell.mount_workspace(destination, window, cx) {
                     shell.repo_error(format!("Open workspace: {error:#}"), cx);
                     return;
-                }
-                let mut moved = None;
-                for (from, session, previous) in moving {
-                    if from == destination {
-                        moved = Some(session);
-                        continue;
-                    }
-                    if shell.move_chat_session(
-                        (from, session, &previous),
-                        destination,
-                        &target,
-                        window,
-                        cx,
-                    ) {
-                        moved = Some(session);
-                    }
                 }
                 if made || moved.is_some() {
                     shell.select_workspace_id(destination, window, cx);

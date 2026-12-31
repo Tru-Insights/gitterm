@@ -1257,7 +1257,7 @@ pub fn trust_main_repository(dir: &std::path::Path) -> Result<std::path::PathBuf
 }
 
 #[cfg(feature = "agent-host")]
-fn verify_worktree_registration(
+pub(crate) fn verify_worktree_registration(
     checkout: &std::path::Path,
     main_git_dir: &std::path::Path,
     worktree_git_dir: &std::path::Path,

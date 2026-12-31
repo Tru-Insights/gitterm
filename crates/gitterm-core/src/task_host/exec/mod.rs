@@ -159,18 +159,55 @@ pub trait CallerFacts: Send + Sync {
     /// Catalog facts for an open calling chat. Unknown, closed, app-not-Ready
     /// or remote-unsupported is an error carrying the reason.
     fn caller(&self, session_uid: &str) -> Result<Caller, String>;
+    /// Explicit ingress can validate filesystem grants off the runtime thread.
+    fn authorize_caller<'a>(&'a self, session_uid: &'a str) -> ExecFuture<'a, Caller> {
+        Box::pin(async move { self.caller(session_uid) })
+    }
+    /// Bind a task MCP request to its exact ACP runtime and catalog workspace.
+    fn authorize_task_caller<'a>(
+        &'a self,
+        session_uid: &'a str,
+    ) -> ExecFuture<'a, (Caller, Option<crate::task_mcp::TaskCallerAdmission>)> {
+        Box::pin(async move {
+            self.authorize_caller(session_uid)
+                .await
+                .map(|caller| (caller, None))
+        })
+    }
+    /// ACP transport negotiation can precede provider identity confirmation.
+    fn authorize_transport<'a>(&'a self, _session_uid: &'a str) -> ExecFuture<'a, ()> {
+        Box::pin(async { Err("no pending transport registration".into()) })
+    }
+    /// Batch live identity lookup for tools that join chat and task sessions.
+    fn open_chat_callers(&self) -> Vec<Caller> {
+        self.chat_sessions()
+            .into_iter()
+            .filter_map(|session| self.caller(&session.target.session_uid).ok())
+            .collect()
+    }
+    /// The live caller whose identity must survive an asynchronous task check.
+    fn task_caller_guard(&self, _caller: Option<&str>) -> Result<Option<Caller>, String> {
+        Ok(None)
+    }
     /// Catalog identity of the workspace granting the task's repository.
+    /// Called on a blocking thread because grants may contain symlinks.
     fn task_workspace_uid(
         &self,
         _caller: Option<&str>,
         _name: &str,
         _repository: &Path,
-    ) -> Option<String> {
-        None
+    ) -> Result<Option<String>, String> {
+        Ok(None)
     }
     /// `session::State` of every open non-worker chat (agent chats and
     /// app-reported pane chats). Worker sessions come from `WorkersState`.
     fn chat_sessions(&self) -> Vec<session::State>;
+    fn task_chat_sessions(&self, task: &str) -> Vec<session::State> {
+        self.chat_sessions()
+            .into_iter()
+            .filter(|state| state.target.task_id.as_deref() == Some(task))
+            .collect()
+    }
     /// The owning agent supplies its immutable workspace document after activation.
     fn workspace_document(
         &self,

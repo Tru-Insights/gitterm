@@ -236,6 +236,8 @@ fn archive_stopped_safety_checks_each_busy_source() {
         preset_idx: None,
         origin: gitterm_core::task_commands::TaskLaunchOrigin::User,
         user_model_choice: false,
+        worker_model_choice: false,
+        caller_guard: None,
     }];
     let (eligible, busy) = select_stopped_tasks(&store, &workspaces, &workers, &queue, |_| true);
     assert_eq!(busy, 8);

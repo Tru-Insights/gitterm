@@ -154,7 +154,7 @@ pub trait RemoteClient: Send + Sync {
         &self,
         _remote: &RemoteAgentConfig,
         _start: gitterm_core::harness::remote_chat::RemoteAcpChatStart,
-        _persist: gitterm_core::desktop_store::Receipt<()>,
+        _persist: Box<dyn FnOnce() -> Result<String, String> + Send>,
         _visible: tokio::sync::watch::Receiver<bool>,
     ) -> Result<
         (
@@ -504,7 +504,7 @@ impl RemoteClient for AgentClient {
         &self,
         remote: &RemoteAgentConfig,
         start: gitterm_core::harness::remote_chat::RemoteAcpChatStart,
-        persist: gitterm_core::desktop_store::Receipt<()>,
+        persist: Box<dyn FnOnce() -> Result<String, String> + Send>,
         visible: tokio::sync::watch::Receiver<bool>,
     ) -> Result<
         (
@@ -516,7 +516,7 @@ impl RemoteClient for AgentClient {
         gitterm_core::harness::remote_chat::spawn_acp(
             self.backend(remote)?,
             start,
-            move || persist.wait(),
+            persist,
             visible,
         )
     }

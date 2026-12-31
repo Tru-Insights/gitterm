@@ -424,6 +424,7 @@ impl TaskHost {
             operation,
             caller,
             reply,
+            ..
         } = envelope;
         if self.read_only {
             reply.send(Err(TASKS_READ_ONLY_NOTICE.into()));

@@ -76,9 +76,9 @@ fn native_chat_acp_queue_withdraw_golden() {
         images: Vec::new(),
         id: Some(id.into()),
     };
-    let first = queue.submit(prompt("first"), true);
-    let second = queue.submit(prompt("second"), false);
-    let third = queue.submit(prompt("third"), false);
+    let first = queue.submit(prompt("first"), true, None);
+    let second = queue.submit(prompt("second"), false, None);
+    let third = queue.submit(prompt("third"), false, None);
     let cancelled = queue.withdraw("third");
     let refused = queue.withdraw("first");
     let next = queue.pop_next();

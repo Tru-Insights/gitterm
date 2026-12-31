@@ -81,7 +81,8 @@ fn check_owner(trace: &Path, owner: u32) -> Result<Vec<String>, String> {
 #[tokio::test]
 async fn phone_and_worker_launch_only_under_serve() {
     let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
+    // Saved tasks hold real paths; macOS temp folders are reached through a link.
+    let root = &fixture.path().canonicalize().unwrap();
     let home = root.join("home");
     let desktop = root.join("desktop");
     let agent = root.join("agent");
@@ -1166,7 +1167,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     } else {
         tempfile::tempdir().unwrap()
     };
-    let root = scratch.path();
+    let root = &scratch.path().canonicalize().unwrap();
     let desktop = root.join("desktop");
     let home = root.join("home");
     let agent = root.join("agent");

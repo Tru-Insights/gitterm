@@ -79,6 +79,7 @@ fn stage4_proto_additive() {
             ],
             "AttachRequest" => &[(7, "placement"), (8, "folder_events")],
             "TaskHostEvent" => &[(10, "task_host_error_changed"), (11, "browser_revision")],
+            "ChatRegistered" => &[(7, "acp_binding")],
             "ReplayDone" => &[(2, "link_generation")],
             "ClaudeChatServerMessage" => &[(5, "followed_checkout")],
             "HostActionRequest" => &[

@@ -60,6 +60,7 @@ pub struct AdoptWorktreeRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptedWorktreeResolution {
     pub repository: ResolvedRepository,
+    pub path: PathBuf,
     pub base: GitBase,
     pub branch: String,
 }

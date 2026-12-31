@@ -42,7 +42,7 @@ pub(crate) fn host_attention(
     }
 }
 
-pub(super) const OWNER_WORKSPACE_UID: &str = "acp_owner_workspace_uid";
+pub(crate) const OWNER_WORKSPACE_UID: &str = "acp_owner_workspace_uid";
 
 impl ChatPane {
     pub(crate) fn backend_label(&self) -> String {
@@ -254,13 +254,10 @@ impl ChatPane {
         );
         let binding = acp_binding(cx)?;
         let start = RemoteAcpChatStart {
+            catalog_tab_id: None,
             workspace_uid: tab
-                .tab
-                .extra
-                .get(OWNER_WORKSPACE_UID)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| tab.workspace_uid.clone())
+                .workspace_uid
+                .clone()
                 .context("ACP workspace has no saved UID")?,
             session_uid: self.controller.target.session_uid.clone(),
             cwd: self
@@ -283,24 +280,42 @@ impl ChatPane {
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .context("Live workspace persistence owner is unavailable")?
             .0;
-        tab.tab.extra.insert(
-            OWNER_WORKSPACE_UID.into(),
-            start.workspace_uid.clone().into(),
-        );
+        if start.resume.is_none()
+            && !tab.tab.extra.contains_key(crate::local_agent::CHAT_ID)
+            && !tab
+                .tab
+                .extra
+                .contains_key(gitterm_core::remote::catalog::CATALOG_TAB_ID)
+        {
+            tab.tab
+                .extra
+                .entry(OWNER_WORKSPACE_UID)
+                .or_insert_with(|| start.workspace_uid.clone().into());
+        }
         let mut reserved = tab.clone();
         reserved.tab.agent_config = Some(start.config.clone());
         reserved.tab.repo_dir = Some(start.cwd.clone());
         reserved.tab.session_uid = Some(start.session_uid.clone());
-        let persisted = reserved.submit(store);
+        let persisted = reserved.submit_acp_open(store);
+        let reservation = Arc::new(std::sync::OnceLock::new());
+        let confirm_reservation = reservation.clone();
         let (session, mut events) = binding
             .client
             .acp_chat_runtime(
                 &binding.agent,
                 start,
-                persisted,
+                Box::new(move || {
+                    let reservation = persisted.wait()??;
+                    let id = reservation.id.clone();
+                    confirm_reservation
+                        .set(reservation)
+                        .map_err(|_| "ACP reservation already confirmed".to_owned())?;
+                    Ok(id)
+                }),
                 self.acp_visible.subscribe(),
             )
             .map_err(anyhow::Error::msg)?;
+        tab.acp_reservation = Some(reservation);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         cx.background_executor()
             .spawn(async move {

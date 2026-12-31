@@ -35,6 +35,41 @@ fn attach_rescue_fixture(
 }
 
 #[gpui::test]
+fn find_sidebar_resumes_indexed_codex_as_native_chat(cx: &mut TestAppContext) {
+    if child("find_sidebar_resumes_indexed_codex_as_native_chat") { return; }
+    use crate::find_sidebar::ResumeMode;
+    use gitterm_core::chats::{ChatBackend, ChatRef};
+    let _app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let project = git.repo.join("project");
+    std::fs::create_dir(&project).unwrap();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    sidebar_review_catalog(&fixture, |file| {
+        file["workspaces"].as_array_mut().unwrap().push(json!({
+            "name":"Project", "abbrev":"PR", "dir":project, "color":"green",
+            "chats":["another-chat"], "tabs":[]
+        }));
+    });
+    let host = sidebar_review_start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    shell.update_in(vcx, |shell, window, cx| {
+        let id = "placeholder-codex";
+        let mut entry = sidebar_entry(id, &project, ChatBackend::Codex);
+        entry.repo_root = Some(git.repo.clone());
+        shell.resume_indexed_chat(&ChatRef::local(id), Some(entry), ResumeMode::Chat, None, window, cx).unwrap();
+        let active = shell.active(cx);
+        assert_eq!(active.workspace.name, "Project");
+        assert_eq!(shell.owner.read(cx).iced_workspace(active.workspace.id).unwrap().chats, ["another-chat"]);
+        let pane = active.panes[&crate::session_pane_id(active.active_session.unwrap())].read(cx);
+        let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else { panic!("native chat expected") };
+        assert_eq!(chat.read(cx).backend_label(), "Codex");
+        assert!(chat.read(cx).matches_chat(id));
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppContext) {
     if child("find_sidebar_live_resume_session_chat_and_rescue_match_iced") { return; }
     use crate::find_sidebar::{FindOutcome, ResumeMode};
