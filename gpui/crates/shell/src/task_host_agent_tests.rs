@@ -330,6 +330,25 @@ fn tru150_registration_adds_provider_id_and_rejects_identity_replacement(cx: &mu
             .read_with(cx, |owner, _| owner.test_agent_conversation(&runs.caller)),
         Some("provider".into())
     );
+    // `/clear` gives the same chat a new conversation; it keeps its tools.
+    if let Event::Registered {
+        claude_session_id, ..
+    } = &mut registration
+    {
+        *claude_session_id = Some("after-clear".into());
+    }
+    peer.event(registration.clone(), &runs.owner, cx);
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        Command::Ack { .. }
+    ));
+    runs.owner.read_with(cx, |owner, cx| {
+        assert_eq!(
+            owner.test_agent_conversation(&runs.caller),
+            Some("after-clear".into())
+        );
+        owner.test_caller_admission(&runs.caller, None, cx).unwrap();
+    });
     if let Event::Registered { agent_chat_id, .. } = &mut registration {
         *agent_chat_id = "replacement".into();
     }

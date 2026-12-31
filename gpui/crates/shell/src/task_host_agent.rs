@@ -312,7 +312,8 @@ impl TaskHostOwner {
                     r.agent_chat_id != agent_chat_id
                         || (!acp && r.workspace != workspace)
                         || r.cwd != cwd
-                        || matches!((&r.claude_session_id, &claude_session_id), (Some(old), Some(new)) if old != new)
+                        // `/clear` legitimately starts a new Claude conversation in the same chat.
+                        || (acp && matches!((&r.claude_session_id, &claude_session_id), (Some(old), Some(new)) if old != new))
                 }) {
                     Some("session_uid conflicts with an existing registration".to_string())
                 } else if !acp {
