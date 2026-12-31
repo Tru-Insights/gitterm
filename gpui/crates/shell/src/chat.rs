@@ -1836,12 +1836,15 @@ impl ChatPane {
         }
     }
     pub(crate) fn shutdown_runtime(&mut self, cx: &gpui::App) {
-        // Only app callers hold app authority; an agent-hosted chat's caller
-        // belongs to its registration.
-        if !self.is_agent_hosted() {
-            crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
-        }
+        self.revoke_app_caller(cx);
         self.enqueue_shutdown();
+    }
+    /// Only app callers hold app authority; an agent-hosted chat's caller
+    /// belongs to its registration.
+    fn revoke_app_caller(&self, cx: &gpui::App) {
+        if !self.is_agent_hosted() {
+            crate::task_host::revoke_app_chat(&self.controller.target.session_uid, cx);
+        }
     }
     fn enqueue_shutdown(&mut self) {
         self.controller.ready = false;
@@ -1939,6 +1942,15 @@ impl ChatPane {
         self.attach_running_remote(cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_conversation_reset(&mut self, cx: &mut Context<Self>) {
+        let source = self.controller.source.clone();
+        self.receive_runtime_event(
+            &source,
+            RuntimeEvent::Harness(HarnessEvent::ConversationReset { trigger: None }),
+            cx,
+        );
+    }
     pub(crate) fn receive_runtime_event(
         &mut self,
         source: &RuntimeStamp,
@@ -2058,7 +2070,7 @@ impl ChatPane {
             &event,
             RuntimeEvent::Harness(HarnessEvent::ConversationReset { .. })
         ) {
-            crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
+            self.revoke_app_caller(cx);
         }
         #[cfg(test)]
         let attention_event = match &event {

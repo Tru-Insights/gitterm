@@ -758,6 +758,9 @@ pub struct BurstPolicy {
     pub resets_at: Option<i64>,
     pub busy: bool,
     pub held: bool,
+    /// The plan this was learned under. Another plan has its own windows, or none.
+    #[serde(default)]
+    pub plan_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1243,7 +1246,12 @@ fn provider_evaluation(
         .iter()
         .find(|w| w.label == "5h")
         .expect("burst placeholder");
-    if policy.burst.resets_at.is_some_and(|at| at <= now) {
+    let plan_type = reading
+        .filter(|_| fresh)
+        .and_then(|reading| reading.plan_type.clone())
+        .or_else(|| policy.burst.plan_type.clone());
+    let changed_plan = policy.burst.plan_type.is_some() && policy.burst.plan_type != plan_type;
+    if changed_plan || policy.burst.resets_at.is_some_and(|at| at <= now) {
         policy.burst = BurstPolicy::default();
     }
     if fresh && burst.resets_at.is_some_and(|at| at > now) {
@@ -1285,6 +1293,7 @@ fn provider_evaluation(
         policy.burst.held = true;
         policy.burst.resets_at = alert.until.or(burst.resets_at);
     }
+    policy.burst.plan_type = plan_type;
     for window in &mut windows {
         if window.label == "7d" {
             window.state = policy.weekly.as_ref().map(|w| w.state);
@@ -2867,6 +2876,32 @@ mod policy_tests {
             step(&mut file, NOW).report.routing.state,
             RoutingState::Conserve
         );
+    }
+
+    #[test]
+    fn switching_plans_drops_the_old_plans_short_hold() {
+        let mut file = fixture(10.0, 2 * 86400);
+        let codex = file.codex.as_mut().unwrap();
+        codex.plan_type = Some("team".into());
+        codex.windows.push(LimitWindow {
+            label: "5h".into(),
+            used_percent: Some(100.0),
+            resets_at: Some(NOW + 3 * 3600),
+        });
+        assert_eq!(
+            step(&mut file, NOW).report.routing.state,
+            RoutingState::HoldCodex
+        );
+        // The same plan without its 5h window is unknown, not spare capacity.
+        file.codex.as_mut().unwrap().windows.pop();
+        assert_eq!(
+            step(&mut file, NOW).report.routing.state,
+            RoutingState::HoldCodex
+        );
+        file.codex.as_mut().unwrap().plan_type = Some("pro".into());
+        let report = step(&mut file, NOW).report;
+        assert!(!report.codex.busy);
+        assert_ne!(report.routing.state, RoutingState::HoldCodex);
     }
 
     #[test]
