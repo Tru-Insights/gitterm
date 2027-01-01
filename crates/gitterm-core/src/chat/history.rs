@@ -715,11 +715,17 @@ pub fn history_anchor_positions(
     positions
 }
 
-/// Task MCP replies are JSON, either flattened text or the MCP content envelope.
+/// Task MCP replies are JSON, either flattened text or the MCP content envelope,
+/// which Codex nests as `{"error": null, "result": …}`.
 /// Only the result's own id counts: quoted briefs and nested task records can
 /// mention unrelated delegations.
 fn delegation_result_id(output: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(output).ok()?;
+    let mut value: Value = serde_json::from_str(output).ok()?;
+    if value.get("error").is_some_and(Value::is_null) {
+        if let Some(result) = value.get_mut("result") {
+            value = result.take();
+        }
+    }
     if value.get("isError").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -749,10 +755,21 @@ fn delegation_result_id(output: &str) -> Option<String> {
         })
 }
 
-/// A Claude tool name for one of `REQUEST_TOOLS` on GitTerm's task server
-/// (MCP tools reach Claude as `mcp__<server>__<tool>`).
+/// How Claude, Codex, Antigravity and OpenCode name a tool of GitTerm's task
+/// server.
+const TASK_TOOL_PREFIXES: [&str; 4] = [
+    "mcp__gitterm_tasks__",
+    "gitterm_tasks: ",
+    "mcp_gitterm-tasks_",
+    "gitterm_tasks_",
+];
+
+/// Whether a provider's tool name is one of `REQUEST_TOOLS` on GitTerm's task
+/// server.
 fn is_request_tool(name: &str) -> bool {
-    name.strip_prefix("mcp__gitterm_tasks__")
+    TASK_TOOL_PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
         .is_some_and(|tool| REQUEST_TOOLS.contains(&tool))
 }
 

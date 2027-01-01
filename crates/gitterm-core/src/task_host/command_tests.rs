@@ -377,3 +377,45 @@ fn worker_command_pins_sibling_through_zsh_and_bash_startup() {
         assert!(!stdout.contains("decoy called"), "{stdout:?}");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_killed_zsh_terminal_keeps_the_commands_typed_in_it() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    let (terminal, integration) = terminal_command_inner(
+        home.path(),
+        None,
+        &[("HOME", home.path().to_str().unwrap())],
+        &config,
+        |cmd, _| cmd.into(),
+        Some("/bin/zsh"),
+        None,
+    );
+    integration.unwrap();
+    let mut child = Command::new(&terminal.program)
+        .args(&terminal.args)
+        .arg("-i")
+        .env_clear()
+        .envs(&terminal.env)
+        .current_dir(&terminal.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"echo typed-here\n").unwrap();
+    let ran = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains("typed-here"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ran);
+    let history = std::fs::read_to_string(config.join("zsh/.zsh_history")).unwrap();
+    assert!(history.contains("echo typed-here"), "{history:?}");
+}
