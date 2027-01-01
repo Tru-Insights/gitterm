@@ -25,6 +25,14 @@ struct AnswerDraft {
     other: Entity<InputState>,
 }
 
+/// The old page's `filter: brightness(1.1)` on a hovered button.
+fn brighten(color: u32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |out, shift| {
+        let channel = (color >> shift) & 0xff;
+        out | ((channel * 11 / 10).min(0xff) << shift)
+    })
+}
+
 #[derive(Clone, Copy)]
 enum QuestionButtonStyle {
     Primary,
@@ -319,9 +327,9 @@ impl CardView {
             palette.fg
         });
         let hover = if primary {
-            rgb(palette.accent).into()
+            rgb(brighten(palette.accent)).into()
         } else if danger {
-            rgb(palette.err).into()
+            rgb(brighten(palette.err)).into()
         } else if selected {
             bg
         } else {
@@ -672,10 +680,21 @@ impl Render for CardView {
                 })
                 .into_any_element();
         }
+        let failed = self.receipt.as_ref().is_some_and(|receipt| {
+            matches!(
+                receipt.state,
+                crate::adapter::ReceiptState::Rejected(_)
+                    | crate::adapter::ReceiptState::Uncertain(_)
+            )
+        });
         if let Some(receipt) = &self.receipt
-            && !permission
+            && (!permission || failed)
         {
-            content = content.child(receipt.state.label());
+            content = content.child(
+                div()
+                    .debug_selector(|| "permission-receipt".into())
+                    .child(receipt.state.label()),
+            );
         }
         match &self.row.request.as_ref().unwrap().kind {
             RuntimeRequestKind::Permission {
@@ -735,8 +754,6 @@ impl Render for CardView {
                                 .px(px(8.))
                                 .py(px(6.))
                                 .bg(rgb(palette.alt))
-                                .border_1()
-                                .border_color(rgb(palette.strong))
                                 .rounded(px(4.))
                                 .font_family("Menlo")
                                 .text_size(px(appearance.size(12.5)))
@@ -745,7 +762,9 @@ impl Render for CardView {
                                 .child(permission_salient(tool_name, input)),
                         ),
                 );
-                if self.submitted.is_some() {
+                if self.submitted.is_some() && failed {
+                    // The failure is shown above and its answer cannot be resent.
+                } else if self.submitted.is_some() {
                     content = content.child(
                         div()
                             .flex()

@@ -141,6 +141,35 @@ fn permission_sending_keeps_context_and_replaces_only_actions(cx: &mut TestAppCo
     assert!(cx.debug_bounds("permission-command").is_some());
     assert!(cx.debug_bounds("permission-sending").is_some());
     assert!(cx.debug_bounds("permission-actions").is_some());
+    assert!(cx.debug_bounds("permission-receipt").is_none());
+}
+
+#[gpui::test]
+fn permission_answer_that_fails_is_shown_and_only_a_rejected_one_can_be_retried(
+    cx: &mut TestAppContext,
+) {
+    let (card, cx) = permission_visual_fixture("printf synthetic", cx);
+    for (state, retry) in [
+        (
+            crate::adapter::ReceiptState::Rejected("not written".into()),
+            true,
+        ),
+        (
+            crate::adapter::ReceiptState::Uncertain("partial write".into()),
+            false,
+        ),
+    ] {
+        card.update(cx, |card, cx| {
+            card.permission(PermissionDecision::Allow, cx);
+            let mut receipt = card.receipt.clone().unwrap();
+            receipt.state = state;
+            card.update_receipt(&receipt, cx);
+        });
+        permission_draw(cx);
+        assert!(cx.debug_bounds("permission-receipt").is_some());
+        assert!(cx.debug_bounds("permission-sending").is_none());
+        assert_eq!(cx.debug_bounds("permission-allow").is_some(), retry);
+    }
 }
 
 #[gpui::test]

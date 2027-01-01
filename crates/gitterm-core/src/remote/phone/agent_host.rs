@@ -335,8 +335,9 @@ impl PhoneStart<'_> {
         workspace: &WorkspaceConfig<String>,
         allow_auto: bool,
     ) -> Result<RemoteClaudeChatStart, Status> {
-        let resolved = settings::resolve_start(&host_chat_defaults(self.root), &self.selection)
-            .map_err(Status::invalid_argument)?;
+        let resolved =
+            settings::resolve_start(&host_chat_defaults(self.root), &self.selection, allow_auto)
+                .map_err(Status::invalid_argument)?;
         settings::admit_start_mode(phone, &resolved.permission_mode, allow_auto)?;
         let cwd = workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
         let guidelines = crate::guidelines::for_launch(
@@ -957,7 +958,7 @@ pub(super) mod tests {
             "name": "fixture", "dir": desktop.path(), "abbrev": "F", "color": "blue", "tabs": []
         }))
         .unwrap();
-        let start = PhoneStart {
+        let mut start = PhoneStart {
             workspace: "fixture",
             pairing: "paired",
             session_uid: uuid::Uuid::new_v4().to_string(),
@@ -968,11 +969,27 @@ pub(super) mod tests {
             auto_mode: &|| false,
         };
         let defaults = crate::settings::ChatDefaults::default().new_chat_selection();
+        // Nobody chose a mode: the phone may not use Auto, so the chat asks.
+        let asking = start.resolve(&phone, &workspace, false).unwrap();
+        assert_eq!(asking.permission_mode, "default");
+        let chat_defaults = crate::settings::ChatDefaults::default();
+        for (allow_auto, mode) in [(false, "default"), (true, "auto")] {
+            assert_eq!(
+                settings::launch_options(&chat_defaults, &phone, allow_auto)["defaults"]
+                    ["permission_mode"],
+                mode
+            );
+        }
+        start.selection = StartSelection::Inherit(crate::chats::ClaudeLaunchOverrides {
+            permission_mode: Some("auto".into()),
+            ..Default::default()
+        });
         let denied = start.resolve(&phone, &workspace, false).unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         assert!(denied
             .message()
             .contains("Auto mode is disabled on the host Mac"));
+        start.selection = StartSelection::Inherit(Default::default());
         let resolved = start.resolve(&phone, &workspace, true).unwrap();
         assert_eq!(resolved.model.as_deref(), Some(defaults.model.as_str()));
         assert_eq!(resolved.permission_mode, "auto");
