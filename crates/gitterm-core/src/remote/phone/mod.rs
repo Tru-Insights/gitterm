@@ -28,6 +28,13 @@ pub trait PhoneHost: Send + Sync {
         Ok(serde_json::json!({"running": running, "recent": recent}))
     }
     fn history(&self, session_id: &str) -> Result<Option<Vec<Value>>, String>;
+    fn history_page(
+        &self,
+        _session_id: &str,
+        _before: Option<&str>,
+    ) -> Result<Option<phone_http::HistoryPage>, phone_http::HistoryPageError> {
+        Ok(None)
+    }
     fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment>;
     fn attach_for_command(&self, chat_id: &str) -> Option<ChatAttachment> {
         self.attach(chat_id, None)

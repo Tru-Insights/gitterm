@@ -67,11 +67,11 @@ pub fn reply_speech(model: &ChatModel) -> Option<Speech> {
     if !tools.is_empty() {
         parts.push(format!("{}.", tool_runs::run_label(&tools)));
     }
-    if let Some(answer) = rows
+    let answer = rows
         .iter()
         .rev()
-        .find(|row| row.scope.is_empty() && row.kind == RowKind::Assistant && !row.hidden())
-    {
+        .find(|row| row.scope.is_empty() && row.kind == RowKind::Assistant && !row.hidden());
+    if let Some(answer) = answer {
         let text = reply_text(&answer.body);
         if !text.is_empty() {
             parts.push(text);
@@ -81,8 +81,16 @@ pub fn reply_speech(model: &ChatModel) -> Option<Speech> {
         return None;
     }
     Some(Speech {
-        // Row ids are deterministic on replay, independent of later live rows.
-        key: format!("turn-{}-{}", turn.rows.start, turn.rows.end),
+        // Use the row that supplied the answer (or the tool summary).
+        key: format!(
+            "turn-{}",
+            answer
+                .or_else(|| rows
+                    .iter()
+                    .find(|row| { row.scope.is_empty() && !row.hidden() && row.tool.is_some() }))
+                .expect("speech has an answer or a tool")
+                .id
+        ),
         text: parts.join(" "),
     })
 }

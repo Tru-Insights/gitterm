@@ -1,14 +1,15 @@
 use crate::*;
 use gitterm_core::chat::{
-    state::{AgentEvent, Effect, Intent, State},
+    state::{merge_fragment, AgentEvent, Effect, Intent, State},
     transcript_model::{
         cards::permission_salient,
         composer::{now_ms, ComposerState},
         intents::{Question, QuestionSequence},
         model::{ChatModel, LegacyBlock, Row, RowKind as CoreRowKind},
     },
-    types::{AgentSessionState, HarnessEvent, RuntimeDecision, RuntimeRequestKind},
+    types::{AgentSessionState, HarnessEvent, ItemKind, RuntimeDecision, RuntimeRequestKind},
 };
+use std::{collections::HashMap, mem::Discriminant};
 
 #[derive(Default)]
 pub(crate) struct Projection {
@@ -19,6 +20,8 @@ pub(crate) struct Projection {
     pub cursor: u64,
     pub connected: bool,
     pub reconnecting: bool,
+    pub reload_required: bool,
+    reload_reply: Option<oneshot::Sender<Result<()>>>,
     pub stopped: bool,
     pub settings: Option<LiveClaudeSettings>,
     settings_seq: u64,
@@ -29,8 +32,17 @@ pub(crate) struct Projection {
     turn_seq: Option<u64>,
     /// The agent process run these sequence numbers belong to.
     runtime: Option<u64>,
-    session: Option<String>,
+    pub session: Option<String>,
+    pub before: Option<String>,
+    pub history_generation: u64,
+    history: Vec<Arc<HistoryPage>>,
+    live_tail: Vec<(u32, Arc<AgentEvent>)>,
+    next_position: Option<u32>,
+    extend_last_fragment: bool,
+    failure: Option<String>,
+    history_has_rows: bool,
     standing_kinds: std::collections::HashMap<std::mem::Discriminant<HarnessEvent>, u64>,
+    last_standing: HashMap<Discriminant<HarnessEvent>, HarnessEvent>,
 }
 
 /// Only local progress for the same wire occurrence can cross a fresh reload.
@@ -39,6 +51,205 @@ pub(crate) struct ReconnectProgress {
     question: Option<(String, u64, QuestionSequence)>,
     turn: Option<(u64, u64, ComposerState)>,
 }
+pub(crate) struct HistoryPage {
+    events: Vec<AgentEvent>,
+    start: u32,
+    before: Option<String>,
+    positioned: bool,
+}
+
+impl HistoryPage {
+    pub fn legacy(events: &Value) -> Result<Self> {
+        Ok(Self {
+            events: history_events(events)?,
+            start: 0,
+            before: None,
+            positioned: false,
+        })
+    }
+
+    pub fn decode(frame: &Value, required: bool) -> Result<Self> {
+        let (start, before) = match frame.get("before") {
+            None if !required => return Self::legacy(&frame["events"]),
+            Some(before) => {
+                let start = frame["start"]
+                    .as_u64()
+                    .and_then(|start| u32::try_from(start).ok())
+                    .ok_or_else(|| protocol("missing history page offset"))?;
+                let before = match before {
+                    Value::Null if start == 0 => None,
+                    Value::String(cursor) if start > 0 && !cursor.is_empty() => {
+                        Some(cursor.clone())
+                    }
+                    _ => return Err(protocol("invalid history page cursor")),
+                };
+                (start, before)
+            }
+            None => return Err(protocol("missing history page cursor")),
+        };
+        let events = history_events(&frame["events"])?;
+        start
+            .checked_add(u32::try_from(events.len()).map_err(|_| protocol("history too long"))?)
+            .ok_or_else(|| protocol("history too long"))?;
+        if start != 0 && events.is_empty() {
+            return Err(protocol("empty history page"));
+        }
+        Ok(Self {
+            events,
+            start,
+            before,
+            positioned: true,
+        })
+    }
+
+    fn end(&self) -> u32 {
+        self.start + self.events.len() as u32
+    }
+}
+
+pub(crate) struct PageReplay {
+    history: Vec<Arc<HistoryPage>>,
+    live_tail: Vec<(u32, Arc<AgentEvent>)>,
+    next_position: u32,
+}
+
+pub(crate) struct RebuiltPage {
+    history: Vec<Arc<HistoryPage>>,
+    model: ChatModel,
+    tail_len: usize,
+    last_fragment_len: usize,
+    earlier_standing: HashMap<Discriminant<HarnessEvent>, HarnessEvent>,
+    next_position: u32,
+}
+
+impl PageReplay {
+    pub fn build(self) -> RebuiltPage {
+        let mut model = ChatModel::from_positioned_history(
+            self.history
+                .iter()
+                .flat_map(|page| (page.start..).zip(&page.events)),
+        );
+        for (position, event) in &self.live_tail {
+            model.apply_positioned_event(*position, event);
+        }
+        let mut earlier_standing = HashMap::new();
+        for event in self.history[0].events.iter().rev() {
+            if let AgentEvent::Harness(event) = event {
+                if is_standing(event) {
+                    earlier_standing
+                        .entry(std::mem::discriminant(event))
+                        .or_insert_with(|| event.clone());
+                }
+            }
+        }
+        RebuiltPage {
+            history: self.history,
+            earlier_standing,
+            model,
+            tail_len: self.live_tail.len(),
+            last_fragment_len: self
+                .live_tail
+                .last()
+                .and_then(|(_, event)| match event.as_ref() {
+                    AgentEvent::Harness(event) => fragment_len(event),
+                    _ => None,
+                })
+                .unwrap_or(0),
+            next_position: self.next_position,
+        }
+    }
+}
+
+fn fragment_len(event: &HarnessEvent) -> Option<usize> {
+    match event {
+        HarnessEvent::TextDelta(text) | HarnessEvent::ThinkingDelta(text) => Some(text.len()),
+        HarnessEvent::ItemInputDelta { partial_json, .. } => Some(partial_json.len()),
+        HarnessEvent::SubagentEvent { event, .. } => fragment_len(event),
+        _ => None,
+    }
+}
+
+fn fragment_suffix(event: &HarnessEvent, offset: usize) -> Option<HarnessEvent> {
+    let suffix = |text: &str| (offset < text.len()).then(|| text[offset..].to_owned());
+    match event {
+        HarnessEvent::TextDelta(text) => suffix(text).map(HarnessEvent::TextDelta),
+        HarnessEvent::ThinkingDelta(text) => suffix(text).map(HarnessEvent::ThinkingDelta),
+        HarnessEvent::ItemInputDelta { id, partial_json } => Some(HarnessEvent::ItemInputDelta {
+            id: id.clone(),
+            partial_json: suffix(partial_json)?,
+        }),
+        HarnessEvent::SubagentEvent {
+            parent_tool_use_id,
+            event,
+        } => Some(HarnessEvent::SubagentEvent {
+            parent_tool_use_id: parent_tool_use_id.clone(),
+            event: Box::new(fragment_suffix(event, offset)?),
+        }),
+        _ => None,
+    }
+}
+
+fn is_standing(event: &HarnessEvent) -> bool {
+    matches!(
+        event,
+        HarnessEvent::Ready { .. }
+            | HarnessEvent::TurnStarted { .. }
+            | HarnessEvent::PermissionModeChanged(_)
+            | HarnessEvent::ModelChanged(_)
+            | HarnessEvent::EffortChanged { .. }
+    )
+}
+
+#[derive(PartialEq, Eq)]
+enum StatusRecord<'a> {
+    StartTime,
+    EndTime,
+    Activity,
+    TurnStarted,
+    TurnCompleted,
+    Reset,
+    Request(&'a str),
+}
+
+fn status_record(event: &AgentEvent) -> Option<StatusRecord<'_>> {
+    use HarnessEvent as H;
+    Some(match event {
+        AgentEvent::Other(value)
+            if value["kind"] == "turn_timing" && value["start_ms"].is_u64() =>
+        {
+            StatusRecord::StartTime
+        }
+        AgentEvent::Other(value) if value["kind"] == "turn_timing" && value["end_ms"].is_u64() => {
+            StatusRecord::EndTime
+        }
+        AgentEvent::Harness(H::TurnStarted { .. }) => StatusRecord::TurnStarted,
+        AgentEvent::Harness(H::TurnCompleted { .. }) => StatusRecord::TurnCompleted,
+        AgentEvent::Harness(H::ConversationReset { .. }) => StatusRecord::Reset,
+        AgentEvent::Harness(H::RuntimeRequest { request_id, .. }) => {
+            StatusRecord::Request(request_id)
+        }
+        AgentEvent::Harness(
+            H::TextDelta(_)
+            | H::ThinkingDelta(_)
+            | H::ItemCompleted { .. }
+            | H::ItemStarted {
+                kind: ItemKind::ToolCall { .. },
+                ..
+            },
+        ) => StatusRecord::Activity,
+        _ => return None,
+    })
+}
+
+fn history_events(events: &Value) -> Result<Vec<AgentEvent>> {
+    events
+        .as_array()
+        .ok_or_else(|| protocol("history events must be an array"))?
+        .iter()
+        .map(decode)
+        .collect()
+}
+
 impl Projection {
     pub fn opened(&mut self, value: &Value, fresh: bool) -> Result<()> {
         check_protocol(value)?;
@@ -73,27 +284,234 @@ impl Projection {
         self.settings = Some(next);
         Ok(changed)
     }
-    pub fn history(&mut self, value: &Value) -> Result<()> {
-        let events = value
-            .as_array()
-            .ok_or_else(|| protocol("history events must be an array"))?
-            .iter()
-            .map(decode)
-            .collect::<Result<Vec<_>>>()?;
+    #[cfg(test)]
+    fn history(&mut self, events: &Value) -> Result<()> {
+        self.show_history(HistoryPage::legacy(events)?);
+        Ok(())
+    }
+
+    pub fn show_history(&mut self, page: HistoryPage) {
+        self.next_position = page.positioned.then(|| page.end());
+        self.before.clone_from(&page.before);
         self.state = State::default();
         self.questions = QuestionSequence::default();
+        self.last_standing.clear();
         // GPUI feeds lifecycle state separately from the recorded conversation.
-        for event in &events {
+        for event in &page.events {
             self.state.reduce(Intent::Event(event.clone()));
+            self.remember_standing(event);
+            if page.positioned {
+                self.remember_status(event);
+            }
         }
-        self.state.reduce(Intent::HistoryLoaded(events));
-        self.model = ChatModel::from_conversation(&self.state.conversation);
+        if page.positioned {
+            self.state.reduce(Intent::HistoryLoaded(Vec::new()));
+            self.model = ChatModel::from_positioned_history((page.start..).zip(&page.events));
+            if self.before.is_some() {
+                self.history.push(Arc::new(page));
+            }
+        } else {
+            self.state.reduce(Intent::HistoryLoaded(page.events));
+            self.model = ChatModel::from_conversation(&self.state.conversation);
+        }
+        self.history_has_rows = !self.model.rows.is_empty();
         // As GPUI does for a replay: show the status, not a stale timer.
         self.composer = ComposerState::default();
         self.composer.project(&self.state, None);
         self.composer.activity_replayed = true;
-        Ok(())
     }
+
+    pub fn show_history_from_stopped(&mut self, staged: Self) {
+        self.state = staged.state;
+        self.questions = staged.questions;
+        self.model = staged.model;
+        self.composer = staged.composer;
+        self.before = staged.before;
+        self.history = staged.history;
+        self.live_tail.clear();
+        self.next_position = staged.next_position;
+        self.extend_last_fragment = false;
+        self.last_standing = staged.last_standing;
+        self.history_has_rows = staged.history_has_rows;
+        self.restore_failure();
+    }
+
+    pub fn page_replay(&self, page: HistoryPage) -> Result<PageReplay> {
+        if page.events.is_empty()
+            || self
+                .history
+                .first()
+                .is_none_or(|first| page.end() != first.start)
+        {
+            return Err(protocol(
+                "history page does not precede the current transcript",
+            ));
+        }
+        let mut history = Vec::with_capacity(self.history.len() + 1);
+        history.push(Arc::new(page));
+        history.extend(self.history.iter().cloned());
+        Ok(PageReplay {
+            history,
+            live_tail: self.live_tail.clone(),
+            next_position: self.next_position.expect("paged history has a position"),
+        })
+    }
+
+    pub fn install_page(&mut self, rebuilt: RebuiltPage) -> impl Send + 'static {
+        let RebuiltPage {
+            history,
+            mut model,
+            tail_len,
+            last_fragment_len,
+            next_position,
+            earlier_standing,
+        } = rebuilt;
+        // The last run may have grown since the worker took its snapshot.
+        if let Some((_, event)) = tail_len
+            .checked_sub(1)
+            .and_then(|index| self.live_tail.get(index))
+        {
+            if let AgentEvent::Harness(event) = event.as_ref() {
+                if let Some(suffix) = fragment_suffix(event, last_fragment_len) {
+                    model.apply_positioned_event(next_position, &AgentEvent::Harness(suffix));
+                }
+            }
+        }
+        for (position, event) in &self.live_tail[tail_len..] {
+            model.apply_positioned_event(*position, event);
+        }
+        for (kind, event) in earlier_standing {
+            self.last_standing.entry(kind).or_insert(event);
+        }
+        self.before.clone_from(&history[0].before);
+        let retired = if self.before.is_some() {
+            self.history = history;
+            None
+        } else {
+            self.history.clear();
+            self.extend_last_fragment = false;
+            Some((history, std::mem::take(&mut self.live_tail)))
+        };
+        let previous = std::mem::replace(&mut self.model, model);
+        self.restore_failure();
+        (previous, retired)
+    }
+
+    pub fn require_reload(&mut self) -> oneshot::Receiver<Result<()>> {
+        let (reply, ready) = oneshot::channel();
+        self.reload_required = true;
+        self.connected = false;
+        self.reconnecting = true;
+        self.reload_reply = Some(reply);
+        ready
+    }
+
+    pub fn take_reload_reply(&mut self) -> Option<oneshot::Sender<Result<()>>> {
+        self.reload_reply.take()
+    }
+
+    pub fn fail(&mut self, text: String) {
+        self.failure = Some(text);
+        self.restore_failure();
+    }
+
+    fn restore_failure(&mut self) {
+        if let Some(text) = &self.failure {
+            if let Some(position) = self.next_position {
+                self.model.push_positioned_warning(position, text);
+            } else {
+                self.model.push_warning(text);
+            }
+        }
+    }
+
+    fn remember_standing(&mut self, event: &AgentEvent) {
+        if let AgentEvent::Harness(event) = event {
+            if is_standing(event) {
+                self.last_standing
+                    .insert(std::mem::discriminant(event), event.clone());
+            }
+        }
+    }
+
+    // The composer reads conversation for the status line. Keep its latest
+    // inputs in order without retaining text, tool output, or older turns.
+    fn remember_status(&mut self, event: &AgentEvent) {
+        use HarnessEvent as H;
+        let records = &mut self.state.conversation;
+        if records.is_empty() {
+            records.push(AgentEvent::Other(Value::Null));
+        }
+        let key = status_record(event);
+        records.retain(|previous| match status_record(previous) {
+            Some(StatusRecord::Request(id)) => {
+                key != Some(StatusRecord::Request(id))
+                    && self
+                        .state
+                        .pending_requests
+                        .iter()
+                        .any(|pending| pending == id)
+            }
+            Some(previous) => {
+                key.as_ref() != Some(&previous)
+                    && key != Some(StatusRecord::Reset)
+                    && !(key == Some(StatusRecord::StartTime) && previous == StatusRecord::EndTime)
+            }
+            None => true,
+        });
+        let record = match event {
+            AgentEvent::Harness(H::TextDelta(_)) => {
+                AgentEvent::Harness(H::TextDelta(String::new()))
+            }
+            AgentEvent::Harness(H::ThinkingDelta(_)) => {
+                AgentEvent::Harness(H::ThinkingDelta(String::new()))
+            }
+            AgentEvent::Harness(H::ItemStarted {
+                kind: ItemKind::ToolCall { name, .. },
+                ..
+            }) => AgentEvent::Harness(H::ItemStarted {
+                id: String::new(),
+                kind: ItemKind::ToolCall {
+                    name: name.clone(),
+                    input: Value::Null,
+                },
+            }),
+            AgentEvent::Harness(H::ItemCompleted { .. }) => AgentEvent::Harness(H::ItemCompleted {
+                id: String::new(),
+                output: String::new(),
+                is_error: false,
+            }),
+            AgentEvent::Harness(H::RuntimeRequest {
+                request_id, kind, ..
+            }) => {
+                if !self.state.pending_requests.contains(request_id) {
+                    return;
+                }
+                let kind = match kind {
+                    RuntimeRequestKind::Question { .. } => RuntimeRequestKind::Question {
+                        questions: Value::Null,
+                    },
+                    RuntimeRequestKind::Permission { tool_name, .. } => {
+                        RuntimeRequestKind::Permission {
+                            tool_name: tool_name.clone(),
+                            input: Value::Null,
+                            suggestions: Vec::new(),
+                            decision_reason: None,
+                        }
+                    }
+                };
+                AgentEvent::Harness(H::RuntimeRequest {
+                    request_id: request_id.clone(),
+                    tool_use_id: String::new(),
+                    kind,
+                })
+            }
+            _ if key.is_some() => event.clone(),
+            _ => return,
+        };
+        records.push(record);
+    }
+
     pub fn event(&mut self, frame: &Value) -> Result<bool> {
         let seq = frame["seq"]
             .as_u64()
@@ -111,14 +529,7 @@ impl Projection {
         }
         let event = decode(&frame["event"])?;
         if let AgentEvent::Harness(harness) = &event {
-            if matches!(
-                harness,
-                HarnessEvent::Ready { .. }
-                    | HarnessEvent::TurnStarted { .. }
-                    | HarnessEvent::PermissionModeChanged(_)
-                    | HarnessEvent::ModelChanged(_)
-                    | HarnessEvent::EffortChanged { .. }
-            ) {
+            if is_standing(harness) {
                 let kind = std::mem::discriminant(harness);
                 let applied = self.standing_kinds.get(&kind).copied();
                 if redelivered && applied.is_some_and(|applied| seq <= applied) {
@@ -174,6 +585,15 @@ impl Projection {
         } else if redelivered {
             return Ok(false);
         }
+        let next = self
+            .next_position
+            .map(|position| {
+                position
+                    .checked_add(1)
+                    .ok_or_else(|| protocol("history too long"))
+            })
+            .transpose()?;
+        self.remember_standing(&event);
         let effect = self.state.reduce(Intent::Event(event.clone()));
         let effects = match &effect {
             Effect::Event(effects) => Some(effects),
@@ -187,34 +607,61 @@ impl Projection {
         ) {
             self.composer.activity_replayed = false;
         }
-        self.state.reduce(Intent::Record {
-            event: event.clone(),
-            now_ms: None,
-        });
-        self.model.apply_agent(&event);
+        if let Some(position) = self.next_position {
+            self.model.apply_positioned_event(position, &event);
+            self.remember_status(&event);
+            if self.before.is_some() {
+                self.record_positioned(position, event);
+            }
+            self.next_position = next;
+            self.state.revision = self.state.revision.wrapping_add(1);
+        } else {
+            self.model.apply_agent(&event);
+            self.state.reduce(Intent::Record {
+                event,
+                now_ms: None,
+            });
+        }
         if !redelivered {
             self.cursor = seq;
         }
         Ok(true)
     }
 
-    /// Whether the newest event of this kind in the conversation is this one.
+    fn record_positioned(&mut self, position: u32, event: AgentEvent) {
+        if matches!(&event, AgentEvent::Harness(HarnessEvent::TextDelta(text) | HarnessEvent::ThinkingDelta(text)) if text.is_empty())
+        {
+            return;
+        }
+        let extend = match &event {
+            AgentEvent::Harness(HarnessEvent::ItemInputDelta { id, .. }) => {
+                self.model.can_extend_positioned_input(id)
+            }
+            _ => true,
+        };
+        let mut merged = false;
+        if self.extend_last_fragment {
+            if let (Some((_, last)), AgentEvent::Harness(next)) =
+                (self.live_tail.last_mut(), &event)
+            {
+                if let AgentEvent::Harness(last) = Arc::make_mut(last) {
+                    merged = merge_fragment(last, next);
+                }
+            }
+        }
+        self.extend_last_fragment = extend;
+        if !merged {
+            self.live_tail.push((position, Arc::new(event)));
+        }
+    }
+
     fn last_of_kind(&self, harness: &HarnessEvent) -> bool {
-        let kind = std::mem::discriminant(harness);
-        self.state
-            .conversation
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                AgentEvent::Harness(event) if std::mem::discriminant(event) == kind => Some(event),
-                _ => None,
-            })
-            == Some(harness)
+        self.last_standing.get(&std::mem::discriminant(harness)) == Some(harness)
     }
 
     /// A reload of the same session came back empty although `shown` has rows.
     pub fn lost_history_of(&self, shown: &Self) -> bool {
-        self.model.rows.is_empty()
+        !self.history_has_rows
             && !shown.model.rows.is_empty()
             && self.session.is_some()
             && self.session == shown.session
@@ -261,6 +708,7 @@ impl Projection {
     }
     pub fn can_reply(&self) -> bool {
         self.connected
+            && !self.reload_required
             && !self.stopped
             && !matches!(self.state.state, AgentSessionState::Stopped)
             && matches!(self.scope, Some(Scope::Act | Scope::Full))
@@ -364,21 +812,20 @@ impl Projection {
                         None => row.title.clone(),
                     })
                 } else {
-                    if let Some(tool) = tool.filter(|_| kind == RowKind::Subagent) {
+                    if let Some((tool, sub)) =
+                        tool.and_then(|tool| Some((tool, tool.sub.as_ref()?)))
+                    {
                         let summary = gitterm_core::chat::transcript_model::model::salient(
                             &tool.name,
                             &tool.input,
                         )
                         .and_then(|summary| summary.lines().next())
                         .filter(|summary| !summary.is_empty());
+                        let title = format!("{} · {}", tool.name, sub.state_text());
                         Some(if let Some(summary) = summary {
-                            format!(
-                                "{} · {}",
-                                row.title,
-                                summary.chars().take(80).collect::<String>()
-                            )
+                            format!("{title} · {}", summary.chars().take(80).collect::<String>())
                         } else {
-                            row.title.clone()
+                            title
                         })
                     } else {
                         (!row.title.is_empty()).then(|| row.title.clone())
@@ -501,6 +948,7 @@ impl Projection {
             state,
             can_reply: self.can_reply(),
             reconnecting: self.reconnecting,
+            has_earlier: self.before.is_some(),
         }
     }
     pub fn decision(&mut self, id: &str, decision: Decision) -> Result<Option<RuntimeDecision>> {
@@ -763,6 +1211,110 @@ mod tests {
         state::AgentEvent,
         types::{HarnessEvent, ItemKind},
     };
+
+    #[test]
+    fn five_thousand_fragments_keep_one_positioned_event_and_stable_row_ids() {
+        let mut projection = Projection::default();
+        projection.show_history(
+            HistoryPage::decode(
+                &json!({
+                    "start": 1, "before": "earlier", "events": [{"type":"user_prompt","text":"new"}]
+                }),
+                true,
+            )
+            .unwrap(),
+        );
+        // An empty delta consumes a wire position but does not create a row.
+        let delta = |seq, text: &str| {
+            json!({"seq":seq,"redelivered":false,"event":{
+                "kind":"harness","event":{"type":"text_delta","data":text}
+            }})
+        };
+        projection.event(&delta(1, "")).unwrap();
+        for seq in 2..=5001 {
+            projection.event(&delta(seq, "a")).unwrap();
+        }
+        projection
+            .event(&json!({"seq":5002,"redelivered":false,"event":{
+                "type":"user_prompt","text":"follow-up"
+            }}))
+            .unwrap();
+        assert_eq!(projection.live_tail.len(), 2);
+        assert_eq!(projection.live_tail[0].0, 3);
+        assert_eq!(projection.live_tail[1].0, 5003);
+        let before: Vec<_> = projection
+            .model
+            .rows
+            .iter()
+            .map(|row| (row.id, row.body.clone()))
+            .collect();
+        let earlier = HistoryPage::decode(
+            &json!({
+                "start":0,"before":null,"events":[{"type":"user_prompt","text":"old"}]
+            }),
+            true,
+        )
+        .unwrap();
+        let replay = projection.page_replay(earlier).unwrap();
+        drop(projection.install_page(replay.build()));
+        assert!(projection.live_tail.is_empty() && projection.history.is_empty());
+        let after: Vec<_> = projection.model.rows[1..]
+            .iter()
+            .map(|row| (row.id, row.body.clone()))
+            .collect();
+        assert_eq!(after, before);
+        projection.event(&delta(5003, "more")).unwrap();
+        assert!(projection.live_tail.is_empty() && projection.history.is_empty());
+    }
+
+    #[test]
+    fn positioned_chat_keeps_the_same_composer_status_as_legacy_after_compaction() {
+        let start = now_ms().saturating_sub(30_000);
+        let mut full = Projection::default();
+        let mut positioned = Projection::default();
+        let events = json!([
+            {"kind":"harness","event":{"type":"turn_started","data":{"session_id":"fixture","model":null}}},
+            {"kind":"turn_timing","start_ms":start},
+            {"kind":"harness","event":{"type":"text_delta","data":"Initial answer"}}
+        ]);
+        full.history(&events).unwrap();
+        positioned.show_history(
+            HistoryPage::decode(&json!({"start":0,"before":null,"events":events}), true).unwrap(),
+        );
+        let compare = |full: &Projection, positioned: &Projection| {
+            let now = now_ms();
+            assert_eq!(
+                positioned.composer.status_at(now),
+                full.composer.status_at(now)
+            );
+        };
+        compare(&full, &positioned);
+        for (seq, event) in [
+            json!({"type":"thinking_delta","data":"more"}),
+            json!({"type":"text_delta","data":"answer"}),
+            serde_json::to_value(HarnessEvent::TurnCompleted {
+                status: gitterm_core::chat::types::TurnStatus::Completed,
+                usage: json!({"output_tokens":42}),
+                cost_usd: Some(0.125),
+                rate_limit: None,
+            })
+            .unwrap(),
+            json!({"type":"text_delta","data":"tail"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame =
+                json!({"seq":seq + 1,"redelivered":false,"event":{"kind":"harness","event":event}});
+            full.event(&frame).unwrap();
+            positioned.event(&frame).unwrap();
+            compare(&full, &positioned);
+        }
+        assert!(positioned
+            .composer
+            .status_at(now_ms())
+            .contains("42 tokens"));
+    }
 
     #[test]
     fn running_and_completed_tool_rows_are_folded_with_raw_data_in_detail() {

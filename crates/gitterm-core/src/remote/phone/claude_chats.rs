@@ -2963,6 +2963,15 @@ pub(super) fn test_event_channel() -> (TestEvents, mpsc::UnboundedReceiver<Runti
 }
 
 #[cfg(test)]
+pub(super) fn test_acp_chat() -> Arc<Chat> {
+    let mut chat = Chat::external("fixture-acp".into(), "/fixture".into(), None);
+    Arc::get_mut(&mut chat).unwrap().acp = true;
+    chat.ingest(&HarnessEvent::TextDelta("First buffered event".into()));
+    chat.ingest(&HarnessEvent::TextDelta("Last buffered event".into()));
+    chat
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use warp::Filter;
 
 #[tokio::test]
@@ -522,9 +522,23 @@ async fn core_sequences_questions_before_posting_complete_answer() {
     handle.close();
 }
 
+struct HistoryRequest {
+    query: Value,
+    response: oneshot::Sender<(warp::http::StatusCode, Value)>,
+}
+
+impl HistoryRequest {
+    fn reply(self, status: u16, body: Value) {
+        self.response
+            .send((warp::http::StatusCode::from_u16(status).unwrap(), body))
+            .unwrap();
+    }
+}
+
 struct ScriptedPhone {
     client: Arc<Client>,
     sockets: mpsc::UnboundedReceiver<warp::ws::WebSocket>,
+    history: mpsc::UnboundedReceiver<HistoryRequest>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -536,9 +550,27 @@ impl ScriptedPhone {
                 "protocol":1, "phone":{"scope":"act"}, "capabilities":capabilities,
                 "running":[{"chat_id":"chat-1","title":"Fixture","repo":"fixture","state":"idle",
                     "claude_session_id":"session-1","last_activity_unix_secs":42}],
-                "recent":[]
+                "recent":[{"session_id":"session-2","title":"Stopped","repo":"fixture","mtime_unix_secs":10}]
             }))
         });
+        let (requested, history) = mpsc::unbounded_channel();
+        let history_route = warp::path!("api" / "history")
+            .and(warp::get())
+            .and(warp::query::<Value>())
+            .and(warp::header::<String>("x-gitterm-phone-capabilities"))
+            .and_then(move |query, offer: String| {
+                assert_eq!(offer, "chat_pages_v1");
+                let requested = requested.clone();
+                async move {
+                    let (response, pending) = oneshot::channel();
+                    requested.send(HistoryRequest { query, response }).unwrap();
+                    let (status, body) = pending.await.map_err(|_| warp::reject())?;
+                    Ok::<_, warp::Rejection>(warp::reply::with_status(
+                        warp::reply::json(&body),
+                        status,
+                    ))
+                }
+            });
         let (connected, sockets) = mpsc::unbounded_channel();
         let ws = warp::path!("api" / "ws")
             .and(warp::ws())
@@ -548,10 +580,12 @@ impl ScriptedPhone {
                     let _ = connected.send(socket);
                 })
             });
-        let (addr, server) = warp::serve(chats.or(ws)).bind_ephemeral(([127, 0, 0, 1], 0));
+        let (addr, server) =
+            warp::serve(chats.or(ws).or(history_route)).bind_ephemeral(([127, 0, 0, 1], 0));
         Self {
             client: Client::new(format!("http://{addr}"), "fixture-act".into()).unwrap(),
             sockets,
+            history,
             server: tokio::spawn(server),
         }
     }
@@ -565,7 +599,27 @@ impl ScriptedPhone {
         tokio::spawn(async move { client.open_chat("chat-1".into(), listener).await })
     }
 
+    async fn history_request(&mut self, session: &str, before: Option<&str>) -> HistoryRequest {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), self.history.recv())
+            .await
+            .expect("history request")
+            .unwrap();
+        assert_eq!(request.query["session"], session);
+        assert_eq!(request.query["before"].as_str(), before);
+        request
+    }
+
     async fn accept(&mut self, ready: bool, head: u64, gap: bool) -> (warp::ws::WebSocket, Value) {
+        self.accept_with_pages(ready, false, head, gap).await
+    }
+
+    async fn accept_with_pages(
+        &mut self,
+        ready: bool,
+        pages: bool,
+        head: u64,
+        gap: bool,
+    ) -> (warp::ws::WebSocket, Value) {
         let (mut socket, hello) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut socket = self.sockets.recv().await.unwrap();
             let hello = socket.next().await.unwrap().unwrap();
@@ -578,8 +632,16 @@ impl ScriptedPhone {
             "type":"opened","protocol":1,"chat_id":"chat-1","head_seq":head,"gap":gap,"scope":"act"
         });
         if ready {
-            assert_eq!(hello["capabilities"], json!(["chat_ready_v1"]));
+            assert_eq!(
+                hello["capabilities"],
+                json!(["chat_ready_v1", "chat_pages_v1"])
+            );
             opened["capabilities"] = json!(["chat_ready_v1"]);
+        }
+        if pages {
+            opened["capabilities"] = json!(["chat_ready_v1", "chat_pages_v1"]);
+            opened["claude_session_id"] = json!("session-1");
+            opened["runtime"] = json!(1);
         }
         send_frame(&mut socket, opened).await;
         (socket, hello)
@@ -656,6 +718,7 @@ async fn eighteen_mib_history_opens_on_an_old_agent() {
     .await;
     let snapshot = until(&mut rx, |s| s.can_reply).await;
     assert!(has_text(&snapshot, "Hello fixture"));
+    assert!(!snapshot.has_earlier);
     let handle = opening.await.unwrap().unwrap();
     handle.close();
 }
@@ -857,5 +920,590 @@ async fn connection_check_only_reconnects_for_a_missing_matching_pong() {
     send_frame(&mut reconnected, json!({"type":"ready"})).await;
     let quiet = until(&mut rx, |s| !s.reconnecting).await;
     assert!(quiet.can_reply && has_text(&quiet, "socket unchanged"));
+    handle.close();
+}
+
+fn paged_fixture() -> (Vec<Value>, usize, usize) {
+    use gitterm_core::chat::history::{history_payloads, parse_claude_transcript_timed};
+    let prompt = |content: &str| json!({"type":"user","message":{"content":content}});
+    let assistant = |content| json!({"type":"assistant","message":{"content":content}});
+    let delivery = "GitTerm delivery (not typed by the user):\nIdle worker report";
+    let result = |id: &str, output: &str, tool_use_result| {
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":id,"content":output}
+        ]},"toolUseResult":tool_use_result})
+    };
+    let queued = |prompt: &str| {
+        json!({"type":"attachment","attachment":{
+            "type":"queued_command","commandMode":"prompt","prompt":prompt
+        }})
+    };
+    let lines = [
+        prompt("First turn"),
+        assistant(json!([
+            {"type":"tool_use","name":"Agent","id":"background","input":{"description":"Inspect files"}}
+        ])),
+        result("background", "dispatched", json!({"status":"async_launched"})),
+        queued("Queued while the first turn works"),
+        queued("GitTerm delivery (not typed by the user):\nWorker report\nGenerated delivery"),
+        json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[
+            {"type":"text","text":"First answer"}
+        ]}}),
+        prompt(delivery),
+        prompt("Second turn"),
+        assistant(json!([{"type":"tool_use","name":"Read","id":"middle-read","input":{"file_path":"middle.txt"}}])),
+        result("middle-read", "middle file output", Value::Null),
+        assistant(json!([{"type":"text","text":"Second answer"}])),
+        prompt("Newest turn"),
+        prompt("<task-notification><tool-use-id>background</tool-use-id><status>completed</status><usage><subagent_tokens>17</subagent_tokens><tool_uses>2</tool_uses><duration_ms>3000</duration_ms></usage></task-notification>"),
+        assistant(json!([
+            {"type":"tool_use","name":"Read","id":"latest-read","input":{"file_path":"latest.txt"}}
+        ])),
+        result("latest-read", "new file output", Value::Null),
+        assistant(json!([{"type":"text","text":"Newest answer"}])),
+    ];
+    let text = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let events = history_payloads(parse_claude_transcript_timed(&text));
+    let start = |text: &str| {
+        events
+            .iter()
+            .position(|event| event["text"] == text)
+            .unwrap()
+    };
+    let middle = start(delivery);
+    let newest = start("Newest turn");
+    (events, middle, newest)
+}
+
+fn page(start: usize, events: &[Value], before: Option<&str>) -> Value {
+    json!({"type":"history","start":start,"events":events,"before":before})
+}
+
+#[tokio::test]
+async fn paged_history_and_live_events_match_full_replay_with_stable_ids() {
+    let (events, middle, newest) = paged_fixture();
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(&mut socket, page(newest, &events[newest..], Some("middle"))).await;
+    send_frame(&mut socket, standing(permission(5))).await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    let initial = until(&mut rx, |s| s.has_earlier && s.prompt.is_some()).await;
+    let speech_key = initial.reply_speech.unwrap().key;
+    let handle = opening.await.unwrap().unwrap();
+    let fragment_end = 1_006;
+    let stream = |seq| {
+        event(
+            seq,
+            json!({"type":"text_delta","data":if seq == fragment_end {
+                "live while loading"
+            } else {
+                "x"
+            }}),
+        )
+    };
+    let send_stream = async |socket: &mut warp::ws::WebSocket| {
+        for seq in 6..=fragment_end {
+            send_frame(socket, stream(seq)).await;
+        }
+    };
+
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    let request = server.history_request("session-1", Some("middle")).await;
+    let together = handle.load_earlier().await;
+    assert!(together.is_err());
+    assert!(server.history.try_recv().is_err());
+
+    send_stream(&mut socket).await;
+    until(&mut rx, |s| has_text(s, "live while loading")).await;
+    let mut earlier = page(middle, &events[middle..newest], Some("first"));
+    earlier["session_id"] = json!("session-1");
+    request.reply(200, earlier);
+    loading.await.unwrap().unwrap();
+    let two = rx.try_recv().expect("page is shown before returning");
+    assert!(two.has_earlier && has_text(&two, "Second turn"));
+    assert!(has_text(&two, "Idle worker report"));
+    assert!(has_text(&two, "live while loading"));
+    assert_eq!(two.prompt.as_ref().unwrap().request_id, "permission-1");
+    assert_eq!(two.reply_speech.as_ref().unwrap().key, speech_key);
+
+    let continuation = event(
+        fragment_end + 1,
+        json!({"type":"text_delta","data":" and still going"}),
+    );
+    send_frame(&mut socket, continuation.clone()).await;
+    let live = until(&mut rx, |s| has_text(s, "and still going")).await;
+
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    let request = server.history_request("session-1", Some("first")).await;
+    let mut earlier = page(0, &events[..middle], None);
+    earlier["session_id"] = json!("session-1");
+    request.reply(200, earlier);
+    loading.await.unwrap().unwrap();
+    let all = rx.try_recv().unwrap();
+    assert!(!all.has_earlier);
+    assert_eq!(all.prompt.as_ref().unwrap().request_id, "permission-1");
+    for row in &live.rows {
+        assert!(
+            all.rows
+                .iter()
+                .any(|loaded| loaded.id == row.id && loaded.markdown == row.markdown),
+            "row identity changed: {row:?}"
+        );
+    }
+    for fold in live.items.iter().filter_map(|item| match item {
+        ChatItem::Fold { fold } => Some(fold),
+        ChatItem::Row { .. } => None,
+    }) {
+        assert!(
+            all.items.iter().any(|item| {
+                matches!(item, ChatItem::Fold { fold: loaded } if loaded.id == fold.id)
+            }),
+            "fold identity changed: {fold:?}"
+        );
+    }
+
+    let (listen, mut full_rx) = listener();
+    let full_opening = server.open(listen);
+    let (mut full_socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(&mut full_socket, page(0, &events, None)).await;
+    send_frame(&mut full_socket, standing(permission(5))).await;
+    send_frame(&mut full_socket, json!({"type":"ready"})).await;
+    send_stream(&mut full_socket).await;
+    send_frame(&mut full_socket, continuation).await;
+    let full = until(&mut full_rx, |s| has_text(s, "and still going")).await;
+    assert_eq!(format!("{:?}", all.items), format!("{:?}", full.items));
+    assert_eq!(format!("{:?}", all.rows), format!("{:?}", full.rows));
+    assert_eq!(
+        format!("{:?}", all.reply_speech),
+        format!("{:?}", full.reply_speech)
+    );
+    assert_eq!(format!("{:?}", all.prompt), format!("{:?}", full.prompt));
+    assert!(all.rows.iter().any(|row| row
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("new file output"))));
+    assert!(
+        all.rows.iter().any(|row| row
+            .title
+            .as_deref()
+            .is_some_and(|t| t.contains("Inspect files") && t.contains("done"))),
+        "{:?}",
+        all.rows
+    );
+
+    drop(socket);
+    until(&mut rx, |s| s.reconnecting).await;
+    let (mut resumed, hello) = server
+        .accept_with_pages(true, true, fragment_end + 1, false)
+        .await;
+    assert_eq!(hello["after_seq"], fragment_end + 1);
+    send_frame(&mut resumed, standing(permission(5))).await;
+    send_frame(&mut resumed, json!({"type":"ready"})).await;
+    let resumed = until(&mut rx, |s| s.can_reply).await;
+    assert_eq!(format!("{:?}", resumed.items), format!("{:?}", all.items));
+    full_opening.await.unwrap().unwrap().close();
+    handle.close();
+}
+
+#[tokio::test]
+async fn an_old_agent_reply_is_refused_and_retry_preserves_partial_answers() {
+    let (events, _, newest) = paged_fixture();
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(
+        &mut socket,
+        page(newest, &events[newest..], Some("earlier")),
+    )
+    .await;
+    send_frame(&mut socket, standing(question(5))).await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    until(&mut rx, |s| s.prompt.is_some()).await;
+    let handle = opening.await.unwrap().unwrap();
+    handle
+        .answer("question-1".into(), Decision::Choose("One".into()))
+        .await
+        .unwrap();
+    let second = |s: &ChatSnapshot| {
+        matches!(&s.prompt,
+            Some(PromptView { kind: PromptKind::Question {question, ..}, .. }) if question == "Second?"
+        )
+    };
+    let partial = until(&mut rx, second).await;
+    let load = || {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.load_earlier().await })
+    };
+    let bad = load();
+    let request = server.history_request("session-1", Some("earlier")).await;
+    request.reply(200, json!({"session_id":"session-1","events":events}));
+    assert!(matches!(
+        bad.await.unwrap(),
+        Err(MobileError::Protocol { .. })
+    ));
+    assert!(rx.try_recv().is_err());
+
+    let good = load();
+    let request = server.history_request("session-1", Some("earlier")).await;
+    let mut earlier = page(0, &events[..newest], None);
+    earlier["session_id"] = json!("session-1");
+    request.reply(200, earlier);
+    good.await.unwrap().unwrap();
+    let prepended = rx.try_recv().unwrap();
+    assert!(second(&prepended));
+    assert_eq!(prepended.status, partial.status);
+    assert_eq!(prepended.can_reply, partial.can_reply);
+    handle.close();
+}
+
+#[tokio::test]
+async fn conflict_keeps_running_chat_on_screen_until_fresh_history_is_ready() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(
+        &mut socket,
+        page(1, history().as_array().unwrap(), Some("earlier")),
+    )
+    .await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    until(&mut rx, |s| s.has_earlier && s.can_reply).await;
+    let handle = opening.await.unwrap().unwrap();
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    let request = server.history_request("session-1", Some("earlier")).await;
+    request.reply(409, json!({"error":"history_changed"}));
+    let (mut fresh, hello) = server.accept_with_pages(true, true, 5, false).await;
+    assert!(hello["after_seq"].is_null());
+    let waiting = until(&mut rx, |s| s.reconnecting).await;
+    assert!(has_text(&waiting, "Hello fixture"));
+    assert!(!loading.is_finished());
+    send_frame(
+        &mut fresh,
+        page(
+            0,
+            &[json!({"type":"user_prompt","text":"Replacement"})],
+            None,
+        ),
+    )
+    .await;
+    send_frame(&mut fresh, json!({"type":"ready"})).await;
+    assert!(matches!(
+        loading.await.unwrap(),
+        Err(MobileError::Server { status: 409, .. })
+    ));
+    let replaced = rx.try_recv().unwrap();
+    assert!(has_text(&replaced, "Replacement"));
+    assert!(!has_text(&replaced, "Hello fixture"));
+    assert!(!replaced.has_earlier && replaced.can_reply);
+    handle.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_history_refuses_replies_while_an_update_is_still_being_shown() {
+    struct Slow(
+        std::sync::mpsc::Sender<()>,
+        std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    );
+    impl ChatListener for Slow {
+        fn on_settings(&self, _: Option<gitterm_mobile::LiveClaudeSettings>) {}
+        fn on_update(&self, snapshot: ChatSnapshot) {
+            if !snapshot.reconnecting && has_text(&snapshot, "slow update") {
+                self.0.send(()).unwrap();
+                let _ = self.1.lock().unwrap().recv();
+            }
+        }
+    }
+    let (showing, shown) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let mut server = ScriptedPhone::new(true);
+    let opening = server.open(Box::new(Slow(showing, std::sync::Mutex::new(released))));
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    let first = page(1, history().as_array().unwrap(), Some("earlier"));
+    send_frame(&mut socket, first).await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    let handle = opening.await.unwrap().unwrap();
+    send_frame(
+        &mut socket,
+        event(6, json!({"type":"text_delta","data":"slow update"})),
+    )
+    .await;
+    tokio::task::spawn_blocking(move || shown.recv().unwrap())
+        .await
+        .unwrap();
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    let request = server.history_request("session-1", Some("earlier")).await;
+    request.reply(409, json!({"error":"history_changed"}));
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // The fixture has no send route: a reply that is let through fails differently.
+        while !matches!(handle.interrupt().await, Err(MobileError::ReadOnly)) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    drop(release);
+    assert!(refused.is_ok(), "the replaced chat stayed writable");
+    handle.close();
+    let _ = loading.await.unwrap();
+}
+
+#[tokio::test]
+async fn conflict_reports_the_first_failure_and_stops_after_three_fresh_opens() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(
+        &mut socket,
+        page(1, history().as_array().unwrap(), Some("earlier")),
+    )
+    .await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    let handle = opening.await.unwrap().unwrap();
+    let initial = until(&mut rx, |s| s.can_reply).await;
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    server
+        .history_request("session-1", Some("earlier"))
+        .await
+        .reply(409, json!({"error":"history_changed"}));
+    let waiting = until(&mut rx, |s| s.reconnecting).await;
+    assert!(!waiting.can_reply);
+    assert_eq!(waiting.rows[0].id, initial.rows[0].id);
+    let (fresh, hello) = server.accept_with_pages(true, true, 5, false).await;
+    assert!(hello["after_seq"].is_null(), "{hello}");
+    drop(fresh);
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), loading)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(MobileError::Connection { .. })
+    ));
+    for _ in 1..3 {
+        let (fresh, hello) = server.accept_with_pages(true, true, 5, false).await;
+        assert!(hello["after_seq"].is_null(), "{hello}");
+        assert!(rx.try_recv().is_err());
+        drop(fresh);
+    }
+    let failed = until(&mut rx, |s| !s.reconnecting).await;
+    assert!(!failed.can_reply);
+    assert!(has_text(&failed, "three attempts"));
+    assert_eq!(failed.rows[0].id, initial.rows[0].id);
+    handle.close();
+}
+
+#[tokio::test]
+async fn invalid_fresh_history_fails_visibly_and_close_cancels_a_pending_reload() {
+    for close in [false, true] {
+        let mut server = ScriptedPhone::new(true);
+        let (listen, mut rx) = listener();
+        let opening = server.open(listen);
+        let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+        send_frame(
+            &mut socket,
+            page(1, history().as_array().unwrap(), Some("earlier")),
+        )
+        .await;
+        send_frame(&mut socket, json!({"type":"ready"})).await;
+        let handle = opening.await.unwrap().unwrap();
+        until(&mut rx, |s| s.can_reply).await;
+        let loading = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.load_earlier().await }
+        });
+        server
+            .history_request("session-1", Some("earlier"))
+            .await
+            .reply(409, json!({"error":"history_changed"}));
+        let (mut fresh, hello) = server.accept_with_pages(true, true, 5, false).await;
+        assert!(hello["after_seq"].is_null());
+        assert!(!until(&mut rx, |s| s.reconnecting).await.can_reply);
+        if close {
+            handle.close();
+        } else {
+            send_frame(
+                &mut fresh,
+                json!({"type":"error","message":"Bad fresh history"}),
+            )
+            .await;
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), loading)
+            .await
+            .unwrap()
+            .unwrap();
+        if close {
+            assert!(matches!(result, Err(MobileError::Closed)));
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert!(matches!(result, Err(MobileError::Protocol { .. })));
+            let failed = until(&mut rx, |s| !s.reconnecting).await;
+            assert!(has_text(&failed, "Bad fresh history") && has_text(&failed, "Hello fixture"));
+            assert!(!failed.can_reply);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_page_keeps_the_socket_failure_warning() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(
+        &mut socket,
+        page(1, history().as_array().unwrap(), Some("earlier")),
+    )
+    .await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    let handle = opening.await.unwrap().unwrap();
+    send_frame(
+        &mut socket,
+        json!({"type":"error","message":"Fixture socket failure"}),
+    )
+    .await;
+    let failure = until(&mut rx, |s| has_text(s, "Fixture socket failure")).await;
+    let warning = failure.rows.last().unwrap();
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    server
+        .history_request("session-1", Some("earlier"))
+        .await
+        .reply(
+            200,
+            json!({
+                "session_id":"session-1","start":0,"before":null,"events":[
+                    {"type":"user_prompt","text":"Older fixture"}
+                ]
+            }),
+        );
+    loading.await.unwrap().unwrap();
+    let refreshed = rx.try_recv().unwrap();
+    assert!(has_text(&refreshed, "Older fixture"));
+    let retained = refreshed.rows.last().unwrap();
+    assert_eq!(retained.id, warning.id);
+    assert_eq!(retained.markdown, warning.markdown);
+    assert!(!refreshed.can_reply);
+    handle.close();
+}
+
+#[tokio::test]
+async fn stopped_chat_pages_and_discards_a_late_reply_after_close() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let client = server.client.clone();
+    let opening = tokio::spawn(async move { client.open_chat("session-2".into(), listen).await });
+    let request = server.history_request("session-2", None).await;
+    request.reply(
+        200,
+        json!({"session_id":"session-2","start":2,"before":"older","events":[
+            {"type":"user_prompt","text":"Newest saved turn"}
+        ]}),
+    );
+    let handle = opening.await.unwrap().unwrap();
+    let open = rx.try_recv().unwrap();
+    assert!(open.has_earlier && !open.can_reply && open.state == ChatState::Stopped);
+    let load = || {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.load_earlier().await })
+    };
+    let loading = load();
+    let request = server.history_request("session-2", Some("older")).await;
+    request.reply(
+        200,
+        json!({"session_id":"session-2","start":1,"before":"first","events":[
+            {"type":"user_prompt","text":"Older saved turn"}
+        ]}),
+    );
+    loading.await.unwrap().unwrap();
+    let older = rx.try_recv().unwrap();
+    assert!(older.has_earlier && has_text(&older, "Older saved turn"));
+    assert_eq!(older.rows.last().unwrap().id, open.rows[0].id);
+
+    let loading = load();
+    let request = server.history_request("session-2", Some("first")).await;
+    request.reply(409, json!({"error":"history_changed"}));
+    let request = server.history_request("session-2", None).await;
+    handle.close();
+    assert!(matches!(
+        handle.load_earlier().await,
+        Err(MobileError::Closed)
+    ));
+    request.reply(
+        200,
+        json!({"session_id":"session-2","start":0,"before":null,"events":[
+            {"type":"user_prompt","text":"Late reply"}
+        ]}),
+    );
+    assert!(matches!(loading.await.unwrap(), Err(MobileError::Closed)));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_gap_reloads_history_and_invalidates_an_inflight_page() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept_with_pages(true, true, 5, false).await;
+    send_frame(
+        &mut socket,
+        page(1, history().as_array().unwrap(), Some("earlier")),
+    )
+    .await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    until(&mut rx, |s| s.has_earlier).await;
+    let handle = opening.await.unwrap().unwrap();
+    let loading = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.load_earlier().await }
+    });
+    let request = server.history_request("session-1", Some("earlier")).await;
+    send_frame(&mut socket, json!({"type":"gap"})).await;
+    let (mut fresh, hello) = server.accept_with_pages(true, true, 8, false).await;
+    assert!(hello["after_seq"].is_null());
+    send_frame(
+        &mut fresh,
+        page(
+            1,
+            &[json!({"type":"user_prompt","text":"After gap"})],
+            Some("earlier"),
+        ),
+    )
+    .await;
+    send_frame(&mut fresh, json!({"type":"ready"})).await;
+    until(&mut rx, |s| s.can_reply && has_text(s, "After gap")).await;
+
+    // Same apparent cursor and adjacent offset, so generation must reject it.
+    request.reply(
+        200,
+        json!({"session_id":"session-1","start":0,"before":null,"events":[
+            {"type":"user_prompt","text":"Stale prefix"}
+        ]}),
+    );
+    assert!(loading.await.unwrap().is_err());
+    assert!(rx.try_recv().is_err());
     handle.close();
 }

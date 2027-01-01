@@ -76,6 +76,35 @@ replay. Live socket events remain
 Standing events on attach have `redelivered:true`; reconnects retain the existing
 sequence and gap behavior. Neither history nor redelivery triggers a push.
 
+## Claude history pages
+
+Native clients offer `chat_pages_v1` in the socket hello and in the
+`X-GitTerm-Phone-Capabilities` header on history requests. For a Claude socket
+the agent confirms it in `opened.capabilities` and sends the newest history
+page. A saved Claude chat starts with the newest page from
+`GET /api/history?session=<id>` with that header.
+
+Paged answers add `start` and `before` to the existing history shape. `start`
+is the zero-based position of the page's first event in the complete
+transcript. `before` is always present. A string is the opaque continuation
+for the immediately preceding page, and `null` means the transcript starts
+here. The phone passes the string back as `GET /api/history?session=<id>&before=<cursor>`
+with the same header. It rejects a continuation response missing `before`.
+Pages contain whole top-level turns, with targets of 1 MB and 400 events.
+An oversized turn is returned whole. Prompts queued into a running turn and
+worker deliveries within it stay in that turn's page.
+
+The cursor binds the session and the event at the boundary. If the history
+changes at that boundary, the agent responds with HTTP 409 and
+`{"error":"history_changed"}`. The phone keeps the displayed transcript
+while it reloads the newest page. Loading earlier adds to the displayed
+transcript and leaves the live socket's sequence cursor and pending input in
+place. A socket resume from that cursor keeps the pages already displayed.
+
+Without negotiation, Claude history uses the existing full-history shape.
+Codex and other ACP chats keep their full buffered history and do not send
+paging fields.
+
 ## Socket attachment and liveness
 
 Native clients offer `chat_ready_v1` in the socket hello's `capabilities` array.

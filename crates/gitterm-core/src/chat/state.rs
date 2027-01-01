@@ -1375,7 +1375,7 @@ pub fn submit_queues(
     backend.is_native() && process_running && matches!(state, AgentSessionState::Streaming)
 }
 
-fn merge_fragment(last: &mut HarnessEvent, next: &HarnessEvent) -> bool {
+pub fn merge_fragment(last: &mut HarnessEvent, next: &HarnessEvent) -> bool {
     use HarnessEvent as H;
     match (last, next) {
         (H::TextDelta(a), H::TextDelta(b)) | (H::ThinkingDelta(a), H::ThinkingDelta(b)) => {

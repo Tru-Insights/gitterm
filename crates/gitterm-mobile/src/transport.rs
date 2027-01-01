@@ -1,3 +1,4 @@
+use crate::projection::HistoryPage;
 use crate::*;
 use hyper::{
     body::{to_bytes, HttpBody},
@@ -70,6 +71,7 @@ impl AsyncWrite for Counted {
 const CHAT_SOCKET_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(crate) const CHAT_READY: &str = "chat_ready_v1";
+pub(crate) const CHAT_PAGES: &str = "chat_pages_v1";
 
 pub(crate) fn socket_disconnected() -> MobileError {
     MobileError::Connection {
@@ -207,6 +209,35 @@ impl Transport {
         body: Option<Value>,
         capabilities: PhoneCapabilities,
     ) -> Result<Value> {
+        self.request_with_offer(method, url, body, capabilities.ids())
+            .await
+    }
+
+    pub async fn history(&self, session: &str, before: Option<&str>) -> Result<HistoryPage> {
+        let mut url = self.url("api/history")?;
+        url.query_pairs_mut().append_pair("session", session);
+        if let Some(before) = before {
+            url.query_pairs_mut().append_pair("before", before);
+        }
+        let frame = self
+            .request_with_offer("GET", url, None, vec![CHAT_PAGES])
+            .await?;
+        if frame["session_id"] != session {
+            return Err(protocol("server returned history for another session"));
+        }
+        let required = before.is_some();
+        tokio::task::spawn_blocking(move || HistoryPage::decode(&frame, required))
+            .await
+            .map_err(|_| protocol("history decode failed"))?
+    }
+
+    async fn request_with_offer(
+        &self,
+        method: &str,
+        url: Url,
+        body: Option<Value>,
+        offered: Vec<&str>,
+    ) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let (mut sender, connection_task) =
                 hyper::client::conn::handshake(self.stream().await?)
@@ -225,7 +256,6 @@ impl Transport {
                         &url[url::Position::BeforeHost..url::Position::AfterPort],
                     )
                     .header("content-type", "application/json");
-                let offered = capabilities.ids();
                 if !offered.is_empty() {
                     request = request.header("x-gitterm-phone-capabilities", offered.join(", "));
                 }
@@ -517,6 +547,7 @@ impl Transport {
         id: &str,
         after_seq: Option<u64>,
         capabilities: PhoneCapabilities,
+        reached: &mut bool,
     ) -> Result<(Socket, Value)> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let mut url = self.url("api/ws")?;
@@ -531,10 +562,12 @@ impl Transport {
                 max_message_size: Some(CHAT_SOCKET_LIMIT),
                 ..WebSocketConfig::default()
             };
+            let io = self.stream().await?;
+            *reached = true;
             let (mut socket, _) = tokio_tungstenite::client_async_with_config(
                 url.as_str(),
                 Counted {
-                    io: self.stream().await?,
+                    io,
                     received: Arc::default(),
                 },
                 Some(config),
@@ -543,9 +576,9 @@ impl Transport {
             .map_err(connection)?;
             let mut hello =
                 json!({"type":"hello", "token":self.token, "chat_id":id, "after_seq":after_seq});
-            // An agent without it leaves it out of `opened.capabilities`.
+            // Agents confirm these optional offers in `opened.capabilities`.
             let mut offered = capabilities.ids();
-            offered.push(CHAT_READY);
+            offered.extend([CHAT_READY, CHAT_PAGES]);
             hello["capabilities"] = json!(offered);
             socket
                 .send(tokio_tungstenite::tungstenite::Message::Text(

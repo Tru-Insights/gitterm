@@ -18,7 +18,13 @@ pub const START_CAPABILITY: &str = "chat_start_v1";
 pub const SETTINGS_CAPABILITY: &str = "chat_settings_v1";
 pub use crate::remote::metadata::PHONE_CAPABILITIES as CAPABILITIES_HEADER;
 pub const READY_CAPABILITY: &str = "chat_ready_v1";
-pub const CAPABILITIES: &[&str] = &[START_CAPABILITY, SETTINGS_CAPABILITY, READY_CAPABILITY];
+pub const PAGES_CAPABILITY: &str = "chat_pages_v1";
+pub const CAPABILITIES: &[&str] = &[
+    START_CAPABILITY,
+    SETTINGS_CAPABILITY,
+    READY_CAPABILITY,
+    PAGES_CAPABILITY,
+];
 
 pub fn require_start(phone: &PhoneInfo) -> Result<(), &'static str> {
     phone.scope.may_send_commands()?;

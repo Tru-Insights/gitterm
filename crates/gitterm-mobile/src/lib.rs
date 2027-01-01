@@ -13,21 +13,21 @@ mod voice;
 pub use voice::*;
 
 use futures_util::{SinkExt, StreamExt};
-use projection::{Projection, ReconnectProgress};
+use projection::{HistoryPage, PageReplay, Projection, RebuiltPage, ReconnectProgress};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::time::{sleep, sleep_until, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::Message;
-use transport::{socket_disconnected, socket_error, Socket, Transport, CHAT_READY};
+use transport::{socket_disconnected, socket_error, Socket, Transport, CHAT_PAGES, CHAT_READY};
 
 uniffi::setup_scaffolding!();
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
 pub enum MobileError {
     #[error("Invalid input: {message}")]
     InvalidInput { message: String },
@@ -169,6 +169,8 @@ pub struct ChatSnapshot {
     pub state: ChatState,
     pub can_reply: bool,
     pub reconnecting: bool,
+    #[uniffi(default = false)]
+    pub has_earlier: bool,
 }
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum Decision {
@@ -311,38 +313,36 @@ impl Client {
                 message: "unknown chat id".into(),
             })?;
         let mut projection = Projection::default();
-        let listener: Arc<dyn ChatListener> = listener.into();
-        if !entry.running {
+        let publication = Arc::new(Publication::new(listener.into()));
+        let capabilities = catalog.capabilities;
+        let (check, checks) = if entry.running {
+            let (tx, rx) = mpsc::channel(1);
+            (Some(tx), Some(rx))
+        } else {
             let session = entry
                 .session
                 .ok_or_else(|| protocol("stopped chat has no session id"))?;
-            let mut url = self.transport.url("api/history")?;
-            url.query_pairs_mut().append_pair("session", &session);
-            let history = self.transport.request_url("GET", url, None).await?;
-            projection.history(&history["events"])?;
+            let history = self.transport.history(&session, None).await?;
+            projection.show_history(history);
+            projection.session = Some(session);
             projection.stopped = true;
-            listener.on_update(projection.snapshot());
-            return Ok(Arc::new(ChatHandle {
-                transport: self.transport.clone(),
-                id,
-                projection: Arc::new(Mutex::new(projection)),
-                listener: listener.clone(),
-                closed: AtomicBool::new(false),
-                task: std::sync::Mutex::new(None),
-                check: None,
-            }));
-        }
-        let capabilities = catalog.capabilities;
-        let (check, checks) = mpsc::channel(1);
+            let _publication = publication.lock.lock().await;
+            let snapshot = projection.snapshot();
+            publication.publish(|listener| listener.on_update(snapshot))?;
+            (None, None)
+        };
         let handle = Arc::new(ChatHandle {
             transport: self.transport.clone(),
             id: id.clone(),
             projection: Arc::new(Mutex::new(projection)),
-            listener: listener.clone(),
-            closed: AtomicBool::new(false),
+            publication: publication.clone(),
             task: std::sync::Mutex::new(None),
-            check: Some(check),
+            check,
+            paging: Mutex::new(()),
         });
+        let Some(checks) = checks else {
+            return Ok(handle);
+        };
         let state = handle.projection.clone();
         let transport = self.transport.clone();
         let (first, shown) = oneshot::channel();
@@ -351,7 +351,7 @@ impl Client {
                 transport,
                 id,
                 state,
-                listener,
+                publication,
                 (checks, first),
                 capabilities,
                 CHAT_IDLE_TIMEOUT,
@@ -530,16 +530,135 @@ pub struct ChatHandle {
     transport: Arc<Transport>,
     id: String,
     projection: Arc<Mutex<Projection>>,
-    closed: AtomicBool,
-    listener: Arc<dyn ChatListener>,
+    publication: Arc<Publication>,
     task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     check: Option<mpsc::Sender<()>>,
+    paging: Mutex<()>,
 }
-impl ChatHandle {
-    async fn writable(&self) -> Result<()> {
+
+struct Publication {
+    lock: Mutex<()>,
+    closed: AtomicBool,
+    closed_signal: Notify,
+    listener: Arc<dyn ChatListener>,
+}
+
+impl Publication {
+    fn new(listener: Arc<dyn ChatListener>) -> Self {
+        Self {
+            lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            closed_signal: Notify::new(),
+            listener,
+        }
+    }
+
+    fn check_open(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(MobileError::Closed);
         }
+        Ok(())
+    }
+
+    // Callers hold the publication lock and have released the projection.
+    fn publish(&self, callback: impl FnOnce(&dyn ChatListener)) -> Result<()> {
+        self.check_open()?;
+        callback(self.listener.as_ref());
+        Ok(())
+    }
+}
+
+impl ChatHandle {
+    fn check_history_generation(&self, model: &Projection, generation: u64) -> Result<()> {
+        self.publication.check_open()?;
+        if model.history_generation != generation {
+            return Err(protocol("The chat was reloaded while requesting history"));
+        }
+        Ok(())
+    }
+
+    fn check_page(&self, model: &Projection, generation: u64, before: &str) -> Result<()> {
+        self.check_history_generation(model, generation)?;
+        if model.reload_required || model.before.as_deref() != Some(before) {
+            return Err(protocol("The history cursor changed while loading"));
+        }
+        Ok(())
+    }
+
+    async fn prepend_page(
+        &self,
+        page: HistoryPage,
+        generation: u64,
+        before: &str,
+        rebuild: impl FnOnce(PageReplay) -> RebuiltPage + Send + 'static,
+    ) -> Result<()> {
+        let replay = {
+            let model = self.projection.lock().await;
+            self.check_page(&model, generation, before)?;
+            model.page_replay(page)?
+        };
+        let rebuilt = tokio::task::spawn_blocking(move || rebuild(replay))
+            .await
+            .map_err(|_| protocol("Could not rebuild the chat transcript"))?;
+        let publication = self.publication.lock.lock().await;
+        let mut model = self.projection.lock().await;
+        self.check_page(&model, generation, before)?;
+        let previous = model.install_page(rebuilt);
+        let snapshot = model.snapshot();
+        drop(model);
+        let result = self
+            .publication
+            .publish(|listener| listener.on_update(snapshot));
+        drop(publication);
+        tokio::task::spawn_blocking(move || drop(previous));
+        result
+    }
+
+    async fn reload_history(&self, session: &str, generation: u64) -> Result<()> {
+        {
+            let mut model = self.projection.lock().await;
+            self.check_history_generation(&model, generation)?;
+            if !model.stopped {
+                let check = self.check.as_ref().ok_or(MobileError::Closed)?;
+                let changed = !model.reconnecting;
+                // Refuse replies at once, before waiting for an update being shown.
+                let ready = model.require_reload();
+                drop(model);
+                let _ = check.try_send(());
+                if changed {
+                    let _publication = self.publication.lock.lock().await;
+                    let snapshot = self.projection.lock().await.snapshot();
+                    self.publication
+                        .publish(|listener| listener.on_update(snapshot))?;
+                }
+                let closed = self.publication.closed_signal.notified();
+                self.publication.check_open()?;
+                return tokio::select! {
+                    _ = closed => Err(MobileError::Closed),
+                    result = ready => result.map_err(|_| socket_disconnected())?,
+                };
+            }
+        }
+        let page = self.transport.history(session, None).await?;
+        let mut staged = Projection::default();
+        staged.session = Some(session.to_owned());
+        staged.show_history(page);
+        let _publication = self.publication.lock.lock().await;
+        let mut model = self.projection.lock().await;
+        self.check_history_generation(&model, generation)?;
+        if staged.lost_history_of(&model) {
+            return Err(protocol("The chat history could not be reloaded"));
+        }
+        model.show_history_from_stopped(staged);
+        model.history_generation = generation.wrapping_add(1);
+        let snapshot = model.snapshot();
+        drop(model);
+        self.publication
+            .publish(|listener| listener.on_update(snapshot))
+    }
+
+    async fn writable(&self) -> Result<()> {
+        self.publication.check_open()?;
         if !self.projection.lock().await.can_reply() {
             return Err(MobileError::ReadOnly);
         }
@@ -549,10 +668,59 @@ impl ChatHandle {
 #[uniffi::export(async_runtime = "tokio")]
 impl ChatHandle {
     pub async fn download_recording(&self, id: String) -> Result<String> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(MobileError::Closed);
-        }
+        self.publication.check_open()?;
         self.transport.download_recording(&id).await
+    }
+
+    /// Add one page to the visible transcript, including for a stopped chat.
+    pub async fn load_earlier(&self) -> Result<()> {
+        self.publication.check_open()?;
+        let _paging = self
+            .paging
+            .try_lock()
+            .map_err(|_| MobileError::InvalidInput {
+                message: "An earlier page is already loading".into(),
+            })?;
+        let (session, before, generation) = {
+            let model = self.projection.lock().await;
+            self.publication.check_open()?;
+            let before = model
+                .before
+                .clone()
+                .ok_or_else(|| MobileError::InvalidInput {
+                    message: "There is no earlier page".into(),
+                })?;
+            self.check_page(&model, model.history_generation, &before)?;
+            let session = model
+                .session
+                .clone()
+                .ok_or_else(|| protocol("missing history session"))?;
+            (session, before, model.history_generation)
+        };
+        let response = self.transport.history(&session, Some(&before)).await;
+        {
+            let model = self.projection.lock().await;
+            self.check_page(&model, generation, &before)?;
+        }
+        let result = match response {
+            Ok(page) => {
+                self.prepend_page(page, generation, &before, PageReplay::build)
+                    .await
+            }
+            Err(MobileError::Server {
+                status: 409,
+                message,
+            }) if message == "history_changed" => self
+                .reload_history(&session, generation)
+                .await
+                .and(Err(MobileError::Server {
+                    status: 409,
+                    message,
+                })),
+            Err(error) => Err(error),
+        };
+        self.publication.check_open()?;
+        result
     }
     pub async fn send(&self, text: String) -> Result<()> {
         self.writable().await?;
@@ -572,17 +740,22 @@ impl ChatHandle {
             .await
     }
     pub async fn answer(&self, request_id: String, decision: Decision) -> Result<()> {
-        self.writable().await?;
-        let decision = self
-            .projection
-            .lock()
-            .await
-            .decision(&request_id, decision)?;
+        let publication = self.publication.lock.lock().await;
+        self.publication.check_open()?;
+        let mut model = self.projection.lock().await;
+        if !model.can_reply() {
+            return Err(MobileError::ReadOnly);
+        }
+        let decision = model.decision(&request_id, decision)?;
         let Some(decision) = decision else {
-            let snapshot = self.projection.lock().await.snapshot();
-            self.listener.on_update(snapshot);
-            return Ok(());
+            let snapshot = model.snapshot();
+            drop(model);
+            return self
+                .publication
+                .publish(|listener| listener.on_update(snapshot));
         };
+        drop(model);
+        drop(publication);
         self.transport
             .action(
                 &self.id,
@@ -602,7 +775,8 @@ impl ChatHandle {
         }
     }
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.publication.closed.store(true, Ordering::Release);
+        self.publication.closed_signal.notify_waiters();
         if let Some(task) = self.task.lock().expect("task lock").take() {
             task.abort();
         }
@@ -649,20 +823,31 @@ fn rejected_frame(value: &Value) -> MobileError {
     )
 }
 
+struct Opening {
+    idle_timeout: Duration,
+    chat_settings: bool,
+    reloading: bool,
+}
+
 async fn attach(
     (mut socket, opened): (Socket, Value),
     state: &Mutex<Projection>,
     after_seq: &mut Option<u64>,
     progress: &mut ReconnectProgress,
-    idle_timeout: Duration,
-) -> Result<Socket> {
+    publication: &Publication,
+    options: Opening,
+) -> Result<Option<Socket>> {
     if opened["gap"] == true {
         *after_seq = None;
     }
     let fresh = after_seq.is_none();
-    let ready = opened["capabilities"]
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == CHAT_READY));
+    let supports = |capability: &str| {
+        opened["capabilities"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == capability))
+    };
+    let ready = supports(CHAT_READY);
+    let pages = supports(CHAT_PAGES);
     let received = socket.get_ref().received.clone();
     let mut staged = fresh.then(Projection::default);
     let mut standing = Vec::new();
@@ -683,10 +868,16 @@ async fn attach(
                 let value = frame_json(&message)?;
                 match value["type"].as_str() {
                     Some("history") if !got_history => {
-                        staged
-                            .as_mut()
-                            .expect("fresh open")
-                            .history(&value["events"])?;
+                        let model = staged.as_mut().expect("fresh open");
+                        let history = if pages {
+                            if value["before"].is_string() && model.session.is_none() {
+                                return Err(protocol("missing history session"));
+                            }
+                            HistoryPage::decode(&value, true)?
+                        } else {
+                            HistoryPage::legacy(&value["events"])?
+                        };
+                        model.show_history(history);
                         got_history = true;
                         if !ready {
                             return Ok(());
@@ -719,7 +910,7 @@ async fn attach(
             let before = received.load(Ordering::Relaxed);
             tokio::select! {
                 result = &mut opening => break result?,
-                _ = sleep(idle_timeout) => {
+                _ = sleep(options.idle_timeout) => {
                     if received.load(Ordering::Relaxed) == before {
                         return Err(socket_disconnected());
                     }
@@ -727,12 +918,20 @@ async fn attach(
             }
         }
     }
+    let _publication = publication.lock.lock().await;
     let mut model = state.lock().await;
-    if let Some(staged) = staged {
+    if model.reload_required && !options.reloading {
+        // This opening transaction began before the cursor was invalidated.
+        return Ok(None);
+    }
+    let mut reload_reply = None;
+    if let Some(mut staged) = staged {
         if staged.lost_history_of(&model) {
             return Err(protocol("The chat history could not be reloaded"));
         }
         model.save_progress(progress);
+        reload_reply = model.take_reload_reply();
+        staged.history_generation = model.history_generation.wrapping_add(1);
         *model = staged;
     } else {
         model.opened(&opened, false)?;
@@ -746,19 +945,30 @@ async fn attach(
     }
     model.connected = true;
     model.reconnecting = false;
-    Ok(socket)
+    let settings = options.chat_settings.then(|| model.settings.clone());
+    let snapshot = model.snapshot();
+    drop(model);
+    if let Some(settings) = settings {
+        publication.publish(|listener| listener.on_settings(settings))?;
+    }
+    publication.publish(|listener| listener.on_update(snapshot))?;
+    if let Some(reply) = reload_reply {
+        let _ = reply.send(Ok(()));
+    }
+    Ok(Some(socket))
 }
 
 enum SocketEnd {
     Disconnected,
     Gap,
     Stopped,
+    Reload,
 }
 
 async fn watch_socket(
     mut socket: Socket,
     state: &Mutex<Projection>,
-    listener: &dyn ChatListener,
+    publication: &Publication,
     checks: &mut mpsc::Receiver<()>,
     progress: &mut ReconnectProgress,
     idle_timeout: Duration,
@@ -773,6 +983,9 @@ async fn watch_socket(
             biased;
             _ = sleep_until(deadline) => return Ok(SocketEnd::Disconnected),
             Some(()) = checks.recv() => {
+                if state.lock().await.reload_required {
+                    return Ok(SocketEnd::Reload);
+                }
                 if probe.is_none() {
                     ping_id = ping_id.wrapping_add(1);
                     let bytes = ping_id.to_be_bytes();
@@ -804,14 +1017,19 @@ async fn watch_socket(
         if !frame.is_text() {
             continue;
         }
-        let value = frame_json(&frame)?;
+        let decoded = frame_json(&frame);
+        let _publication = publication.lock.lock().await;
         let mut model = state.lock().await;
+        if model.reload_required {
+            return Ok(SocketEnd::Reload);
+        }
+        let value = decoded?;
         match value["type"].as_str() {
             Some("settings") if chat_settings => {
                 if model.update_settings(&value, "seq")? {
                     let settings = model.settings.clone();
                     drop(model);
-                    listener.on_settings(settings);
+                    publication.publish(|listener| listener.on_settings(settings))?;
                 }
                 continue;
             }
@@ -837,7 +1055,7 @@ async fn watch_socket(
         let stopped = model.stopped;
         let snapshot = model.snapshot();
         drop(model);
-        listener.on_update(snapshot);
+        publication.publish(|listener| listener.on_update(snapshot))?;
         if stopped {
             return Ok(SocketEnd::Stopped);
         }
@@ -848,7 +1066,7 @@ async fn receive(
     transport: Arc<Transport>,
     id: String,
     state: Arc<Mutex<Projection>>,
-    listener: Arc<dyn ChatListener>,
+    publication: Arc<Publication>,
     (mut checks, first): (mpsc::Receiver<()>, oneshot::Sender<Result<()>>),
     capabilities: PhoneCapabilities,
     idle_timeout: Duration,
@@ -859,60 +1077,99 @@ async fn receive(
     let mut delay = MIN_BACKOFF;
     // Answers `open_chat` once: the chat is on screen, or it could not be opened.
     let mut first = Some(first);
+    let mut was_reloading = false;
     let failure = loop {
-        let connected = transport.connect(&id, after_seq, capabilities).await;
-        // Being offline never ends a chat that is already on screen.
-        let reached = connected.is_ok();
-        let attached = match connected {
-            Ok(opened) => attach(opened, &state, &mut after_seq, &mut progress, idle_timeout).await,
+        let reloading = state.lock().await.reload_required;
+        if reloading {
+            after_seq = None;
+            if !was_reloading {
+                attempts = 0;
+            }
+        }
+        was_reloading = reloading;
+        let mut reached = false;
+        let attached = match transport
+            .connect(&id, after_seq, capabilities, &mut reached)
+            .await
+        {
+            Ok(opened) => {
+                attach(
+                    opened,
+                    &state,
+                    &mut after_seq,
+                    &mut progress,
+                    &publication,
+                    Opening {
+                        idle_timeout,
+                        chat_settings: capabilities.chat_settings,
+                        reloading,
+                    },
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
-        match attached {
-            Ok(socket) => {
-                let (snapshot, settings) = {
-                    let model = state.lock().await;
-                    (model.snapshot(), model.settings.clone())
-                };
-                if capabilities.chat_settings {
-                    listener.on_settings(settings);
+        if let Err(error) = &attached {
+            if !reloading && state.lock().await.reload_required {
+                continue;
+            }
+            if reloading {
+                if let Some(shown) = state.lock().await.take_reload_reply() {
+                    let _ = shown.send(Err(error.clone()));
                 }
-                listener.on_update(snapshot);
-                if let Some(first) = first.take() {
-                    let _ = first.send(Ok(()));
+            }
+        }
+        match attached {
+            Ok(None) => continue,
+            Ok(Some(socket)) => {
+                if let Some(shown) = first.take() {
+                    let _ = shown.send(Ok(()));
                 }
                 attempts = 0;
                 let (since, cursor) = (Instant::now(), state.lock().await.cursor);
                 let outcome = watch_socket(
                     socket,
                     &state,
-                    listener.as_ref(),
+                    &publication,
                     &mut checks,
                     &mut progress,
                     idle_timeout,
                     capabilities.chat_settings,
                 )
                 .await;
-                match outcome {
-                    Ok(SocketEnd::Stopped) => return,
+                let retry_now = matches!(outcome, Ok(SocketEnd::Disconnected | SocketEnd::Reload));
+                let fresh = match outcome {
+                    Ok(SocketEnd::Stopped) | Err(MobileError::Closed) => return,
                     Err(error @ MobileError::Protocol { .. }) => break error,
-                    _ => {}
-                }
+                    Ok(SocketEnd::Reload | SocketEnd::Gap) => true,
+                    _ => false,
+                };
                 // A connection that keeps dropping at once must still back off.
                 if since.elapsed() >= MAX_BACKOFF || state.lock().await.cursor > cursor {
                     delay = MIN_BACKOFF;
                 }
-                let snapshot = {
+                {
+                    let _publication = publication.lock.lock().await;
                     let mut model = state.lock().await;
-                    after_seq = (!matches!(outcome, Ok(SocketEnd::Gap))).then_some(model.cursor);
+                    after_seq = (!(fresh || model.reload_required)).then_some(model.cursor);
                     model.connected = false;
-                    model.reconnecting = true;
-                    model.snapshot()
-                };
-                listener.on_update(snapshot);
-                if matches!(outcome, Ok(SocketEnd::Disconnected)) {
+                    if !model.reconnecting {
+                        model.reconnecting = true;
+                        let snapshot = model.snapshot();
+                        drop(model);
+                        if publication
+                            .publish(|listener| listener.on_update(snapshot))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if retry_now {
                     continue;
                 }
             }
+            Err(MobileError::Closed) => return,
             Err(error @ MobileError::Protocol { .. }) => break error,
             Err(error) if !reached && first.is_some() => break error,
             Err(_) if reached && after_seq.is_none() => {
@@ -934,15 +1191,18 @@ async fn receive(
         let _ = first.send(Err(failure));
         return;
     }
-    let snapshot = {
-        let mut model = state.lock().await;
-        model.connected = false;
-        model.reconnecting = false;
-        model.stopped = true;
-        model.model.push_warning(&failure.to_string());
-        model.snapshot()
-    };
-    listener.on_update(snapshot);
+    let _publication = publication.lock.lock().await;
+    let mut model = state.lock().await;
+    model.connected = false;
+    model.reconnecting = false;
+    model.stopped = true;
+    if let Some(shown) = model.take_reload_reply() {
+        let _ = shown.send(Err(failure.clone()));
+    }
+    model.fail(failure.to_string());
+    let snapshot = model.snapshot();
+    drop(model);
+    let _ = publication.publish(|listener| listener.on_update(snapshot));
 }
 
 #[cfg(test)]
@@ -956,6 +1216,86 @@ mod connection_tests {
             self.0.send(snapshot).unwrap();
         }
         fn on_settings(&self, _: Option<LiveClaudeSettings>) {}
+    }
+
+    #[tokio::test]
+    async fn live_event_is_published_while_background_page_rebuild_is_in_progress() {
+        let (updates, mut snapshots) = mpsc::unbounded_channel();
+        let mut model = Projection::default();
+        let page = |start, before, text| {
+            HistoryPage::decode(
+            &json!({"start":start,"before":before,"events":[{"type":"user_prompt","text":text}]}),
+            true,
+        ).unwrap()
+        };
+        model.show_history(page(1, Some("earlier"), "new"));
+        let delta = |seq, text: &str| {
+            json!({"seq":seq,"redelivered":false,"event":{
+                "kind":"harness","event":{"type":"text_delta","data":text}
+            }})
+        };
+        model.event(&delta(1, "in ")).unwrap();
+        let handle = Arc::new(ChatHandle {
+            transport: Arc::new(Transport::new("http://127.0.0.1", "fixture".into()).unwrap()),
+            id: "fixture".into(),
+            projection: Arc::new(Mutex::new(model)),
+            publication: Arc::new(Publication::new(Arc::new(Updates(updates)))),
+            task: std::sync::Mutex::new(None),
+            check: None,
+            paging: Mutex::new(()),
+        });
+        let (begun, started) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let loading = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .prepend_page(page(0, None, "old"), 0, "earlier", move |replay| {
+                        begun.send(()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                        replay.build()
+                    })
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let live = timeout(Duration::from_secs(1), async {
+            let _publication = handle.publication.lock.lock().await;
+            let mut model = handle.projection.lock().await;
+            model.event(&delta(2, "flight")).unwrap();
+            let snapshot = model.snapshot();
+            drop(model);
+            handle
+                .publication
+                .publish(|listener| listener.on_update(snapshot))
+                .unwrap();
+            snapshots.recv().await.unwrap()
+        })
+        .await;
+        release.send(()).unwrap();
+        let live = live.expect("the live event is published before releasing the page worker");
+        loading.await.unwrap().unwrap();
+        let rebuilt = snapshots.try_recv().unwrap();
+        let reply = rebuilt.rows.last().unwrap();
+        assert_eq!(reply.markdown, "in flight");
+        assert_eq!(reply.id, live.rows.last().unwrap().id);
+        assert_eq!(rebuilt.rows[0].markdown, "old");
+    }
+
+    #[test]
+    fn a_closed_publication_drops_a_snapshot_already_taken() {
+        let (updates, mut snapshots) = mpsc::unbounded_channel();
+        let publication = Publication::new(Arc::new(Updates(updates)));
+        let snapshot = Projection::default().snapshot();
+        publication.closed.store(true, Ordering::Release);
+        assert!(matches!(
+            publication.publish(|listener| listener.on_update(snapshot)),
+            Err(MobileError::Closed)
+        ));
+        assert!(snapshots.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -980,14 +1320,34 @@ mod connection_tests {
             "fixture".into(),
         )
         .unwrap();
+        struct CheckLocks {
+            state: Arc<Mutex<Projection>>,
+            tx: Updates,
+        }
+        impl ChatListener for CheckLocks {
+            fn on_update(&self, snapshot: ChatSnapshot) {
+                assert!(
+                    self.state.try_lock().is_ok(),
+                    "listener called with the projection locked"
+                );
+                self.tx.on_update(snapshot);
+            }
+            fn on_settings(&self, _: Option<LiveClaudeSettings>) {}
+        }
+
         let (updates, mut snapshots) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(Projection::default()));
+        let publication = Arc::new(Publication::new(Arc::new(CheckLocks {
+            state: state.clone(),
+            tx: Updates(updates),
+        })));
         let (_check, checks) = mpsc::channel(1);
         let idle = Duration::from_millis(300);
         let phone = tokio::spawn(receive(
             Arc::new(transport),
             "chat-1".into(),
-            Arc::new(Mutex::new(Projection::default())),
-            Arc::new(Updates(updates)),
+            state,
+            publication,
             (checks, oneshot::channel().0),
             PhoneCapabilities::default(),
             idle,
@@ -1005,6 +1365,28 @@ mod connection_tests {
                 .unwrap();
             let opened = snapshots.recv().await.unwrap();
             assert!(opened.can_reply);
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type":"event","seq":10,"redelivered":false,"event":{
+                            "kind":"harness","event":{"type":"text_delta","data":"live fixture"}
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                snapshots
+                    .recv()
+                    .await
+                    .unwrap()
+                    .rows
+                    .last()
+                    .unwrap()
+                    .markdown,
+                "live fixture"
+            );
             for counter in 0..4 {
                 sleep(idle / 2).await;
                 socket.send(Message::Ping(vec![counter])).await.unwrap();
@@ -1019,7 +1401,7 @@ mod connection_tests {
             let reconnecting = timeout(idle * 2, snapshots.recv()).await.unwrap().unwrap();
             assert!(reconnecting.reconnecting);
             assert_eq!(reconnecting.rows[0].id, opened.rows[0].id);
-            let _next = open(&server, Some(9)).await;
+            let _next = open(&server, Some(10)).await;
             let resumed = snapshots.recv().await.unwrap();
             assert!(resumed.can_reply && !resumed.reconnecting);
             assert_eq!(resumed.rows[0].markdown, "kept on screen");
@@ -1034,12 +1416,13 @@ mod connection_tests {
         use tokio::net::TcpListener;
         use tokio_tungstenite::accept_async;
 
-        async fn open(listener: &TcpListener, gap: bool, history: bool) -> impl Sized {
+        async fn open(listener: &TcpListener, history: bool) -> impl Sized {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
-            socket.next().await.unwrap().unwrap();
+            let hello = frame_json(&socket.next().await.unwrap().unwrap()).unwrap();
+            assert!(hello["after_seq"].is_null(), "{hello}");
             let opened = json!({
-                "type":"opened","protocol":1,"chat_id":"chat-1","head_seq":9,"gap":gap,"scope":"act"
+                "type":"opened","protocol":1,"chat_id":"chat-1","head_seq":9,"gap":false,"scope":"act"
             });
             socket
                 .send(Message::Text(opened.to_string()))
@@ -1057,27 +1440,39 @@ mod connection_tests {
         let address = server.local_addr().unwrap();
         let transport = Transport::new(&format!("http://{address}"), "fixture".into()).unwrap();
         let (updates, mut snapshots) = mpsc::unbounded_channel();
-        let (_check, checks) = mpsc::channel(1);
+        let (check, checks) = mpsc::channel(1);
+        let state = Arc::new(Mutex::new(Projection::default()));
         let phone = tokio::spawn(receive(
             Arc::new(transport),
             "chat-1".into(),
-            Arc::new(Mutex::new(Projection::default())),
-            Arc::new(Updates(updates)),
+            state.clone(),
+            Arc::new(Publication::new(Arc::new(Updates(updates)))),
             (checks, oneshot::channel().0),
             PhoneCapabilities::default(),
             CHAT_IDLE_TIMEOUT,
         ));
         timeout(Duration::from_secs(10), async {
-            drop(open(&server, false, true).await);
+            let _socket = open(&server, true).await;
             assert!(snapshots.recv().await.unwrap().can_reply);
-            assert!(snapshots.recv().await.unwrap().reconnecting);
-            // The reload is refused its history, then the phone is offline for several retries.
-            drop(open(&server, true, false).await);
+            let first_failure = {
+                let mut model = state.lock().await;
+                let first_failure = model.require_reload();
+                assert!(!model.can_reply() && model.reconnecting);
+                first_failure
+            };
+            check.try_send(()).unwrap();
+            // The first fresh open reaches the agent and drops. Then the
+            // network is offline across several fresh retries.
+            drop(open(&server, false).await);
             drop(server);
+            assert!(matches!(
+                first_failure.await.unwrap(),
+                Err(MobileError::Connection { .. })
+            ));
             sleep(Duration::from_millis(2500)).await;
             assert!(snapshots.try_recv().is_err(), "the chat was given up");
             let server = TcpListener::bind(address).await.unwrap();
-            let _socket = open(&server, false, true).await;
+            let _replacement = open(&server, true).await;
             let resumed = snapshots.recv().await.unwrap();
             assert!(resumed.can_reply && !resumed.reconnecting);
             assert_eq!(resumed.rows[0].markdown, "kept");
@@ -1101,7 +1496,7 @@ mod connection_tests {
             Arc::new(transport),
             "chat-1".into(),
             Arc::new(Mutex::new(Projection::default())),
-            Arc::new(Updates(updates)),
+            Arc::new(Publication::new(Arc::new(Updates(updates)))),
             (checks, oneshot::channel().0),
             PhoneCapabilities::default(),
             idle,
@@ -1149,7 +1544,7 @@ mod connection_tests {
             Arc::new(transport),
             "chat-1".into(),
             Arc::new(Mutex::new(Projection::default())),
-            Arc::new(Updates(updates)),
+            Arc::new(Publication::new(Arc::new(Updates(updates)))),
             (checks, oneshot::channel().0),
             PhoneCapabilities::default(),
             CHAT_IDLE_TIMEOUT,

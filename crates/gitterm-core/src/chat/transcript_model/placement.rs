@@ -409,6 +409,11 @@ impl ChatModel {
         {
             *index = first[*index];
         }
+        if let Some(cleanup) = &mut self.positioned_cleanup {
+            for index in cleanup.requests.iter_mut().chain(&mut cleanup.badges) {
+                *index = first[*index];
+            }
+        }
         self.streams
             .retain(|_, (_, index)| !ended_streams.contains(index));
         if ends_stream {
