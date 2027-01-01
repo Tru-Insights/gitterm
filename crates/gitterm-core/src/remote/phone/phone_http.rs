@@ -42,7 +42,9 @@ use warp::Filter;
 
 use super::claude_chats::{Chat, ChatActivity, ChatAttachment, Gap, SeqEvent};
 use super::phones::{PairError, PhoneInfo, PhoneRegistry, Throttle};
-use super::settings::{self, CAPABILITIES_HEADER, SETTINGS_CAPABILITY, START_CAPABILITY};
+use super::settings::{
+    self, CAPABILITIES_HEADER, READY_CAPABILITY, SETTINGS_CAPABILITY, START_CAPABILITY,
+};
 use crate::chat::types::{HarnessCommand, RuntimeDecision, UserPrompt};
 
 /// Where the phone server listens and keeps its paired phones.
@@ -1494,6 +1496,8 @@ async fn relay(
             .capabilities
             .iter()
             .any(|capability| capability == SETTINGS_CAPABILITY);
+    let ready_enabled = state.host.capabilities().contains(&READY_CAPABILITY)
+        && hello.capabilities.iter().any(|id| id == READY_CAPABILITY);
     let mut frame = json!({
         "type": "opened",
         "protocol": 1,
@@ -1503,6 +1507,10 @@ async fn relay(
         "gap": opened.gap,
         "scope": phone.scope.label(),
     });
+    if ready_enabled {
+        frame["capabilities"] = json!([READY_CAPABILITY]);
+        frame["runtime"] = json!(attachment.chat.run_id());
+    }
     if settings_enabled {
         if let Some(snapshot) = attachment.settings.as_ref() {
             frame["settings"] = settings_frame(state, phone, snapshot.clone()).await?;
@@ -1518,37 +1526,45 @@ async fn relay(
             let buffered = std::mem::take(&mut attachment.replay);
             tokio::task::spawn_blocking(move || acp_phone_history(buffered))
                 .await
-                .map_err(|error| format!("project ACP phone history: {error}"))??
+                .map_err(|error| format!("project ACP phone history: {error}"))
+                .and_then(|result| result)
         } else if let Some(history) = attachment.history.take() {
-            history
+            Ok(history)
         } else {
             match opened.claude_session_id.clone() {
                 Some(session) => {
-                    match tokio::task::spawn_blocking(move || history_host.history(&session)).await
-                    {
-                        Ok(Ok(events)) => events.unwrap_or_default(),
-                        Ok(Err(err)) => {
-                            eprintln!(
-                                "[phone] {}: chat {}: history unavailable: {err}",
-                                phone.id, opened.chat_id
-                            );
-                            Vec::new()
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[phone] {}: chat {}: history task failed: {err}",
-                                phone.id, opened.chat_id
-                            );
-                            Vec::new()
-                        }
-                    }
+                    tokio::task::spawn_blocking(move || history_host.history(&session))
+                        .await
+                        .map_err(|error| format!("history task failed: {error}"))
+                        .and_then(|result| result)
+                        .map(Option::unwrap_or_default)
                 }
-                None => Vec::new(),
+                None => Ok(Vec::new()),
             }
         };
         if !state.host.chat_available(&attachment.chat) {
             return Ok(Ended::NotRunning);
         }
+        let events = match events {
+            Ok(events) => events,
+            Err(error) if ready_enabled => {
+                send_json(
+                    sink,
+                    json!({"type":"error", "message":"Could not load chat history"}),
+                )
+                .await
+                .map_err(gone)?;
+                return Err(error);
+            }
+            Err(error) if attachment.chat.is_acp() => return Err(error),
+            Err(error) => {
+                eprintln!(
+                    "[phone] {}: chat {}: history unavailable: {error}",
+                    phone.id, opened.chat_id
+                );
+                Vec::new()
+            }
+        };
         send_json(sink, json!({"type": "history", "events": events}))
             .await
             .map_err(gone)?;
@@ -1559,6 +1575,11 @@ async fn relay(
             return Ok(Ended::NotRunning);
         }
         send(sink, Message::text(event_frame(&event, true)))
+            .await
+            .map_err(gone)?;
+    }
+    if ready_enabled {
+        send_json(sink, json!({"type":"ready"}))
             .await
             .map_err(gone)?;
     }
@@ -3804,6 +3825,95 @@ mod tests {
             .await;
         assert_eq!(recv_json(&mut client).await["type"], "opened");
         assert_eq!(recv_json(&mut client).await["events"][0]["text"], "frozen");
+    }
+
+    #[tokio::test]
+    async fn chat_ready_negotiates_legacy_frames_and_reports_history_failure() {
+        struct ReadyHost {
+            chats: Arc<ClaudeChatRegistry>,
+            fail: bool,
+        }
+        impl super::super::PhoneHost for ReadyHost {
+            fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+                Ok((vec![], vec![]))
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<Value>>, String> {
+                if self.fail {
+                    Err("fixture read failure".into())
+                } else {
+                    Ok(Some(vec![json!({"type":"user_prompt","text":"fixture"})]))
+                }
+            }
+            fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
+                let mut attachment = self.chats.attach(id, after)?;
+                attachment.opened.claude_session_id = Some("fixture-session".into());
+                Some(attachment)
+            }
+            fn capabilities(&self) -> &[&str] {
+                &[READY_CAPABILITY]
+            }
+        }
+
+        for fail in [false, true] {
+            let mut fx = fixture();
+            fx.state.host = Arc::new(ReadyHost {
+                chats: fx.chats.clone(),
+                fail,
+            });
+            let turn = HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            };
+            fx.events.send(turn.clone()).unwrap();
+            let standing = fx._desktop.live.recv().await.unwrap();
+            let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+            for negotiated in [false, true] {
+                let filters = routes(fx.state.clone());
+                let mut client = warp::test::ws()
+                    .path("/api/ws")
+                    .handshake(filters)
+                    .await
+                    .unwrap();
+                let mut hello = json!({"type":"hello","token":token,"chat_id":fx.chat_id});
+                let mut opened = json!({"type":"opened","protocol":1,"chat_id":fx.chat_id,
+                    "claude_session_id":"fixture-session","head_seq":fx._desktop.chat.head_seq(),"gap":false,"scope":"act"});
+                if negotiated {
+                    hello["capabilities"] = json!([READY_CAPABILITY]);
+                    opened["capabilities"] = json!([READY_CAPABILITY]);
+                    opened["runtime"] = json!(fx._desktop.chat.run_id());
+                }
+                client.send_text(hello.to_string()).await;
+                assert_eq!(recv_json(&mut client).await, opened);
+                if fail && negotiated {
+                    assert_eq!(
+                        recv_json(&mut client).await,
+                        json!({"type":"error","message":"Could not load chat history"})
+                    );
+                    continue;
+                }
+                let events = if fail {
+                    vec![]
+                } else {
+                    vec![json!({"type":"user_prompt","text":"fixture"})]
+                };
+                assert_eq!(
+                    recv_json(&mut client).await,
+                    json!({"type":"history","events":events})
+                );
+                assert_eq!(
+                    recv_json(&mut client).await,
+                    json!({"type":"event","seq":standing.seq,
+                    "redelivered":true,"event":{"kind":"harness","event":turn}})
+                );
+                if negotiated {
+                    assert_eq!(recv_json(&mut client).await, json!({"type":"ready"}));
+                }
+                fx.events
+                    .send(HarnessEvent::TextDelta("live".into()))
+                    .unwrap();
+                assert_eq!(next_event(&mut client).await["data"], "live");
+            }
+        }
     }
 
     #[tokio::test]

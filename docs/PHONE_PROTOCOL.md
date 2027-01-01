@@ -76,6 +76,35 @@ replay. Live socket events remain
 Standing events on attach have `redelivered:true`; reconnects retain the existing
 sequence and gap behavior. Neither history nor redelivery triggers a push.
 
+## Socket attachment and liveness
+
+Native clients offer `chat_ready_v1` in the socket hello's `capabilities` array.
+An agent that supports it includes it in `opened.capabilities`, with `runtime`, a
+number naming the chat's process run (sequence numbers restart with the process).
+It then sends `{"type":"ready"}` after any history and standing events and
+before any sequence replay or live events. A fresh attach requests
+`after_seq: null`. An `opened` frame with `gap: true` also requires fresh
+history. If history cannot be read on a negotiated socket, the agent sends
+`{"type":"error","message":"Could not load chat history"}` and closes.
+
+A legacy hello receives the existing frame sequence. With a legacy agent, the
+phone completes a fresh attachment at history and a cursor resume at
+`opened`. It still applies a standing request it has yet to receive, even
+when the request's sequence is at or before its cursor.
+
+While opening, a large history frame that is still arriving is not a silent
+connection. A reload that comes back empty for the same session is an error
+and keeps the messages on screen. The phone publishes fresh history only after the applicable opening boundary.
+A fresh open that drops before that boundary starts again, with a visible
+error after three attempts. A chat already on screen does not count attempts
+that never reached the agent, so being offline does not end it. After opening, 70 seconds without
+any WebSocket frame triggers a cursor resume. WebSocket pings count as
+activity. A foreground connection check sends a WebSocket ping and reconnects
+unless the matching pong arrives within three seconds. The phone retains the
+current transcript and pending input during reconnect and publishes the
+connection state when the attachment succeeds. Both the inbound WebSocket
+frame and message limits are 64 MiB.
+
 ## Native actions
 
 Both routes require an act or full pairing and accept JSON with the same validation and

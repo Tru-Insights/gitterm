@@ -749,6 +749,11 @@ impl PhoneHost for AgentPhoneHost {
                 self.chats.record_transcript_path(session, path.clone());
                 return phone_http::history_events_from_path(&path).map(Some);
             }
+            if self.chats.transcript_path(session).is_some() {
+                return Err(format!(
+                    "the transcript of running session {session} is gone"
+                ));
+            }
             return Ok(None);
         }
         let snapshot = self.index()?;
@@ -790,13 +795,14 @@ impl PhoneHost for AgentPhoneHost {
             const FULL: &[&str] = &[
                 settings::START_CAPABILITY,
                 settings::SETTINGS_CAPABILITY,
+                settings::READY_CAPABILITY,
                 CONTINUE_CAPABILITY,
             ];
             FULL
         } else if self.settings.is_some() {
             settings::CAPABILITIES
         } else {
-            &[]
+            &[settings::READY_CAPABILITY]
         }
     }
 

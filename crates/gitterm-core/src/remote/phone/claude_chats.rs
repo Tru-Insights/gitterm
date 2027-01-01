@@ -1629,6 +1629,13 @@ impl Chat {
         !exited && self.process.has_started()
     }
 
+    /// Names this process run: a restarted chat counts its events from zero again.
+    pub(super) fn run_id(&self) -> u64 {
+        self.created
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64)
+    }
+
     pub fn runtime_generation(&self) -> Option<&str> {
         self.runtime_generation.as_deref()
     }
