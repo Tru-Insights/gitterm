@@ -137,6 +137,7 @@ fn external_roster_rows(run: &RunView, sequence: u64) -> Vec<roster::RosterEntry
         duration_ms: None,
         tokens: None,
         recovery_held: false,
+        queued_limit_label: None,
         sequence,
     });
     for sub in &run.subagents {
@@ -178,6 +179,7 @@ fn external_roster_rows(run: &RunView, sequence: u64) -> Vec<roster::RosterEntry
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence,
         });
     }

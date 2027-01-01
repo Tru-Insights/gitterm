@@ -1430,6 +1430,7 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
                 duration_ms: None,
                 tokens: None,
                 recovery_held: false,
+                queued_limit_label: None,
                 sequence: 0,
             }],
             cx,
@@ -1528,6 +1529,7 @@ fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
         duration_ms: None,
         tokens: None,
         recovery_held: false,
+        queued_limit_label: None,
         sequence: 0,
     };
     chat.update_in(cx, |view, _, cx| view.set_roster(vec![row.clone()], cx));
@@ -1607,8 +1609,26 @@ fn roster_entry(id: &str, state: roster::WorkerState) -> roster::RosterEntry {
         duration_ms: None,
         tokens: None,
         recovery_held: false,
+        queued_limit_label: None,
         sequence: 0,
     }
+}
+
+#[gpui::test]
+fn queued_roster_does_not_start_activity_ticks(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    chat.update_in(cx, |view, _, cx| {
+        view.set_roster(
+            vec![roster_entry("queued", roster::WorkerState::Queued)],
+            cx,
+        );
+    });
+    draw(cx);
+    click(cx, "chat-roster-toggle");
+    assert!(cx.debug_bounds("roster-queued").is_some());
+    assert!(chat.read_with(cx, |view, _| {
+        view.roster_clocks.is_empty() && view.activity_tick.is_none()
+    }));
 }
 
 #[gpui::test]
@@ -3009,6 +3029,7 @@ fn install_card(
                 duration_ms: None,
                 tokens: None,
                 recovery_held: false,
+                queued_limit_label: None,
                 sequence: 0,
             }],
             cx,
@@ -4827,6 +4848,7 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     duration_ms: None,
                     tokens: None,
                     recovery_held: false,
+                    queued_limit_label: None,
                     sequence: 0,
                 },
                 roster::RosterEntry {
@@ -4841,6 +4863,7 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     duration_ms: None,
                     tokens: None,
                     recovery_held: false,
+                    queued_limit_label: None,
                     sequence: 0,
                 },
             ],

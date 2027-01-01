@@ -10,7 +10,7 @@
 //! the session and attaches the worker delegation. The child comes back only
 //! when both writes succeeded; on failure the host drops it, which stops it.
 use super::TaskHost;
-use crate::plan_limits::{PolicyEvaluation, Provider};
+use crate::plan_limits::{queued_limit_text, PolicyEvaluation, Provider};
 use crate::preview::service::RunnerEffect;
 use crate::settings::AgentPreset;
 use crate::task_commands::{
@@ -34,6 +34,8 @@ const ACP_QUEUE_GUARD: &str = "acp_queue_requires_live_caller";
 /// a slot frees.
 #[derive(Debug, Clone)]
 pub struct QueuedTaskLaunch {
+    /// Display text from the last queue decision. Never saved in the task store.
+    pub limit_label: Option<String>,
     pub task_id: String,
     pub preset_idx: Option<usize>,
     pub origin: TaskLaunchOrigin,
@@ -93,6 +95,7 @@ pub fn restore_task_launch_queue<C>(
         };
         match preset {
             Ok(index) => launches.push(QueuedTaskLaunch {
+                limit_label: None,
                 worker_model_choice: false,
                 task_id,
                 preset_idx: Some(index),
@@ -372,6 +375,18 @@ impl TaskHost {
         facts.policy_blocked = request.provider.is_some_and(|provider| {
             self.launch_policy_blocked(&policy, provider, request.origin, user_model_choice)
         });
+        let limit_label = request
+            .provider
+            .filter(|_| facts.policy_blocked)
+            .map(|provider| {
+                let now = chrono::Utc::now().timestamp();
+                queued_limit_text(
+                    provider,
+                    policy.evaluation.launch_hold_reset(provider, now),
+                    now,
+                    &chrono::Local,
+                )
+            });
         facts.policy_reason = policy.reason;
         let decision = self
             .reduce_mutation(
@@ -414,6 +429,13 @@ impl TaskHost {
                     let entry = &mut self.launch_queue[position];
                     if entry.preset_idx == request.preset_idx {
                         entry.worker_model_choice = worker_choice;
+                        entry.limit_label = limit_label;
+                    }
+                    if entry.origin == TaskLaunchOrigin::User
+                        || entry.user_model_choice
+                        || entry.worker_model_choice
+                    {
+                        entry.limit_label = None;
                     }
                     return Ok(LaunchAdmission::Queued {
                         position: position + 1,
@@ -440,6 +462,7 @@ impl TaskHost {
                     .record_lifecycle_signal(&task_id, TaskLifecycle::Queued, None, &timestamp)
                     .map_err(|error| error.to_string())?;
                 self.launch_queue.push(QueuedTaskLaunch {
+                    limit_label,
                     task_id,
                     preset_idx: request.preset_idx,
                     origin: request.origin,

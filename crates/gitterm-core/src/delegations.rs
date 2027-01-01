@@ -1294,6 +1294,24 @@ pub fn runs_to_start(
     policy: &crate::plan_limits::PolicyEvaluation,
     running_workers: usize,
 ) -> Vec<String> {
+    runs_to_start_with_holds(
+        delegations,
+        running,
+        max_concurrent,
+        policy,
+        running_workers,
+        |_| {},
+    )
+}
+
+pub(crate) fn runs_to_start_with_holds(
+    delegations: &[Delegation],
+    running: &HashSet<String>,
+    max_concurrent: usize,
+    policy: &crate::plan_limits::PolicyEvaluation,
+    running_workers: usize,
+    mut held: impl FnMut(&str),
+) -> Vec<String> {
     let free = max_concurrent.max(1).saturating_sub(running.len());
     let mut selected = Vec::new();
     for delegation in delegations.iter().filter(|delegation| {
@@ -1310,6 +1328,8 @@ pub fn runs_to_start(
             delegation.options.user_model_choice,
         ) {
             selected.push(delegation.delegation_id.clone());
+        } else {
+            held(&delegation.delegation_id);
         }
     }
     selected

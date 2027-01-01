@@ -314,6 +314,7 @@ fn preview_host_never_promotes_queued_work() {
     let (commands, _receiver) = command_channel();
     let mut host = task_host(None, preview(&dir), commands);
     host.restore_launch_queue(vec![QueuedTaskLaunch {
+        limit_label: None,
         task_id: "t".into(),
         preset_idx: Some(0),
         origin: TaskLaunchOrigin::Agent,

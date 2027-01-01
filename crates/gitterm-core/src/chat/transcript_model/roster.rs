@@ -26,6 +26,7 @@ pub struct RosterEntry {
     pub checkout: String,
     pub activity: String,
     pub state: WorkerState,
+    pub queued_limit_label: Option<String>,
     pub started_at_ms: Option<u64>,
     pub ended_at_ms: Option<u64>,
     /// Completion usage takes precedence over wall time, as in Iced.
@@ -210,6 +211,14 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
 }
 
 pub fn elapsed_text(row: &RosterEntry, now_ms: u64) -> String {
+    if row.state == WorkerState::Queued {
+        return row
+            .queued_limit_label
+            .as_deref()
+            .unwrap_or("queued")
+            .to_owned();
+    }
+
     let duration = match (row.state.is_live(), row.started_at_ms) {
         (true, Some(started_at_ms)) => Some(now_ms.saturating_sub(started_at_ms)),
         (false, start) => row.duration_ms.or_else(|| {
@@ -262,6 +271,71 @@ pub fn shows_dismiss(state: WorkerState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn queued_worker() -> RosterEntry {
+        RosterEntry {
+            id: "queued-worker".into(),
+            name: "Worker".into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state: WorkerState::Queued,
+            queued_limit_label: None,
+            started_at_ms: Some(1_000),
+            ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
+            recovery_held: false,
+        }
+    }
+
+    #[test]
+    fn queued_worker_waiting_for_a_slot_says_queued() {
+        assert_eq!(elapsed_text(&queued_worker(), 60_000), "queued");
+    }
+
+    #[test]
+    fn queued_worker_has_no_ticking_clock() {
+        let row = queued_worker();
+        assert_eq!(elapsed_text(&row, 60_000), elapsed_text(&row, 120_000));
+    }
+
+    #[test]
+    fn queued_worker_with_plan_hold_and_known_reset() {
+        use crate::plan_limits::{queued_limit_text, Provider};
+        let mut row = queued_worker();
+        // 1970-01-01 13:37 UTC.
+        let reset = 13 * 3_600 + 37 * 60;
+        row.queued_limit_label = Some(queued_limit_text(
+            Provider::Codex,
+            Some(reset),
+            0,
+            &chrono::Utc,
+        ));
+        assert_eq!(
+            elapsed_text(&row, 60_000),
+            "queued: Codex limit until 1:37 PM"
+        );
+        row.queued_limit_label = Some(queued_limit_text(
+            Provider::Claude,
+            Some(reset + 86_400),
+            0,
+            &chrono::Utc,
+        ));
+        assert_eq!(
+            elapsed_text(&row, 60_000),
+            "queued: Claude Code limit until Fri 1:37 PM"
+        );
+    }
+
+    #[test]
+    fn queued_worker_with_plan_hold_and_unknown_reset() {
+        use crate::plan_limits::{queued_limit_text, Provider};
+        let mut row = queued_worker();
+        row.queued_limit_label = Some(queued_limit_text(Provider::Codex, None, 0, &chrono::Utc));
+        assert_eq!(elapsed_text(&row, 60_000), "queued: Codex limit");
+    }
+
     #[test]
     fn dismiss_shown_only_on_finished_rows() {
         for live in [
@@ -289,6 +363,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let input = [
@@ -363,6 +438,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let input = vec![
@@ -415,6 +491,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let input = [
@@ -447,6 +524,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let input = [
@@ -489,6 +567,7 @@ mod tests {
                 duration_ms: None,
                 tokens: None,
                 recovery_held: false,
+                queued_limit_label: None,
                 sequence: index,
             })
             .collect();
@@ -513,6 +592,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let mut input = [
@@ -548,6 +628,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence,
         };
         let input = [
@@ -596,6 +677,7 @@ mod tests {
                     duration_ms: None,
                     tokens: None,
                     recovery_held: false,
+                    queued_limit_label: None,
                     sequence: 0,
                 }],
                 0,
@@ -622,6 +704,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let input = vec![
@@ -671,6 +754,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
 
@@ -718,6 +802,7 @@ mod tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let iced_order = vec![
@@ -757,6 +842,7 @@ mod external_tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let entries = [

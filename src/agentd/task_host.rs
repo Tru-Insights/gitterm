@@ -798,6 +798,8 @@ impl AgentTaskHost {
             task_presence: None,
             durable_changes: None,
             archive_busy_task_ids: Vec::new(),
+            queued_limit_labels: Default::default(),
+            queued_delegation_limit_labels: Default::default(),
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -1611,6 +1613,9 @@ impl AgentTaskHost {
                     let event = snapshots.borrow_and_update();
                     let same_workers = seen.as_ref().is_some_and(|previous: &WatchTasksEvent| {
                         previous.workers == event.workers
+                            && previous.queued_limit_labels == event.queued_limit_labels
+                            && previous.queued_delegation_limit_labels
+                                == event.queued_delegation_limit_labels
                             && previous.store_revision == event.store_revision
                     });
                     let mut readiness = event.subsystems.clone();
@@ -1635,6 +1640,10 @@ impl AgentTaskHost {
                         let snapshot = WatchTasksEvent {
                             revision,
                             workers: event.workers.clone(),
+                            queued_limit_labels: event.queued_limit_labels.clone(),
+                            queued_delegation_limit_labels: event
+                                .queued_delegation_limit_labels
+                                .clone(),
                             pr_watch_json: legacy_json,
                             store_path: event.store_path.clone(),
                             store_revision: event.store_revision,
@@ -1653,6 +1662,10 @@ impl AgentTaskHost {
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),
+                            queued_limit_labels: snapshot.queued_limit_labels.clone(),
+                            queued_delegation_limit_labels: snapshot
+                                .queued_delegation_limit_labels
+                                .clone(),
                             store_revision: snapshot.store_revision,
                             ..Default::default()
                         });
@@ -1874,6 +1887,7 @@ impl AgentTaskHost {
             .host
             .launch_queue_mut()
             .push(gitterm_core::task_host::QueuedTaskLaunch {
+                limit_label: None,
                 task_id: task_id.into(),
                 preset_idx: None,
                 origin: gitterm_core::task_commands::TaskLaunchOrigin::User,
@@ -1963,6 +1977,16 @@ impl AgentTaskHost {
                 })
             })
             .collect();
+        let queued_limit_labels = exec
+            .host
+            .launch_queue()
+            .iter()
+            .filter_map(|entry| {
+                let label = entry.limit_label.clone()?;
+                Some((entry.task_id.clone(), label))
+            })
+            .collect();
+        let queued_delegation_limit_labels = exec.host.delegations().queued_limit_labels();
         let revision = exec.host.store().as_ref().map_or(0, TaskStore::revision);
         self.snapshots.send_if_modified(|snapshot| {
             let previous = &snapshot.workers;
@@ -1972,7 +1996,11 @@ impl AgentTaskHost {
                 .take_while(|(old, new)| old == new)
                 .count();
             let workers_changed = prefix != previous.len() || prefix != workers.len();
-            if !workers_changed && snapshot.store_revision == revision {
+            if !workers_changed
+                && snapshot.store_revision == revision
+                && snapshot.queued_limit_labels == queued_limit_labels
+                && &snapshot.queued_delegation_limit_labels == queued_delegation_limit_labels
+            {
                 return false;
             }
             #[cfg(target_os = "macos")]
@@ -1990,6 +2018,10 @@ impl AgentTaskHost {
             }
             snapshot.revision += 1;
             snapshot.workers = workers;
+            snapshot.queued_limit_labels = queued_limit_labels;
+            snapshot
+                .queued_delegation_limit_labels
+                .clone_from(queued_delegation_limit_labels);
             snapshot.store_revision = revision;
             true
         });
