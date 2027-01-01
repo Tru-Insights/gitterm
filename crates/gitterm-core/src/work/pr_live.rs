@@ -6,12 +6,20 @@ use crate::{
 };
 #[cfg(feature = "agent-host")]
 use std::path::Path;
-use std::{collections::BTreeMap, time::Duration};
+#[cfg(feature = "agent-host")]
+use std::sync::atomic::Ordering;
+use std::{
+    collections::BTreeMap,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
 
 /// The boundary tests replace. A credential is resolved once and used for both
 /// the fresh read and the write, rather than consulting a mutable active login.
 pub trait Github {
     type Credential;
+    /// Polling reads end early once `stopped` is set; writes are never cut short.
+    fn stop_reads_when(&mut self, _stopped: Arc<AtomicBool>) {}
     fn branch_prs(
         &mut self,
         _repo: &str,
@@ -85,22 +93,47 @@ pub trait Github {
 }
 
 #[cfg(feature = "agent-host")]
-pub struct Gh(pub tokio::runtime::Runtime);
+pub struct Gh {
+    runtime: tokio::runtime::Runtime,
+    stopped: Arc<AtomicBool>,
+}
 #[cfg(feature = "agent-host")]
 impl Gh {
     pub fn new() -> Result<Self, String> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map(Self)
+            .map(|runtime| Self {
+                runtime,
+                stopped: Arc::default(),
+            })
             .map_err(|e| format!("PR runtime: {e}"))
+    }
+
+    /// Dropping a read kills its `gh`, so a stopping agent never waits for a batch.
+    fn read<T>(&self, read: impl std::future::Future<Output = T>) -> Option<T> {
+        self.runtime.block_on(async {
+            let stopped = async {
+                while !self.stopped.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = stopped => None,
+                value = read => Some(value),
+            }
+        })
     }
 }
 #[cfg(feature = "agent-host")]
 impl Github for Gh {
     type Credential = String;
+    fn stop_reads_when(&mut self, stopped: Arc<AtomicBool>) {
+        self.stopped = stopped;
+    }
     fn poll(&mut self, request: prs::PollRequest) -> prs::PollOutcome {
-        self.0.block_on(prs::poll(request))
+        self.read(prs::poll(request)).unwrap_or_default()
     }
     fn branch_prs(
         &mut self,
@@ -108,10 +141,11 @@ impl Github for Gh {
         branch: &str,
         account: Option<String>,
     ) -> Result<Vec<prs::BranchPr>, String> {
-        self.0.block_on(prs::branch_prs(repo, branch, account))
+        self.read(prs::branch_prs(repo, branch, account))
+            .unwrap_or_else(|| Err("PR watch is shutting down".into()))
     }
     fn identity(&mut self, account: Option<&str>) -> Result<(String, String), String> {
-        self.0.block_on(async {
+        self.runtime.block_on(async {
             // Pin even the active account to a token, so changing gh's active
             // account after validation cannot redirect the write.
             let user = match account {
@@ -130,7 +164,7 @@ impl Github for Gh {
         etags: &BTreeMap<String, String>,
         token: &String,
     ) -> Result<Fetched, String> {
-        self.0
+        self.runtime
             .block_on(prs::fetch_pr(key, previous, etags, Some(token)))
     }
     fn fetch_for_confirmation(
@@ -139,11 +173,11 @@ impl Github for Gh {
         previous: &PrSnapshot,
         token: &String,
     ) -> Result<Fetched, String> {
-        self.0
+        self.runtime
             .block_on(prs::fetch_pr_strict(key, previous, Some(token)))
     }
     fn run(&mut self, run: &RunPrAction, head: &str, token: &String) -> Result<String, String> {
-        self.0.block_on(prs::run_action_with_token(
+        self.runtime.block_on(prs::run_action_with_token(
             run.action,
             run.key.clone(),
             Some(token),

@@ -1685,7 +1685,9 @@ impl RemoteAgentBackend {
         );
         let mut request = Request::new(outbound);
         self.authorize(&mut request)?;
-        let mut client = GitTermAgentClient::new(channel);
+        let mut client = GitTermAgentClient::new(channel)
+            // A long chat's replayed history arrives as one event, over tonic's default 4 MiB.
+            .max_decoding_message_size(usize::MAX);
         if !acp {
             request.metadata_mut().insert(
                 super::metadata::CHAT_EXTERNAL_RUNS_HEADER,

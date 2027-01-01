@@ -109,15 +109,15 @@ impl Journal {
 
     pub(super) fn record(&self, event: SeqEvent) {
         // The hot path never blocks on disk. A discontinuity becomes a gap.
-        let bytes = event.json.len().saturating_add(1);
-        if bytes <= SEGMENT_BYTES {
-            if let Ok(permit) = self
-                .queued_bytes
-                .clone()
-                .try_acquire_many_owned(bytes as u32)
-            {
-                let _ = self.tx.try_send(Message::Event(event, permit));
-            }
+        // A long chat's whole history is one event of any size. It gets a
+        // segment of its own and counts as one in the queue.
+        let bytes = event.json.len().saturating_add(1).min(SEGMENT_BYTES);
+        if let Ok(permit) = self
+            .queued_bytes
+            .clone()
+            .try_acquire_many_owned(bytes as u32)
+        {
+            let _ = self.tx.try_send(Message::Event(event, permit));
         }
     }
 
@@ -250,6 +250,31 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_long_history_replays_with_the_events_around_it() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path().into());
+        let history = "h".repeat(5 * SEGMENT_BYTES);
+        let events = ["before", &history, "after"];
+        for (index, json) in events.iter().enumerate() {
+            journal.record(SeqEvent {
+                seq: index as u64 + 1,
+                json: (*json).into(),
+                exited: false,
+                phone_json: None,
+                settings: None,
+                plan_exit: false,
+                checkout: None,
+            });
+        }
+        let mut replay = journal.replay(0, 3).unwrap();
+        for json in events {
+            let event = replay.recv().await.unwrap().unwrap();
+            assert!(event.json.as_ref() == json, "seq {} differs", event.seq);
+        }
+        assert!(replay.recv().await.is_none());
+    }
 
     #[tokio::test]
     async fn bounded_journal_seeks_and_sweeps_stale_segments() {

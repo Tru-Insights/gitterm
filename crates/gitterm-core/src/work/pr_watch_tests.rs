@@ -1856,6 +1856,72 @@ fn stage6_pr_backlog_matches_v6_process_budget() {
     eprintln!("{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn stopping_never_waits_for_github_reads() {
+    use crate::work::pr_live::Gh;
+    use std::{os::unix::fs::PermissionsExt as _, process::Command};
+
+    const LOG: &str = "GITTERM_SLOW_GH_LOG";
+    if let Some(log) = std::env::var_os(LOG) {
+        let (root, mut live) = fixture();
+        live.client = Arc::new(|| Ok(Box::new(Gh::new()?)));
+        let plan: MergePlan = serde_json::from_value(serde_json::json!({
+            "root_chat_id": "root",
+            "entries": [{"repo": "owner/repo", "number": 1, "step": 1}],
+        }))
+        .unwrap();
+        merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &plan).unwrap();
+        let refreshing = live.clone();
+        let refresh = std::thread::spawn(move || refreshing.refresh());
+        let started = Instant::now();
+        while !std::path::Path::new(&log).exists() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no read began");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopping = Instant::now();
+        live.finish().unwrap();
+        assert!(stopping.elapsed() < Duration::from_secs(5));
+        refresh.join().unwrap().unwrap();
+        let watch = prs::WatchFile::load(&prs::WatchFile::path_in(root.path()));
+        assert!(watch.prs.values().all(|pr| pr.error.is_none()));
+        eprintln!("stopped early");
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let gh = root.path().join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n: > \"${LOG}\"\nexec /bin/sleep 15\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(module_path!(), "::stopping_never_waits_for_github_reads")
+                .split_once("::")
+                .unwrap()
+                .1,
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", root.path())
+        .env(LOG, root.path().join("gh.log"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("stopped early"),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 // Inject epochs directly so a missed event and a burst are deterministic
 // across the native watcher implementations, without another watcher.
 fn find_scheduler_fixture() -> (
