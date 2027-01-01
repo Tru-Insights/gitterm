@@ -7,7 +7,7 @@ use gitterm_core::chat::{
         intents::{Question, QuestionSequence},
         model::{ChatModel, LegacyBlock, Row, RowKind as CoreRowKind},
     },
-    types::{AgentSessionState, RuntimeDecision, RuntimeRequestKind},
+    types::{AgentSessionState, HarnessEvent, RuntimeDecision, RuntimeRequestKind},
 };
 
 #[derive(Default)]
@@ -18,11 +18,26 @@ pub(crate) struct Projection {
     pub model: ChatModel,
     pub cursor: u64,
     pub connected: bool,
+    pub reconnecting: bool,
     pub stopped: bool,
     pub settings: Option<LiveClaudeSettings>,
     settings_seq: u64,
     scope: Option<Scope>,
     questions: QuestionSequence,
+    partial_request: Option<String>,
+    requests: std::collections::HashMap<String, u64>,
+    turn_seq: Option<u64>,
+    /// The agent process run these sequence numbers belong to.
+    runtime: Option<u64>,
+    session: Option<String>,
+    standing_kinds: std::collections::HashMap<std::mem::Discriminant<HarnessEvent>, u64>,
+}
+
+/// Only local progress for the same wire occurrence can cross a fresh reload.
+#[derive(Default)]
+pub(crate) struct ReconnectProgress {
+    question: Option<(String, u64, QuestionSequence)>,
+    turn: Option<(u64, u64, ComposerState)>,
 }
 impl Projection {
     pub fn opened(&mut self, value: &Value, fresh: bool) -> Result<()> {
@@ -35,9 +50,8 @@ impl Projection {
             self.cursor = value["head_seq"]
                 .as_u64()
                 .ok_or_else(|| protocol("missing head_seq"))?;
-            self.connected = false;
-        } else {
-            self.connected = true;
+            self.runtime = value["runtime"].as_u64();
+            self.session = value["claude_session_id"].as_str().map(str::to_owned);
         }
         Ok(())
     }
@@ -80,22 +94,85 @@ impl Projection {
         self.composer.activity_replayed = true;
         Ok(())
     }
-    pub fn event(&mut self, frame: &Value, fresh: bool) -> Result<()> {
+    pub fn event(&mut self, frame: &Value) -> Result<bool> {
         let seq = frame["seq"]
             .as_u64()
             .ok_or_else(|| protocol("missing event sequence"))?;
         let redelivered = frame["redelivered"]
             .as_bool()
             .ok_or_else(|| protocol("missing redelivery flag"))?;
-        if seq <= self.cursor && !(fresh && redelivered) {
-            return Ok(());
-        }
-        if !redelivered && seq != self.cursor + 1 {
-            return Err(protocol("noncontiguous socket sequence"));
+        if !redelivered {
+            if seq <= self.cursor {
+                return Ok(false);
+            }
+            if seq != self.cursor + 1 {
+                return Err(protocol("noncontiguous socket sequence"));
+            }
         }
         let event = decode(&frame["event"])?;
-        if let AgentEvent::Harness(event) = &event {
-            self.questions.observe(event);
+        if let AgentEvent::Harness(harness) = &event {
+            if matches!(
+                harness,
+                HarnessEvent::Ready { .. }
+                    | HarnessEvent::TurnStarted { .. }
+                    | HarnessEvent::PermissionModeChanged(_)
+                    | HarnessEvent::ModelChanged(_)
+                    | HarnessEvent::EffortChanged { .. }
+            ) {
+                let kind = std::mem::discriminant(harness);
+                let applied = self.standing_kinds.get(&kind).copied();
+                if redelivered && applied.is_some_and(|applied| seq <= applied) {
+                    return Ok(false);
+                }
+                self.standing_kinds.insert(kind, seq);
+                // A Codex history already shows its latest standing events.
+                let turn = matches!(harness, HarnessEvent::TurnStarted { .. });
+                if redelivered && applied.is_none() && !turn && self.last_of_kind(harness) {
+                    return Ok(false);
+                }
+            } else if redelivered && !matches!(harness, HarnessEvent::RuntimeRequest { .. }) {
+                return Ok(false);
+            }
+            match harness {
+                HarnessEvent::RuntimeRequest { request_id, .. } => {
+                    if redelivered && self.requests.contains_key(request_id) {
+                        return Ok(false);
+                    }
+                    self.requests.insert(request_id.clone(), seq);
+                    if redelivered && self.state.pending_requests.contains(request_id) {
+                        return Ok(false);
+                    }
+                }
+                HarnessEvent::RuntimeRequestResolved { request_id } => {
+                    self.requests.remove(request_id);
+                }
+                HarnessEvent::TurnStarted { .. } => {
+                    self.turn_seq = Some(seq);
+                    if redelivered
+                        && matches!(self.state.state, AgentSessionState::Streaming)
+                        && self.last_of_kind(harness)
+                    {
+                        self.composer.activity_replayed = false;
+                        return Ok(true);
+                    }
+                }
+                HarnessEvent::TurnCompleted { .. } | HarnessEvent::ProcessExited { .. } => {
+                    self.turn_seq = None;
+                    self.requests.clear();
+                    self.partial_request = None;
+                    self.questions = QuestionSequence::default();
+                }
+                _ => {}
+            }
+            if matches!(harness, HarnessEvent::RuntimeRequest { request_id, .. }
+                | HarnessEvent::RuntimeRequestResolved { request_id }
+                if self.partial_request.as_ref() == Some(request_id))
+            {
+                self.partial_request = None;
+            }
+            self.questions.observe(harness);
+        } else if redelivered {
+            return Ok(false);
         }
         let effect = self.state.reduce(Intent::Event(event.clone()));
         let effects = match &effect {
@@ -118,8 +195,64 @@ impl Projection {
         if !redelivered {
             self.cursor = seq;
         }
-        Ok(())
+        Ok(true)
     }
+
+    /// Whether the newest event of this kind in the conversation is this one.
+    fn last_of_kind(&self, harness: &HarnessEvent) -> bool {
+        let kind = std::mem::discriminant(harness);
+        self.state
+            .conversation
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                AgentEvent::Harness(event) if std::mem::discriminant(event) == kind => Some(event),
+                _ => None,
+            })
+            == Some(harness)
+    }
+
+    /// A reload of the same session came back empty although `shown` has rows.
+    pub fn lost_history_of(&self, shown: &Self) -> bool {
+        self.model.rows.is_empty()
+            && !shown.model.rows.is_empty()
+            && self.session.is_some()
+            && self.session == shown.session
+    }
+
+    pub fn save_progress(&mut self, progress: &mut ReconnectProgress) {
+        if let Some(id) = self.partial_request.take() {
+            if let Some(&seq) = self.requests.get(&id) {
+                progress.question = Some((id, seq, std::mem::take(&mut self.questions)));
+            }
+        }
+        if let (Some(runtime), Some(seq)) = (self.runtime, self.turn_seq) {
+            progress.turn = Some((runtime, seq, std::mem::take(&mut self.composer)));
+        }
+    }
+
+    pub fn restore_progress(&mut self, progress: &mut ReconnectProgress) -> bool {
+        let mut changed = false;
+        if progress
+            .question
+            .as_ref()
+            .is_some_and(|(id, seq, _)| self.requests.get(id) == Some(seq))
+        {
+            let (id, _, questions) = progress.question.take().expect("matching question");
+            self.partial_request = Some(id);
+            self.questions = questions;
+            changed = true;
+        }
+        if progress.turn.as_ref().is_some_and(|(runtime, seq, _)| {
+            self.runtime == Some(*runtime) && self.turn_seq == Some(*seq)
+        }) {
+            let (_, _, composer) = progress.turn.take().expect("matching turn");
+            self.composer.restore_activity_clock(&composer);
+            changed = true;
+        }
+        changed
+    }
+
     /// GPUI's status line above the reply box, timed against now.
     pub fn status_line(&self) -> Option<String> {
         self.composer
@@ -367,6 +500,7 @@ impl Projection {
             prompt,
             state,
             can_reply: self.can_reply(),
+            reconnecting: self.reconnecting,
         }
     }
     pub fn decision(&mut self, id: &str, decision: Decision) -> Result<Option<RuntimeDecision>> {
@@ -392,9 +526,14 @@ impl Projection {
             (RuntimeRequestKind::Question { questions }, Decision::Choose(choice)) => {
                 let questions: Vec<Question> = serde_json::from_value(questions.clone())
                     .map_err(|_| protocol("invalid structured questions"))?;
-                self.questions
+                let decision = self
+                    .questions
                     .choose(id, &questions, choice)
-                    .map_err(|message| MobileError::InvalidInput { message })
+                    .map_err(|message| MobileError::InvalidInput { message })?;
+                if decision.is_none() {
+                    self.partial_request = Some(id.to_owned());
+                }
+                Ok(decision)
             }
             _ => Err(MobileError::InvalidInput {
                 message: "decision does not match this prompt".into(),
@@ -781,9 +920,97 @@ mod tests {
         let started = serde_json::json!({"seq": 1, "redelivered": false, "event": {"kind": "harness",
             "event": serde_json::to_value(gitterm_core::chat::types::HarnessEvent::TurnStarted {
                 session_id: Some("s1".into()), model: None }).unwrap()}});
-        projection.event(&started, false).unwrap();
+        projection.event(&started).unwrap();
         let status = projection.snapshot().status.expect("visible while working");
         assert!(!status.is_empty() && status != "Ready", "{status}");
+    }
+
+    #[test]
+    fn a_redelivered_pending_request_is_applied_once_with_or_without_history() {
+        let mut projection = Projection::default();
+        let request = json!({"seq":3,"redelivered":true,"event":{"kind":"harness",
+            "event":{"type":"runtime_request","data":{"request_id":"permission","tool_use_id":"tool",
+                "kind":{"type":"permission","tool_name":"Read","input":{},"suggestions":[],"decision_reason":null}}}}});
+        projection.history(&json!([request["event"]])).unwrap();
+        projection.cursor = 3;
+        let rows = projection.model.rows.len();
+        assert!(!projection.event(&request).unwrap());
+        assert_eq!(projection.model.rows.len(), rows);
+        assert_eq!(projection.model.pending_rows().len(), 1);
+
+        let mut projection = Projection {
+            cursor: 3,
+            ..Projection::default()
+        };
+        assert!(projection.event(&request).unwrap());
+        let rows = projection.model.rows.len();
+        assert!(!projection.event(&request).unwrap());
+        assert_eq!(projection.model.rows.len(), rows);
+        assert_eq!(projection.model.pending_rows().len(), 1);
+    }
+
+    #[test]
+    fn an_empty_reload_of_the_same_session_is_lost_history_but_a_cleared_chat_is_not() {
+        let open = |session: &str, history: Value| {
+            let mut projection = Projection::default();
+            projection
+                .opened(
+                    &json!({"protocol":1,"scope":"act","head_seq":1,"claude_session_id":session}),
+                    true,
+                )
+                .unwrap();
+            projection.history(&history).unwrap();
+            projection
+        };
+        let shown = open("a", json!([{"type":"user_prompt","text":"hello"}]));
+        assert!(open("a", json!([])).lost_history_of(&shown));
+        assert!(!open("b", json!([])).lost_history_of(&shown));
+        assert!(!open("a", json!([])).lost_history_of(&open("a", json!([]))));
+    }
+
+    #[test]
+    fn standing_status_events_already_in_history_are_not_shown_twice() {
+        let model = json!({"seq":3,"redelivered":true,"event":{"kind":"harness",
+            "event":serde_json::to_value(HarnessEvent::ModelChanged("model-a".into())).unwrap()}});
+        let mut projection = Projection::default();
+        projection.history(&json!([model["event"]])).unwrap();
+        let rows = projection.model.rows.len();
+        assert_eq!(rows, 1);
+        assert!(!projection.event(&model).unwrap());
+        assert!(!projection.event(&model).unwrap());
+        assert_eq!(projection.model.rows.len(), rows);
+    }
+
+    #[test]
+    fn a_fresh_history_for_the_same_live_turn_preserves_the_composer_clock() {
+        let start = now_ms().saturating_sub(30_000);
+        let turn = serde_json::json!({"seq": 3, "redelivered": true, "event": {"kind": "harness",
+            "event": serde_json::to_value(HarnessEvent::TurnStarted {
+                session_id: Some("session".into()), model: None }).unwrap()}});
+        let run = |runtime| Projection {
+            runtime: Some(runtime),
+            ..Projection::default()
+        };
+        let mut before = run(1);
+        before
+            .history(&json!([{"kind":"turn_timing","start_ms":start}]))
+            .unwrap();
+        before.event(&turn).unwrap();
+
+        let mut after = run(1);
+        after.history(&json!([])).unwrap();
+        after.event(&turn).unwrap();
+        let mut restarted = run(2);
+        restarted.event(&turn).unwrap();
+
+        let now = now_ms();
+        let expected = before.composer.status_at(now);
+        assert_ne!(after.composer.status_at(now), expected);
+        let mut progress = ReconnectProgress::default();
+        before.save_progress(&mut progress);
+        assert!(!restarted.restore_progress(&mut progress));
+        assert!(after.restore_progress(&mut progress));
+        assert_eq!(after.composer.status_at(now), expected);
     }
 
     #[test]

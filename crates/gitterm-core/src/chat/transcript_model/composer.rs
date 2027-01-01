@@ -736,6 +736,13 @@ impl ComposerState {
         format!("Message {name}... (Enter to send, Shift+Enter for newline)")
     }
 
+    /// Retain the elapsed time when a fresh transcript still has the same turn.
+    pub fn restore_activity_clock(&mut self, previous: &Self) {
+        self.started_at_ms = previous.started_at_ms;
+        self.ended_at_ms = previous.ended_at_ms;
+        self.activity_replayed = previous.activity_replayed;
+    }
+
     pub fn status_at(&self, now: u64) -> String {
         let mut status = self.status.clone();
         let mut meta = Vec::new();

@@ -521,3 +521,341 @@ async fn core_sequences_questions_before_posting_complete_answer() {
     assert_eq!(fx.actions.load(Ordering::SeqCst), 1);
     handle.close();
 }
+
+struct ScriptedPhone {
+    client: Arc<Client>,
+    sockets: mpsc::UnboundedReceiver<warp::ws::WebSocket>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedPhone {
+    fn new(ready: bool) -> Self {
+        let chats = warp::path!("api" / "chats").map(move || {
+            let capabilities = if ready { vec!["chat_ready_v1"] } else { vec![] };
+            warp::reply::json(&json!({
+                "protocol":1, "phone":{"scope":"act"}, "capabilities":capabilities,
+                "running":[{"chat_id":"chat-1","title":"Fixture","repo":"fixture","state":"idle",
+                    "claude_session_id":"session-1","last_activity_unix_secs":42}],
+                "recent":[]
+            }))
+        });
+        let (connected, sockets) = mpsc::unbounded_channel();
+        let ws = warp::path!("api" / "ws")
+            .and(warp::ws())
+            .map(move |ws: warp::ws::Ws| {
+                let connected = connected.clone();
+                ws.on_upgrade(move |socket| async move {
+                    let _ = connected.send(socket);
+                })
+            });
+        let (addr, server) = warp::serve(chats.or(ws)).bind_ephemeral(([127, 0, 0, 1], 0));
+        Self {
+            client: Client::new(format!("http://{addr}"), "fixture-act".into()).unwrap(),
+            sockets,
+            server: tokio::spawn(server),
+        }
+    }
+
+    /// Opens in the background: it returns once the chat is shown or has failed.
+    fn open(
+        &self,
+        listener: Box<dyn ChatListener>,
+    ) -> tokio::task::JoinHandle<Result<Arc<gitterm_mobile::ChatHandle>, MobileError>> {
+        let client = self.client.clone();
+        tokio::spawn(async move { client.open_chat("chat-1".into(), listener).await })
+    }
+
+    async fn accept(&mut self, ready: bool, head: u64, gap: bool) -> (warp::ws::WebSocket, Value) {
+        let (mut socket, hello) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut socket = self.sockets.recv().await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(hello.to_str().unwrap()).unwrap();
+            (socket, value)
+        })
+        .await
+        .expect("phone attached");
+        let mut opened = json!({
+            "type":"opened","protocol":1,"chat_id":"chat-1","head_seq":head,"gap":gap,"scope":"act"
+        });
+        if ready {
+            assert_eq!(hello["capabilities"], json!(["chat_ready_v1"]));
+            opened["capabilities"] = json!(["chat_ready_v1"]);
+        }
+        send_frame(&mut socket, opened).await;
+        (socket, hello)
+    }
+}
+impl Drop for ScriptedPhone {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn send_frame(socket: &mut warp::ws::WebSocket, frame: Value) {
+    socket
+        .send(warp::ws::Message::text(frame.to_string()))
+        .await
+        .unwrap();
+}
+
+async fn send_history(socket: &mut warp::ws::WebSocket) {
+    send_frame(socket, json!({"type":"history", "events":history()})).await;
+}
+
+fn standing(mut frame: Value) -> Value {
+    frame["redelivered"] = json!(true);
+    frame
+}
+
+fn permission(seq: u64) -> Value {
+    event(
+        seq,
+        json!({"type":"runtime_request","data":{
+            "request_id":"permission-1","tool_use_id":"tool-1","kind":{
+                "type":"permission","tool_name":"Read","input":{},"suggestions":[],"decision_reason":null
+            }
+        }}),
+    )
+}
+
+fn question(seq: u64) -> Value {
+    event(
+        seq,
+        json!({"type":"runtime_request","data":{
+            "request_id":"question-1","tool_use_id":"ask-1","kind":{"type":"question","questions":[
+                {"question":"First?","options":[{"label":"One"}]},
+                {"question":"Second?","options":[{"label":"Two"}]}
+            ]}
+        }}),
+    )
+}
+
+fn has_text(snapshot: &ChatSnapshot, text: &str) -> bool {
+    snapshot.rows.iter().any(|row| {
+        row.markdown.contains(text)
+            || row
+                .title
+                .as_deref()
+                .is_some_and(|title| title.contains(text))
+    })
+}
+
+#[tokio::test]
+async fn eighteen_mib_history_opens_on_an_old_agent() {
+    let mut server = ScriptedPhone::new(false);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, hello) = server.accept(false, 9, false).await;
+    assert!(hello["after_seq"].is_null());
+    send_frame(
+        &mut socket,
+        json!({
+            "type":"history", "events":history(), "padding":"x".repeat(18 * 1024 * 1024)
+        }),
+    )
+    .await;
+    let snapshot = until(&mut rx, |s| s.can_reply).await;
+    assert!(has_text(&snapshot, "Hello fixture"));
+    let handle = opening.await.unwrap().unwrap();
+    handle.close();
+}
+
+#[tokio::test]
+async fn a_frame_over_sixty_four_mib_reports_the_limit() {
+    let mut server = ScriptedPhone::new(false);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept(false, 9, false).await;
+    // The phone may reject the frame header before the peer writes its body.
+    let _ = socket
+        .send(warp::ws::Message::text("x".repeat(64 * 1024 * 1024 + 1)))
+        .await;
+    let error = opening.await.unwrap().err().expect("the chat did not open");
+    assert!(error.to_string().contains("64 MiB"), "{error}");
+    assert!(rx.try_recv().is_err(), "no empty chat is shown");
+}
+
+#[tokio::test]
+async fn drops_before_history_attempt_three_fresh_opens_then_report_error() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    for _ in 0..3 {
+        let (socket, hello) = server.accept(true, 9, false).await;
+        assert!(hello["after_seq"].is_null());
+        drop(socket);
+    }
+    let error = opening.await.unwrap().err().expect("the chat did not open");
+    assert!(error.to_string().contains("three attempts"), "{error}");
+    assert!(rx.try_recv().is_err(), "no empty chat is shown");
+    assert!(server.sockets.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn negotiated_history_read_error_is_visible_without_opening_chat() {
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept(true, 9, false).await;
+    send_frame(
+        &mut socket,
+        json!({"type":"error","message":"Could not load chat history"}),
+    )
+    .await;
+    let error = opening.await.unwrap().err().expect("the chat did not open");
+    assert!(
+        error.to_string().contains("Could not load chat history"),
+        "{error}"
+    );
+    assert!(rx.try_recv().is_err(), "no empty chat is shown");
+}
+
+#[tokio::test]
+async fn drop_between_history_and_standing_permission_recovers_for_both_protocols() {
+    for ready in [false, true] {
+        let mut server = ScriptedPhone::new(ready);
+        let (listen, mut rx) = listener();
+        let opening = server.open(listen);
+        let (mut socket, _) = server.accept(ready, 7, false).await;
+        send_history(&mut socket).await;
+        if ready {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                    .await
+                    .is_err()
+            );
+        } else {
+            until(&mut rx, |s| s.can_reply).await;
+        }
+        drop(socket);
+
+        let (mut socket, hello) = server.accept(ready, 7, false).await;
+        if ready {
+            assert!(hello["after_seq"].is_null());
+            send_history(&mut socket).await;
+        } else {
+            assert_eq!(hello["after_seq"], 7);
+        }
+        send_frame(&mut socket, standing(permission(7))).await;
+        send_frame(&mut socket, standing(permission(7))).await;
+        if ready {
+            send_frame(&mut socket, json!({"type":"ready"})).await;
+        }
+        send_frame(
+            &mut socket,
+            event(8, json!({"type":"text_delta","data":"after standing"})),
+        )
+        .await;
+        let snapshot = until(&mut rx, |s| has_text(s, "after standing")).await;
+        assert_eq!(snapshot.prompt.unwrap().request_id, "permission-1");
+        let handle = opening.await.unwrap().unwrap();
+        handle.close();
+    }
+}
+
+#[tokio::test]
+async fn a_gap_keeps_partial_question_answers_on_fresh_reconnect() {
+    for ready in [true, false] {
+        let mut server = ScriptedPhone::new(ready);
+        let (listen, mut rx) = listener();
+        let opening = server.open(listen);
+        let (mut socket, _) = server.accept(ready, 1, false).await;
+        send_history(&mut socket).await;
+        send_frame(&mut socket, standing(question(1))).await;
+        if ready {
+            send_frame(&mut socket, json!({"type":"ready"})).await;
+        }
+        until(&mut rx, |s| s.prompt.is_some()).await;
+        let handle = opening.await.unwrap().unwrap();
+        handle
+            .answer("question-1".into(), Decision::Choose("One".into()))
+            .await
+            .unwrap();
+        let second = |s: &ChatSnapshot| {
+            matches!(&s.prompt,
+            Some(PromptView { kind: PromptKind::Question {question, ..}, .. }) if question == "Second?")
+        };
+        until(&mut rx, second).await;
+        drop(socket);
+        let reconnecting = until(&mut rx, |s| s.reconnecting).await;
+        assert!(has_text(&reconnecting, "Hello fixture") && second(&reconnecting));
+        let (mut socket, hello) = server.accept(ready, 6, true).await;
+        assert_eq!(hello["after_seq"], 1);
+        send_history(&mut socket).await;
+        if !ready {
+            until(&mut rx, |s| s.can_reply).await;
+            drop(socket);
+            let (resumed, hello) = server.accept(false, 6, false).await;
+            assert_eq!(hello["after_seq"], 6);
+            socket = resumed;
+        }
+        send_frame(&mut socket, standing(question(1))).await;
+        if ready {
+            send_frame(&mut socket, json!({"type":"ready"})).await;
+        }
+        until(&mut rx, |s| s.can_reply && !s.reconnecting && second(s)).await;
+        handle.close();
+    }
+}
+
+#[tokio::test]
+async fn connection_check_only_reconnects_for_a_missing_matching_pong() {
+    use std::time::Duration;
+    let mut server = ScriptedPhone::new(true);
+    let (listen, mut rx) = listener();
+    let opening = server.open(listen);
+    let (mut socket, _) = server.accept(true, 9, false).await;
+    send_history(&mut socket).await;
+    send_frame(&mut socket, json!({"type":"ready"})).await;
+    until(&mut rx, |s| s.can_reply).await;
+    let handle = opening.await.unwrap().unwrap();
+    handle.check_connection();
+    let ping = tokio::time::timeout(Duration::from_secs(1), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ping.is_ping());
+    socket.flush().await.unwrap(); // Tungstenite replies with the matching payload.
+                                   // A marker ensures the client processes the matching pong before the next check.
+    send_frame(
+        &mut socket,
+        event(10, json!({"type":"text_delta","data":"socket unchanged"})),
+    )
+    .await;
+    let current = until(&mut rx, |s| {
+        assert!(!s.reconnecting);
+        has_text(s, "socket unchanged")
+    })
+    .await;
+    assert!(current.can_reply);
+    handle.check_connection();
+    let next_ping = tokio::time::timeout(Duration::from_secs(1), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(next_ping.is_ping());
+    assert_ne!(next_ping.as_bytes(), ping.as_bytes());
+    // An explicit pong replaces tungstenite's queued automatic pong.
+    socket
+        .send(warp::ws::Message::pong(b"unrelated".to_vec()))
+        .await
+        .unwrap();
+    let reconnecting = tokio::time::timeout(
+        Duration::from_millis(3200),
+        until(&mut rx, |s| s.reconnecting),
+    )
+    .await
+    .expect("the missing pong timed out");
+    assert!(!reconnecting.can_reply);
+    assert!(has_text(&reconnecting, "Hello fixture"));
+    assert!(has_text(&reconnecting, "socket unchanged"));
+
+    let (mut reconnected, hello) = server.accept(true, 10, false).await;
+    assert_eq!(hello["after_seq"], 10);
+    send_frame(&mut reconnected, json!({"type":"ready"})).await;
+    let quiet = until(&mut rx, |s| !s.reconnecting).await;
+    assert!(quiet.can_reply && has_text(&quiet, "socket unchanged"));
+    handle.close();
+}
