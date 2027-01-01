@@ -39,10 +39,11 @@ impl crate::remote_client::RemoteClient for CaptureAgent {
     fn acp_chat_runtime(
         &self,
         _: &gitterm_core::remote::config::RemoteAgentConfig,
-        start: RemoteAcpChatStart,
-        _: gitterm_core::desktop_store::Receipt<()>,
+        mut start: RemoteAcpChatStart,
+        persist: Box<dyn FnOnce() -> Result<String, String> + Send>,
         _: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(Session, tokio::sync::mpsc::UnboundedReceiver<HarnessEvent>), String> {
+        start.catalog_tab_id = Some(persist()?);
         self.starts.lock().unwrap().push(start);
         let (commands, _) = tokio::sync::mpsc::unbounded_channel();
         let (wire, events) = tokio::sync::mpsc::unbounded_channel();
@@ -144,20 +145,23 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
     let services =
         gitterm_core::preview::service::ServiceContext::production(&state, "acp-fixture").unwrap();
     let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
-        "name": "Fixture", "abbrev": "FX", "color": "blue", "dir": root.path(),
+        "name": "Destination", "abbrev": "DS", "color": "blue", "dir": root.path(),
         "workspace_uid": "10000000-0000-4000-8000-000000000001", "tabs": [],
         "run_chats_in_agent": false,
     }))
     .unwrap();
     std::fs::write(
         state.join("workspaces.json"),
-        serde_json::to_vec(&serde_json::json!({"workspaces":[workspace.clone()]})).unwrap(),
+        serde_json::to_vec(
+            &serde_json::json!({"active_workspace":0,"workspaces":[workspace.clone()]}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
     let client = Arc::new(CaptureAgent::default());
     let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
-    install_capture_agent(services, store, &client, &commands, cx);
+    install_capture_agent(services, store.clone(), &client, &commands, cx);
     let shutdown = RuntimeShutdown::new();
     for (agent, id) in [
         (AcpAgent::Antigravity, "saved-agy"),
@@ -171,6 +175,22 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
             mode: None,
             effort: None,
         });
+        let catalog_id = uuid::Uuid::new_v4().to_string();
+        tab.extra.insert(
+            gitterm_core::remote::catalog::CATALOG_TAB_ID.into(),
+            catalog_id.clone().into(),
+        );
+        if agent == AcpAgent::OpenCode {
+            tab.session_uid = None;
+        }
+        let saved_tab = tab.clone();
+        store
+            .transact_workspaces(move |file| {
+                file.workspaces[0].tabs.push(saved_tab);
+                Ok(())
+            })
+            .wait()
+            .unwrap();
         let mut background = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             background = Some(cx.new(|cx| {
@@ -188,6 +208,8 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
             gpui::Empty
         });
         let pane = background.unwrap();
+        let uid = pane.read_with(cx, |pane, _| pane.target().session_uid);
+        assert!(uuid::Uuid::parse_str(&uid).is_ok());
         // The saved chat is mounted in the background and has never opened a
         // provider stream. The task-host link already knows its persisted UID.
         assert!(client.starts.lock().unwrap().is_empty());
@@ -215,6 +237,20 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
         );
         assert_eq!(start.resume.as_deref(), Some(id));
         assert_eq!(start.config.backend(), AgentBackend::Acp(agent));
+        let file = store.committed_workspaces().wait().unwrap();
+        let saved = file.workspaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.session_uid.as_deref() == Some(&uid))
+            .unwrap();
+        assert_eq!(
+            saved.extra[gitterm_core::remote::catalog::CATALOG_TAB_ID],
+            catalog_id
+        );
+        assert!(
+            !saved.extra.contains_key(OWNER_WORKSPACE_UID),
+            "existing ACP session acquired a fabricated origin"
+        );
         pane.update(cx, |pane, cx| {
             let note = "Close the old GitTerm (Iced) to continue this chat here";
             assert!(pane.receive_acp_event(

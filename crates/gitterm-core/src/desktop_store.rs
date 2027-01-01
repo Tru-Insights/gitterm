@@ -165,6 +165,10 @@ impl RepoKeys {
         error
     }
 
+    pub fn error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
+    }
+
     pub fn canonical_path(&self, configured: &str) -> Option<std::path::PathBuf> {
         let state = self.state.lock().unwrap();
         let bytes = state.values.get(configured)?.clone();
@@ -177,6 +181,37 @@ impl RepoKeys {
         {
             String::from_utf8(bytes).ok().map(Into::into)
         }
+    }
+
+    /// An unanswered configured root leaves a negative checkout check pending.
+    /// Compare all roots under one frame of evidence.
+    pub fn contains_checkout<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+        cwd: &Path,
+    ) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        if !state.seeded || state.error.is_some() {
+            return None;
+        }
+        let mut complete = true;
+        for root in roots {
+            let Some(bytes) = state.values.get(root) else {
+                complete = false;
+                continue;
+            };
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                Path::new(std::ffi::OsStr::from_bytes(bytes))
+            };
+            #[cfg(not(unix))]
+            let path = Path::new(std::str::from_utf8(bytes).ok()?);
+            if cwd.starts_with(path) {
+                return Some(true);
+            }
+        }
+        complete.then_some(false)
     }
 
     pub fn subscribe(
@@ -278,15 +313,28 @@ mod repo_keys_tests {
         let (unseeded, mut changes) = keys.subscribe();
         assert!(!unseeded.replace);
         assert_eq!(unseeded.error, None);
+        let configured = ["/alias"];
+        let cwd = Path::new("/canonical/checkout");
+        assert_eq!(keys.contains_checkout(configured, cwd), None);
         keys.catalog_snapshot(1, true);
         assert!(changes.try_recv().is_err());
         keys.accept(CatalogRepoKeys {
             replace: true,
             revision: 1,
+            rows: vec![CatalogRepoKey {
+                configured_path: "/alias".into(),
+                canonical_path: Some(b"/canonical".to_vec()),
+            }],
             ..Default::default()
         });
         assert!(changes.try_recv().unwrap().replace);
         assert!(keys.subscribe().0.replace);
+        assert_eq!(keys.contains_checkout(configured, cwd), Some(true));
+        let outside = Path::new("/outside");
+        assert_eq!(keys.contains_checkout(configured, outside), Some(false));
+        assert_eq!(keys.contains_checkout(["/new-alias"], outside), None);
+        keys.disconnected("connection stopped".into());
+        assert_eq!(keys.contains_checkout(configured, cwd), None);
     }
 
     #[test]
@@ -967,6 +1015,7 @@ impl DesktopStore {
     /// Read the last committed catalog in the same order as workspace edits.
     pub fn committed_workspaces(&self) -> Receipt<WorkspacesFile> {
         self.submit(|state, root, _, _| {
+            state.refresh_catalog()?;
             state.workspaces.baseline.clone().ok_or_else(|| {
                 state
                     .workspaces

@@ -1,14 +1,56 @@
 //! Agent registrations are link-scoped authority.
 use super::*;
 use crate::local_agent::{Command, Connection, Event, LocalAgentLink};
-use gitterm_core::tasks::AgentDeliveryRecipient;
-use std::collections::HashMap;
+use crate::remote_workspaces::{
+    AcpRegistration, AcpRegistrationCheck, SavedAcpTabs, check_local_registration_checkout,
+};
+use gitterm_core::{
+    remote::task_host_link::{AcpChatBinding, CheckoutBinding},
+    tasks::AgentDeliveryRecipient,
+};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 pub(super) struct Registered {
     chat: OpenChat,
     workspace: String,
     busy: bool,
+    admitted: bool,
+    serial: u64,
+    adoption_fence: Arc<()>,
+    acp_binding: Option<AcpChatBinding>,
 }
+
+/// Order durable proof within one registration. Distinct agents, origins or
+/// pins describe different identities.
+fn acp_binding_order(
+    previous: Option<&AcpChatBinding>,
+    reported: Option<&AcpChatBinding>,
+) -> Option<Ordering> {
+    use CheckoutBinding::{CatalogTabId, NoTab};
+    match (previous, reported) {
+        (None, None) => Some(Ordering::Equal),
+        (None, Some(_)) => Some(Ordering::Less),
+        (Some(_), None) => Some(Ordering::Greater),
+        (Some(previous), Some(reported)) if previous == reported => Some(Ordering::Equal),
+        (Some(previous), Some(reported))
+            if previous.origin_workspace_uid == reported.origin_workspace_uid
+                && previous.agent == reported.agent =>
+        {
+            match (&previous.checkout_binding, &reported.checkout_binding) {
+                (Some(NoTab(true)), Some(CatalogTabId(_))) => Some(Ordering::Less),
+                (Some(CatalogTabId(_)), Some(NoTab(true))) => Some(Ordering::Greater),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+type BeforeAcpRetry = Box<dyn FnOnce(&mut TaskHostOwner, &mut Context<TaskHostOwner>)>;
 
 #[derive(Default)]
 pub(super) struct AgentHost {
@@ -21,6 +63,20 @@ pub(super) struct AgentHost {
     // Recognize agent callers across replays, including temporarily absent chats.
     targets: HashMap<String, usize>,
     identities: HashMap<String, AgentDeliveryRecipient>,
+    pending_acp: HashSet<String>,
+    deferred_acp: HashSet<String>,
+    adopting_acp: bool,
+    repo_keys_watch: Option<Task<()>>,
+    repo_keys_epoch: u64,
+    registration_serial: u64,
+    #[cfg(test)]
+    adoption_attempts: usize,
+    #[cfg(test)]
+    on_failed_acp_adoption: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    fail_acp_presentation: bool,
+    #[cfg(test)]
+    before_acp_retry: Option<BeforeAcpRetry>,
 }
 impl AgentHost {
     pub(super) fn connected(&self) -> bool {
@@ -199,6 +255,10 @@ impl TaskHostOwner {
         self.agent.commands = None;
         self.agent.binding = None;
         self.agent.registrations.clear();
+        self.agent.pending_acp.clear();
+        self.agent.deferred_acp.clear();
+        self.agent.adopting_acp = false;
+        self.agent.repo_keys_watch = None;
         if cx
             .try_global::<crate::local_agent::Access>()
             .is_some_and(|access| access.0.is_some())
@@ -233,45 +293,73 @@ impl TaskHostOwner {
                 claude_session_id,
                 workspace,
                 cwd,
+                acp_binding,
             } => {
+                let acp = agent_chat_id.strip_prefix("acp-") == Some(session_uid.as_str());
+                let previous = self.agent.registrations.get(&session_uid);
+                let binding_order = if acp && let Some(previous) = previous {
+                    acp_binding_order(previous.acp_binding.as_ref(), acp_binding.as_ref())
+                } else {
+                    Some(Ordering::Equal)
+                };
                 let error = if self.app_caller_conflicts(&session_uid, cx) {
                     Some("session_uid conflicts with an open app pane or terminal".to_string())
                 } else if !gitterm_core::session::valid_task_host_uid(&session_uid)
                     || agent_chat_id.is_empty()
                 {
                     Some("Invalid agent chat identity".to_string())
-                } else if self.agent.identities.get(&session_uid).is_some_and(|r| {
+                } else if binding_order.is_none() || self.agent.identities.get(&session_uid).is_some_and(|r| {
                     r.agent_chat_id != agent_chat_id
-                        || r.workspace != workspace
+                        || (!acp && r.workspace != workspace)
                         || r.cwd != cwd
-                        || matches!((&r.claude_session_id, &claude_session_id), (Some(old), Some(new)) if old != new)
+                        // `/clear` legitimately starts a new Claude conversation in the same chat.
+                        || (acp && matches!((&r.claude_session_id, &claude_session_id), (Some(old), Some(new)) if old != new))
                 }) {
                     Some("session_uid conflicts with an existing registration".to_string())
+                } else if !acp {
+                    self.registered_legacy_workspace(&workspace, &cwd, cx).err()
                 } else {
-                    self.agent_workspace(&workspace, &cwd, cx).err()
+                    None
                 };
                 if let Some(reason) = error {
+                    self.agent.deferred_acp.remove(&session_uid);
                     if self.agent.registrations.remove(&session_uid).is_some() {
                         self.host.revoke_caller(&session_uid);
                     }
+                    self.agent.pending_acp.remove(&session_uid);
                     self.agent.send(Command::Reject {
                         session_uid,
                         reason,
                     });
                     return;
                 }
+                // A snapshot can arrive after the live transition it predates.
+                // Keep the complete newer registration and its adoption fence.
+                if acp
+                    && previous.is_some_and(|previous| {
+                        binding_order == Some(Ordering::Greater)
+                            || (previous.chat.conversation.is_some() && claude_session_id.is_none())
+                    })
+                {
+                    return;
+                }
+                self.agent.deferred_acp.remove(&session_uid);
                 let next = usize::MAX - self.agent.targets.len();
                 let tab_id = *self
                     .agent
                     .targets
                     .entry(session_uid.clone())
                     .or_insert(next);
-                let claude_session_id = claude_session_id.or_else(|| {
-                    self.agent
-                        .identities
-                        .get(&session_uid)
-                        .and_then(|r| r.claude_session_id.clone())
-                });
+                let claude_session_id = if acp {
+                    claude_session_id
+                } else {
+                    claude_session_id.or_else(|| {
+                        self.agent
+                            .identities
+                            .get(&session_uid)
+                            .and_then(|r| r.claude_session_id.clone())
+                    })
+                };
                 let busy = self
                     .agent
                     .registrations
@@ -287,9 +375,7 @@ impl TaskHostOwner {
                         claude_session_id: claude_session_id.clone(),
                     },
                 );
-                if let Some(recipient) = self.agent.identities.get(&session_uid) {
-                    crate::remote_workspaces::adopt_registered(recipient, cx);
-                }
+                self.agent.registration_serial += 1;
                 self.agent.registrations.insert(
                     session_uid.clone(),
                     Registered {
@@ -303,8 +389,23 @@ impl TaskHostOwner {
                         },
                         workspace,
                         busy,
+                        admitted: !acp,
+                        serial: self.agent.registration_serial,
+                        adoption_fence: Arc::new(()),
+                        acp_binding,
                     },
                 );
+                if acp {
+                    self.host.revoke_caller(&session_uid);
+                    self.agent.pending_acp.insert(session_uid);
+                    if self.agent.ready {
+                        self.flush_acp_registrations(false, cx);
+                    }
+                    return;
+                }
+                if let Some(recipient) = self.agent.identities.get(&session_uid) {
+                    crate::remote_workspaces::adopt_registered(recipient, cx);
+                }
                 delivery::agent_registered(&session_uid, &agent_chat_id, cx);
                 if self.agent.send(Command::Ack {
                     session_uid: session_uid.clone(),
@@ -350,38 +451,21 @@ impl TaskHostOwner {
                 {
                     mirror.link_generation = link_generation;
                 }
-                if self.agent.ready {
-                    return;
+                if !self.agent.ready {
+                    self.flush_acp_registrations(true, cx);
                 }
-                if !self.agent.send(Command::Ready) {
-                    self.agent_disconnected(cx);
-                    return;
-                }
-                self.agent.ready = true;
-                cx.emit(super::BrowserLinkChanged);
-                for uid in self.agent.registrations.keys() {
-                    self.host.issue_caller(uid);
-                }
-                if self.is_live()
-                    && let (Some(binding), Some(commands)) =
-                        (&self.agent.binding, &self.agent.commands)
-                {
-                    cx.set_global(crate::local_agent::Access::linked(
-                        binding.clone(),
-                        commands,
-                    ));
-                    cx.emit(super::AgentReady);
-                }
-                if self.mirror.is_some() {
-                    self.notice = self.agent_task_failure.clone();
-                }
+                return;
             }
             Event::Closed { session_uid } => {
+                self.agent.pending_acp.remove(&session_uid);
+                self.agent.deferred_acp.remove(&session_uid);
                 self.agent.registrations.remove(&session_uid);
                 self.host.revoke_caller(&session_uid);
                 crate::remote_workspaces::closed_on_host(session_uid, cx);
             }
             Event::Unregistered { session_uid } => {
+                self.agent.pending_acp.remove(&session_uid);
+                self.agent.deferred_acp.remove(&session_uid);
                 self.agent.registrations.remove(&session_uid);
                 self.host.revoke_caller(&session_uid);
             }
@@ -404,13 +488,14 @@ impl TaskHostOwner {
                         cx,
                     );
                 }
-                if !self.agent.linked() {
-                    return;
-                }
                 let Some(registration) = self.agent.registrations.get_mut(&session_uid) else {
                     return;
                 };
+                let changed = registration.busy != busy;
                 registration.busy = busy;
+                if !changed || !self.agent.linked() {
+                    return;
+                }
             }
             Event::DeliveryResult { status, detail, .. } => {
                 if self.agent.linked() {
@@ -426,7 +511,330 @@ impl TaskHostOwner {
         cx.notify();
     }
 
-    fn agent_workspace<'a>(
+    fn finish_agent_replay(&mut self, cx: &mut Context<Self>) {
+        if self.agent.ready {
+            return;
+        }
+        if !self.agent.send(Command::Ready) {
+            self.agent_disconnected(cx);
+            return;
+        }
+        self.agent.ready = true;
+        cx.emit(super::BrowserLinkChanged);
+        for (uid, registration) in &self.agent.registrations {
+            if registration.admitted {
+                self.host.issue_caller(uid);
+            }
+        }
+        if self.is_live()
+            && let (Some(binding), Some(commands)) = (&self.agent.binding, &self.agent.commands)
+        {
+            cx.set_global(crate::local_agent::Access::linked(
+                binding.clone(),
+                commands,
+            ));
+            cx.emit(super::AgentReady);
+        }
+        if self.mirror.is_some() {
+            self.notice = self.agent_task_failure.clone();
+        }
+        cx.notify();
+    }
+
+    fn flush_acp_registrations(&mut self, replay: bool, cx: &mut Context<Self>) {
+        if self.agent.adopting_acp {
+            return;
+        }
+        if self.agent.pending_acp.is_empty() {
+            if replay {
+                self.finish_agent_replay(cx);
+            }
+            return;
+        }
+        let recipients: Vec<_> = self
+            .agent
+            .pending_acp
+            .drain()
+            .filter_map(|uid| {
+                let registration = self.agent.registrations.get(&uid)?;
+                Some((
+                    AcpRegistration {
+                        recipient: self.agent.identities.get(&uid)?.clone(),
+                        binding: registration.acp_binding.clone(),
+                    },
+                    registration.serial,
+                    Arc::downgrade(&registration.adoption_fence),
+                ))
+            })
+            .collect();
+        let Some(store) = cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .map(|store| store.0.clone())
+        else {
+            if replay {
+                self.finish_agent_replay(cx);
+            }
+            self.raise(
+                "ACP registration checks require the live workspace catalog".into(),
+                cx,
+            );
+            return;
+        };
+        if self.agent.repo_keys_watch.is_none()
+            && let Some(keys) = store.repo_keys()
+        {
+            let (_, mut updates) = keys.subscribe();
+            let generation = self.agent.generation;
+            self.agent.repo_keys_watch = Some(cx.spawn(async move |owner, cx| {
+                while !matches!(
+                    updates.recv().await,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed)
+                ) {
+                    // Coalesce any keys frames already available.
+                    for _ in 0..updates.len() {
+                        if matches!(
+                            updates.try_recv(),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Empty
+                                | tokio::sync::broadcast::error::TryRecvError::Closed)
+                        ) {
+                            break;
+                        }
+                    }
+                    let live = owner.update(cx, |owner, cx| {
+                        if owner.agent.generation != generation
+                            || !owner.agent.connected()
+                            || owner.is_shut_down()
+                        {
+                            return false;
+                        }
+                        owner.agent.repo_keys_epoch += 1;
+                        if !owner.agent.adopting_acp && !owner.agent.deferred_acp.is_empty() {
+                            owner
+                                .agent
+                                .pending_acp
+                                .extend(owner.agent.deferred_acp.drain());
+                            owner.flush_acp_registrations(false, cx);
+                        }
+                        true
+                    });
+                    if !live.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
+        }
+        self.check_acp_batch(store, recipients, replay, false, cx);
+    }
+
+    fn check_acp_batch(
+        &mut self,
+        store: gitterm_core::desktop_store::DesktopStore,
+        recipients: Vec<(AcpRegistration, u64, std::sync::Weak<()>)>,
+        replay: bool,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent.adopting_acp = true;
+        let generation = self.agent.generation;
+        #[cfg(test)]
+        {
+            self.agent.adoption_attempts += 1;
+            if retry && let Some(event) = self.agent.before_acp_retry.take() {
+                event(self, cx);
+                if self.agent.generation != generation {
+                    return;
+                }
+            }
+        }
+        let repo_keys_epoch = self.agent.repo_keys_epoch;
+        let root = store.root().to_path_buf();
+        let workspace_owner = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .map(|source| source.owner.clone());
+        let receipt = crate::remote_workspaces::adopt_acp_batch(
+            &store,
+            recipients
+                .iter()
+                .map(|(registration, _, fence)| (registration.clone(), fence.clone()))
+                .collect(),
+            retry,
+        );
+        cx.spawn(async move |owner, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { receipt.wait_ordered() })
+                .await;
+            let _ = owner.update(cx, |owner, cx| {
+                if generation != owner.agent.generation
+                    || !owner.agent.connected()
+                    || owner.is_shut_down()
+                {
+                    return;
+                }
+                owner.agent.adopting_acp = false;
+                #[cfg(test)]
+                let result =
+                    if result.is_ok() && std::mem::take(&mut owner.agent.fail_acp_presentation) {
+                        Err("fixture presentation failed after durable adoption".into())
+                    } else {
+                        result
+                    };
+                let checks = match result {
+                    Ok((order, adoption)) => {
+                        if let Some(document) = adoption.document
+                            && let Some(workspace_owner) = workspace_owner
+                        {
+                            let current: HashSet<_> = recipients
+                                .iter()
+                                .filter_map(|(checked, serial, _)| {
+                                    let uid = checked.recipient.session_uid.as_str();
+                                    owner
+                                        .agent
+                                        .registrations
+                                        .get(uid)
+                                        .filter(|registration| registration.serial == *serial)
+                                        .map(|_| uid)
+                                })
+                                .collect();
+                            let _ = workspace_owner.update(cx, |workspace_owner, cx| {
+                                if workspace_owner.apply_desktop_ack(&root, (order, document), cx)
+                                    && let Some(catalog) = workspace_owner.iced_catalog()
+                                {
+                                    let rows: HashMap<_, _> = catalog
+                                        .open()
+                                        .filter_map(|(id, row)| {
+                                            Some((row.workspace_uid.clone()?, id))
+                                        })
+                                        .collect();
+                                    for (workspace, uid) in adoption.changed_tabs {
+                                        if current.contains(uid.as_str())
+                                            && let Some(&workspace) = rows.get(&workspace)
+                                            && !workspace_owner.chats.contains_key(&uid)
+                                        {
+                                            cx.emit(crate::remote_workspaces::LocalChatAdopted {
+                                                workspace,
+                                                uid,
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        adoption.checks
+                    }
+                    Err(error) => {
+                        #[cfg(test)]
+                        if let Some(repair) = owner.agent.on_failed_acp_adoption.take() {
+                            repair();
+                        }
+                        let remaining: Vec<_> = recipients
+                            .into_iter()
+                            .filter(|(checked, serial, _)| {
+                                let uid = &checked.recipient.session_uid;
+                                owner
+                                    .agent
+                                    .registrations
+                                    .get(uid)
+                                    .is_some_and(|registration| {
+                                        registration.serial == *serial
+                                            && registration.acp_binding == checked.binding
+                                    })
+                                    && owner.agent.identities.get(uid) == Some(&checked.recipient)
+                            })
+                            .collect();
+                        if repo_keys_epoch != owner.agent.repo_keys_epoch {
+                            owner
+                                .agent
+                                .pending_acp
+                                .extend(owner.agent.deferred_acp.drain());
+                        }
+                        if !retry && !remaining.is_empty() {
+                            owner.check_acp_batch(store, remaining, replay, true, cx);
+                            return;
+                        }
+                        owner.flush_acp_registrations(replay, cx);
+                        if !remaining.is_empty() {
+                            owner.raise(
+                                format!(
+                                    "Could not verify {} ACP registrations: {error}",
+                                    remaining.len()
+                                ),
+                                cx,
+                            );
+                        }
+                        return;
+                    }
+                };
+                let mut settled = false;
+                let mut unavailable = None;
+                for ((checked_registration, serial, _), checked) in
+                    recipients.into_iter().zip(checks)
+                {
+                    let recipient = checked_registration.recipient;
+                    let uid = recipient.session_uid;
+                    let Some(registration) = owner
+                        .agent
+                        .registrations
+                        .get_mut(&uid)
+                        .filter(|registration| registration.serial == serial)
+                    else {
+                        continue;
+                    };
+                    settled |= !matches!(checked, AcpRegistrationCheck::AwaitingCheckout);
+                    match checked {
+                        AcpRegistrationCheck::Stale => {}
+                        AcpRegistrationCheck::AwaitingCheckout => {
+                            owner.agent.deferred_acp.insert(uid);
+                        }
+                        AcpRegistrationCheck::CheckoutUnavailable(reason) => {
+                            owner.agent.deferred_acp.insert(uid);
+                            unavailable = Some(reason);
+                        }
+                        AcpRegistrationCheck::Unavailable(reason) => {
+                            unavailable = Some(reason);
+                        }
+                        AcpRegistrationCheck::Conflict(reason) => {
+                            owner.agent.registrations.remove(&uid);
+                            owner.host.revoke_caller(&uid);
+                            owner.agent.send(Command::Reject {
+                                session_uid: uid,
+                                reason,
+                            });
+                        }
+                        AcpRegistrationCheck::Saved(_) | AcpRegistrationCheck::Absent(_) => {
+                            let adopted = matches!(checked, AcpRegistrationCheck::Saved(_));
+                            registration.admitted = adopted;
+                            delivery::agent_registered(&uid, &recipient.agent_chat_id, cx);
+                            if owner.agent.send(Command::Ack {
+                                session_uid: uid.clone(),
+                            }) && owner.agent.linked()
+                                && adopted
+                            {
+                                owner.host.issue_caller(&uid);
+                            }
+                        }
+                    }
+                }
+                if repo_keys_epoch != owner.agent.repo_keys_epoch {
+                    owner
+                        .agent
+                        .pending_acp
+                        .extend(owner.agent.deferred_acp.drain());
+                }
+                owner.flush_acp_registrations(replay, cx);
+                if let Some(reason) = unavailable {
+                    if owner.notice.as_ref() != Some(&reason) {
+                        owner.raise(reason, cx);
+                    }
+                } else if !replay && settled {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn registered_legacy_workspace<'a>(
         &self,
         name: &str,
         cwd: &Path,
@@ -435,38 +843,18 @@ impl TaskHostOwner {
         let workspaces = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
             .map_or(&[][..], |source| &source.workspaces[..]);
-        let candidates: Vec<_> = workspaces
-            .iter()
-            .filter(|w| {
-                w.name == name
-                    && !w.is_legacy_remote()
-                    && crate::workspace_config::workspace_remote_id(w).is_none()
-            })
-            .collect();
-        if candidates.len() != 1 {
+        let mut candidates = workspaces.iter().filter(|w| {
+            w.name == name
+                && !w.is_legacy_remote()
+                && crate::workspace_config::workspace_remote_id(w).is_none()
+        });
+        let workspace = candidates
+            .next()
+            .ok_or("Agent chat must name one current local workspace")?;
+        if candidates.next().is_some() {
             return Err("Agent chat must name one current local workspace".into());
         }
-        let workspace = candidates[0];
-        // Registrations carry the host's cwd. Configured roots can retain
-        // aliases, so also use the canonical keys already published by the catalog.
-        let keys = cx
-            .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .and_then(|store| store.0.repo_keys());
-        let roots = std::iter::once(&workspace.dir).chain(workspace.repos.iter());
-        if !cwd.is_absolute()
-            || cwd
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-            || !roots.into_iter().any(|root| {
-                cwd.starts_with(root)
-                    || keys
-                        .as_ref()
-                        .and_then(|keys| keys.canonical_path(root))
-                        .is_some_and(|canonical| cwd.starts_with(canonical))
-            })
-        {
-            return Err("Agent chat cwd is outside its registered workspace".into());
-        }
+        check_local_registration_checkout(workspace, cwd, repo_keys(cx).as_deref())?;
         Ok(workspace)
     }
 
@@ -516,16 +904,41 @@ impl TaskHostOwner {
     pub(super) fn caller_chats(&self, cx: &App) -> Vec<OpenChat> {
         let mut chats = open_chats(cx);
         if self.agent.linked() {
-            chats.extend(
+            let app_chats: HashSet<_> = chats.iter().map(|chat| &chat.session_uid).collect();
+            let terminals: HashSet<_> = self
+                .terminal_callers
+                .iter()
+                .map(|caller| &caller.target.session_uid)
+                .filter(|uid| {
+                    self.host
+                        .require_issued_caller(Some(uid), "Terminal")
+                        .is_ok()
+                })
+                .collect();
+            let registered = with_acp_workspaces(cx, |workspaces| {
+                let acp = self
+                    .agent
+                    .registrations
+                    .iter()
+                    .any(|(uid, r)| {
+                        r.admitted && self.agent.identities.get(uid).is_some_and(is_acp)
+                    })
+                    .then(|| SavedAcpTabs::new(workspaces));
                 self.agent
                     .registrations
                     .values()
                     .filter(|r| {
-                        self.agent_workspace(&r.workspace, &r.chat.cwd, cx).is_ok()
-                            && !self.app_caller_conflicts(&r.chat.session_uid, cx)
+                        let uid = &r.chat.session_uid;
+                        !app_chats.contains(uid)
+                            && !terminals.contains(uid)
+                            && self
+                                .registration_workspace(r, workspaces, acp.as_ref(), cx)
+                                .is_ok()
                     })
-                    .map(|r| r.chat.clone()),
-            );
+                    .map(|r| r.chat.clone())
+                    .collect::<Vec<_>>()
+            });
+            chats.extend(registered);
         }
         chats
     }
@@ -535,33 +948,78 @@ impl TaskHostOwner {
         uid: &str,
         cx: &App,
     ) -> Option<gitterm_core::delegation_state::Caller> {
-        if !self.agent.linked() {
+        if !self.agent.linked() || self.app_caller_conflicts(uid, cx) {
             return None;
         }
         let r = self.agent.registrations.get(uid)?;
-        if self.app_caller_conflicts(uid, cx) {
-            return None;
-        }
-        let workspace = self.agent_workspace(&r.workspace, &r.chat.cwd, cx).ok()?;
-        let home = PathBuf::from(&workspace.dir);
-        Some(gitterm_core::delegation_state::Caller {
-            tab: gitterm_core::delegations::CallerTab {
-                session_uid: uid.into(),
-                chat_session_id: r.chat.conversation.clone(),
-                workspace: workspace.name.clone(),
-                cwd: r.chat.cwd.clone(),
-                remote: false,
-                home: home.clone(),
-                repos: workspace.repos.iter().map(PathBuf::from).collect(),
-            },
-            target: r.chat.session_state().target,
-            workspace_uid: crate::layout::stable_path_hash(&home),
-            local_root: Some(home),
+        with_acp_workspaces(cx, |workspaces| {
+            let acp = self
+                .agent
+                .identities
+                .get(uid)
+                .is_some_and(is_acp)
+                .then(|| SavedAcpTabs::new(workspaces));
+            let workspace = self
+                .registration_workspace(r, workspaces, acp.as_ref(), cx)
+                .ok()?;
+            if !workspace.active {
+                return None;
+            }
+            let home = PathBuf::from(&workspace.dir);
+            Some(gitterm_core::delegation_state::Caller {
+                tab: gitterm_core::delegations::CallerTab {
+                    session_uid: uid.into(),
+                    chat_session_id: r.chat.conversation.clone(),
+                    workspace: workspace.name.clone(),
+                    cwd: r.chat.cwd.clone(),
+                    remote: false,
+                    home: home.clone(),
+                    repos: workspace.repos.iter().map(PathBuf::from).collect(),
+                },
+                target: r.chat.session_state().target,
+                workspace_uid: crate::layout::stable_path_hash(&home),
+                local_root: Some(home),
+            })
         })
     }
 
+    fn registration_workspace<'a>(
+        &self,
+        registration: &Registered,
+        workspaces: &'a [gitterm_core::workspace_config::WorkspaceConfig],
+        acp: Option<&SavedAcpTabs<'_>>,
+        cx: &'a App,
+    ) -> Result<&'a gitterm_core::workspace_config::WorkspaceConfig, String> {
+        if !registration.admitted {
+            return Err("Agent registration is awaiting its ordered workspace check".into());
+        }
+        let uid = &registration.chat.session_uid;
+        let identity = self
+            .agent
+            .identities
+            .get(uid)
+            .ok_or("Missing agent registration identity")?;
+        if is_acp(identity) {
+            let row = acp
+                .ok_or("Missing ACP workspace catalog")?
+                .registration_workspace(
+                    &AcpRegistration {
+                        recipient: identity.clone(),
+                        binding: registration.acp_binding.clone(),
+                    },
+                    repo_keys(cx).as_deref(),
+                )?;
+            Ok(&workspaces[row])
+        } else {
+            self.registered_legacy_workspace(&registration.workspace, &registration.chat.cwd, cx)
+        }
+    }
+
     fn app_caller_conflicts(&self, uid: &str, cx: &App) -> bool {
-        open_chats(cx).iter().any(|chat| chat.session_uid == uid)
+        cx.try_global::<crate::work_sidebar::IcedWorkSource>()
+            .and_then(|source| source.owner.upgrade())
+            .and_then(|owner| owner.read(cx).chats.get(uid))
+            .is_some_and(|pane| !pane.read(cx).is_agent_hosted())
             || self.live_terminal_caller(uid).is_some()
     }
 
@@ -570,13 +1028,52 @@ impl TaskHostOwner {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_before_acp_retry(
+        &mut self,
+        event: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        self.agent.before_acp_retry = Some(Box::new(event));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fail_acp_presentation(&mut self) {
+        self.agent.fail_acp_presentation = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_repair_acp_adoption(&mut self, repair: impl FnOnce() + 'static) {
+        self.agent.on_failed_acp_adoption = Some(Box::new(repair));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_acp_adoption_attempts(&self) -> usize {
+        self.agent.adoption_attempts
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_agent_conversation(&self, uid: &str) -> Option<String> {
         self.agent.registrations.get(uid)?.chat.conversation.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_defer_acp_checkout(&mut self, uid: &str) {
+        assert!(self.agent.pending_acp.remove(uid));
+        self.agent.deferred_acp.insert(uid.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_acp_checkout_keys_arrived_during_adoption(&mut self) {
+        assert!(self.agent.adopting_acp);
+        self.agent.repo_keys_epoch += 1;
     }
 }
 
 #[cfg(test)]
 impl TaskHostOwner {
+    pub(crate) fn test_caller_chat_count(&self, cx: &App) -> usize {
+        self.caller_chats(cx).len()
+    }
+
     pub(crate) fn test_caller_admission(
         &self,
         uid: &str,
@@ -595,4 +1092,29 @@ impl TaskHostOwner {
         self.agent_disconnected(cx);
         self._agent_link = self.start_agent_link(link, cx);
     }
+}
+
+fn is_acp(identity: &AgentDeliveryRecipient) -> bool {
+    identity.agent_chat_id.strip_prefix("acp-") == Some(identity.session_uid.as_str())
+}
+
+fn repo_keys(cx: &App) -> Option<Arc<gitterm_core::desktop_store::RepoKeys>> {
+    cx.try_global::<crate::workspace_config::LiveWorkspaces>()
+        .and_then(|store| store.0.repo_keys())
+}
+
+fn with_acp_workspaces<R>(
+    cx: &App,
+    f: impl FnOnce(&[gitterm_core::workspace_config::WorkspaceConfig]) -> R,
+) -> R {
+    if let Some(store) = cx.try_global::<crate::workspace_config::LiveWorkspaces>()
+        && store.0.watch_catalog().is_some()
+    {
+        let published = store.0.latest_catalog();
+        return f(published
+            .as_ref()
+            .map_or(&[], |file| file.workspaces.as_slice()));
+    }
+    f(cx.try_global::<crate::work_sidebar::IcedWorkSource>()
+        .map_or(&[], |source| &source.workspaces))
 }

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "macos")]
+pub(in crate::agentd) mod catalog;
 use crate::agentd::protocol::v6::AcpAttention;
 #[cfg(target_os = "macos")]
 use crate::iced_retirement::try_iced_lifetime_lease as iced_quiescent;
@@ -26,6 +28,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Registration {
     workspace_uid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    catalog_no_tab: bool,
     agent: AcpAgent,
     unreaped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +54,26 @@ fn legacy_origin_unknown() -> bool {
 }
 
 impl Registration {
+    pub(super) fn durable_binding(&self) -> Option<super::super::protocol::v6::AcpChatBinding> {
+        use super::super::protocol::v6::{acp_chat_binding::CheckoutBinding, AcpChatBinding};
+        let checkout_binding = match &self.catalog_tab_id {
+            Some(id) => CheckoutBinding::CatalogTabId(id.clone()),
+            None if self.catalog_no_tab => CheckoutBinding::NoTab(true),
+            None => return None,
+        };
+        Some(AcpChatBinding {
+            origin_workspace_uid: self.workspace_uid.clone(),
+            agent: match self.agent {
+                AcpAgent::Antigravity => "antigravity",
+                AcpAgent::OpenCode => "opencode",
+                AcpAgent::Codex => "codex",
+                AcpAgent::Gemini => "gemini",
+            }
+            .into(),
+            checkout_binding: Some(checkout_binding),
+        })
+    }
+
     pub(super) fn is_open(&self) -> bool {
         !self.closed
     }
@@ -310,6 +336,18 @@ impl LocalHost {
         after: Option<u64>,
         generation: Option<&str>,
     ) -> Result<OpenAcp, Status> {
+        self.open_acp(desktop, start, after, generation, false)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn open_acp(
+        self: &Arc<Self>,
+        desktop: PathBuf,
+        start: RemoteAcpChatStart,
+        after: Option<u64>,
+        generation: Option<&str>,
+        derive_owner: bool,
+    ) -> Result<OpenAcp, Status> {
         let AgentBackend::Acp(agent) = start.config.backend() else {
             return Err(Status::invalid_argument("ACP chat requires an ACP backend"));
         };
@@ -326,15 +364,76 @@ impl LocalHost {
         if let Some(id) = &start.resume {
             validate_provider_id(id)?;
         }
-        let workspace = authorized_workspace(self, &desktop, &start.workspace_uid)?;
-        let cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
+        let id = format!("acp-{}", start.session_uid);
+        #[cfg(target_os = "macos")]
+        let snapshot = self.acp_catalog_snapshot()?;
+        #[cfg(target_os = "macos")]
+        let (workspace, cwd, binding, identity) = {
+            let catalog = catalog::Catalog::new(&snapshot).map_err(Status::unavailable)?;
+            let previous = self
+                .records
+                .lock()
+                .expect("registry poisoned")
+                .get(&id)
+                .cloned();
+            let (workspace, cwd, binding) = if let Some(record) = previous.as_ref() {
+                let acp = record.acp.as_ref().ok_or_else(|| {
+                    Status::already_exists("session UID belongs to another backend")
+                })?;
+                if acp.closed {
+                    return Err(Status::not_found("saved ACP chat was closed"));
+                }
+                if acp.unresolved {
+                    return Err(Status::failed_precondition(RETRY_START_NOTE));
+                }
+                let owner = catalog.owner(record).map_err(Status::permission_denied)?;
+                if !derive_owner
+                    && owner.workspace.workspace_uid.as_deref() != Some(&start.workspace_uid)
+                {
+                    return Err(Status::permission_denied(
+                        "ACP open workspace is not the saved owner",
+                    ));
+                }
+                owner.validate_cwd(&record.start.cwd)?;
+                let cwd = workspace_cwd(&start.cwd, &owner.workspace.dir, &owner.workspace.repos)?;
+                (
+                    owner.workspace.clone(),
+                    cwd,
+                    owner.binding().map(str::to_owned),
+                )
+            } else {
+                let workspace = catalog
+                    .workspace(&start.workspace_uid)
+                    .map_err(Status::permission_denied)?;
+                let cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
+                let record =
+                    record_from_start(id.clone(), workspace, cwd.clone(), start.clone(), agent);
+                let owner = catalog.owner(&record).map_err(Status::permission_denied)?;
+                owner.validate_cwd(&cwd)?;
+                (workspace.clone(), cwd, owner.binding().map(str::to_owned))
+            };
+            (workspace, cwd, binding, previous)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (workspace, cwd, binding) = {
+            let _ = derive_owner;
+            let workspace = authorized_workspace(&desktop, &start.workspace_uid)?;
+            let cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
+            (workspace, cwd, None::<String>)
+        };
+        if start
+            .catalog_tab_id
+            .as_ref()
+            .is_some_and(|id| binding.as_ref() != Some(id))
+        {
+            return Err(Status::permission_denied("ACP catalog reservation changed"));
+        }
         let chats = self
             .chats
             .upgrade()
             .ok_or_else(|| Status::unavailable("agent shutting down"))?;
-        let id = format!("acp-{}", start.session_uid);
         let matches_start = |record: &Record, acp: &Registration| {
-            acp.workspace_uid == start.workspace_uid
+            (cfg!(target_os = "macos") || acp.workspace_uid == start.workspace_uid)
                 && acp.agent == agent
                 && record.start.cwd == cwd
                 && start
@@ -352,7 +451,19 @@ impl LocalHost {
         let deadline = std::time::Instant::now() + CLOSE_WAIT;
         let (link, mut records, previous, adopted_legacy) = loop {
             let link = self.link.lock().expect("task link poisoned");
-            let records = self.records.lock().expect("registry poisoned");
+            let mut records = self.records.lock().expect("registry poisoned");
+            #[cfg(target_os = "macos")]
+            if !self.acp_catalog_current(&snapshot)
+                || match (identity.as_ref(), records.get(&id)) {
+                    (Some(before), Some(current)) => !catalog::same_registration(before, current),
+                    (None, None) => false,
+                    _ => true,
+                }
+            {
+                return Err(Status::unavailable(
+                    "ACP registration or workspace publication changed; retry open",
+                ));
+            }
             if self
                 .closed
                 .lock()
@@ -374,12 +485,26 @@ impl LocalHost {
                     ));
                 }
                 if let Some(chat) = chats.get(&id) {
+                    let bound_now = acp.catalog_tab_id.is_none() && binding.is_some();
+                    if bound_now {
+                        let mut next = record.clone();
+                        let acp = next.acp.as_mut().expect("ACP registration");
+                        acp.catalog_tab_id = binding.clone();
+                        acp.catalog_no_tab = false;
+                        self.commit_acp(&mut records, next)
+                            .map_err(Status::internal)?;
+                    }
+                    self.admit_acp_workspace(&records[&id], &workspace);
                     drop(records);
                     drop(link);
+                    if bound_now {
+                        self.registered(&id);
+                    }
+                    #[cfg(target_os = "macos")]
+                    self.admit_acp_attention(&start.session_uid, &workspace);
                     let attachment = chat.attach_acp(after, generation, true).ok_or_else(|| {
                         Status::unavailable("ACP provider is exiting; retry the same chat")
                     })?;
-                    self.admit_registered_task_chat(&id);
                     return Ok(OpenAcp::Live(Box::new(attachment)));
                 }
                 if acp.unresolved {
@@ -464,7 +589,7 @@ impl LocalHost {
             break (link, records, previous, adopted_legacy);
         };
 
-        let record = previous.clone().unwrap_or_else(|| {
+        let mut record = previous.clone().unwrap_or_else(|| {
             let mut record = record_from_start(id.clone(), &workspace, cwd, start, agent);
             record
                 .acp
@@ -473,6 +598,11 @@ impl LocalHost {
                 .adopted_legacy = adopted_legacy;
             record
         });
+        if binding.is_some() {
+            let acp = record.acp.as_mut().expect("ACP registration");
+            acp.catalog_tab_id = binding;
+            acp.catalog_no_tab = false;
+        }
         let config = AgentBackendConfig::Acp {
             agent,
             model: record.start.model.clone().unwrap_or_default(),
@@ -499,15 +629,15 @@ impl LocalHost {
                 format!("Bearer {}", self.proxy.token),
             )],
         });
-        if agent == AcpAgent::Antigravity {
-            config.add_dirs = workspace_dirs(&workspace, &config.cwd);
-        }
+        #[cfg(target_os = "macos")]
+        let watch_uid = uid.clone();
         let watch = Arc::new(AcpWatcher {
             host: Arc::downgrade(self),
             uid,
             activity: AtomicU8::new(ChatActivity::Idle as u8),
         });
         let prepare = {
+            let workspace = workspace.clone();
             let id = id.clone();
             let host = watch.host.clone();
             move |tools| {
@@ -520,6 +650,12 @@ impl LocalHost {
                     config.mcp_servers.extend(servers);
                 }
                 let prepare = move |closed| {
+                    #[cfg(target_os = "macos")]
+                    let publication = probe_host
+                        .upgrade()
+                        .ok_or_else(|| PrepareError::Setup("agent shutting down".into()))?
+                        .validate_acp_launch(&launch_id, &workspace)
+                        .map_err(PrepareError::Setup)?;
                     let guidelines = guidelines::for_launch(
                         &desktop,
                         &config.cwd,
@@ -559,26 +695,45 @@ impl LocalHost {
                     } else {
                         None
                     };
-                    Ok(acp_launch::local_launch(
+                    if matches!(agent, AcpAgent::Antigravity | AcpAgent::Codex) {
+                        config.add_dirs = workspace_dirs(&workspace, &config.cwd);
+                    }
+                    let launch = acp_launch::local_launch(
                         env!("CARGO_PKG_VERSION"),
                         config,
                         program,
                         Box::new(snapshots),
                     )
-                    .require_resume_identity()
-                    .with_process_registration(move |pid| {
-                        let _lease = lease;
-                        launches
-                            .upgrade()
-                            .ok_or("agent shutting down")?
-                            .record_acp_child(&launch_id, pid)
-                    })
-                    .with_identity_confirmation(move |session| {
-                        confirmations
-                            .upgrade()
-                            .ok_or("agent shutting down")?
-                            .confirm_acp(&record_id, session)
-                    }))
+                    .require_resume_identity();
+                    #[cfg(target_os = "macos")]
+                    let launch = {
+                        let host = probe_host.clone();
+                        let publication = publication.clone();
+                        let chat_id = launch_id.clone();
+                        launch.with_spawn_check(move || {
+                            host.upgrade()
+                                .ok_or("agent shutting down")?
+                                .check_acp_spawn(&publication, &chat_id)
+                        })
+                    };
+                    Ok(launch
+                        .with_process_registration(move |pid| {
+                            let _lease = lease;
+                            let host = launches.upgrade().ok_or("agent shutting down")?;
+                            #[cfg(target_os = "macos")]
+                            if !host.acp_catalog_current(&publication) {
+                                return Err(
+                                    "ACP workspace publication changed during launch".into()
+                                );
+                            }
+                            host.record_acp_child(&launch_id, pid)
+                        })
+                        .with_identity_confirmation(move |session| {
+                            confirmations
+                                .upgrade()
+                                .ok_or("agent shutting down")?
+                                .confirm_acp(&record_id, session)
+                        }))
                 };
                 spawn(prepare, id, host)
             }
@@ -595,7 +750,8 @@ impl LocalHost {
                 .contains(&record.start.session_uid);
         let tools = record.start.gitterm_tools;
         let cwd = PathBuf::from(&record.start.cwd);
-        let metadata = metadata(&record.start);
+        let mut metadata = metadata(&record.start);
+        metadata.workspace.clone_from(&workspace.name);
         records.insert(id.clone(), record);
         if let Err(error) = self.write_acp_records(&records) {
             match previous {
@@ -634,13 +790,25 @@ impl LocalHost {
                 return Err(Status::failed_precondition(error));
             }
         };
-        self.admit_task_progress(&records[&id]);
+        self.admit_acp_workspace(&records[&id], &workspace);
         drop(records);
         drop(link);
+        #[cfg(target_os = "macos")]
+        if tools {
+            self.admit_acp_attention(&watch_uid, &workspace);
+        }
         self.registered(&id);
         chat.attach_acp(after, generation, false)
             .map(|attachment| OpenAcp::Live(Box::new(attachment)))
             .ok_or_else(|| Status::unavailable("ACP provider exited; retry the same chat"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn admit_acp_attention(&self, session: &str, workspace: &WorkspaceConfig<String>) {
+        if let (Some(attention), Some(uid)) = (self.attention(), workspace.workspace_uid.as_deref())
+        {
+            attention.admit_acp_chat(session, uid, &workspace.name);
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -661,6 +829,7 @@ impl LocalHost {
                 .as_ref()
                 .ok_or_else(|| Status::not_found("unknown ACP chat"))?;
             RemoteAcpChatStart {
+                catalog_tab_id: None,
                 workspace_uid: acp.workspace_uid.clone(),
                 session_uid: record.start.session_uid.clone(),
                 cwd: record.start.cwd.clone(),
@@ -673,7 +842,7 @@ impl LocalHost {
                 },
             }
         };
-        self.open_durable_acp(desktop, start, after, generation)
+        self.open_acp(desktop, start, after, generation, true)
     }
 
     #[allow(clippy::result_large_err)]
@@ -689,7 +858,7 @@ impl LocalHost {
         let mut config =
             acp_launch::session_config(&start.config, cwd.into(), start.resume, Vec::new(), None)
                 .ok_or_else(|| Status::failed_precondition("saved ACP backend is read-only"))?;
-        if agent == AcpAgent::Antigravity {
+        if matches!(agent, AcpAgent::Antigravity | AcpAgent::Codex) {
             config.add_dirs = workspace_dirs(workspace, &config.cwd);
         }
         let roots = SnapshotRoots::new(
@@ -813,7 +982,7 @@ impl LocalHost {
         self.commit_acp(&mut records, next)
     }
 
-    fn commit_acp(
+    pub(super) fn commit_acp(
         &self,
         records: &mut HashMap<String, Record>,
         record: Record,
@@ -881,52 +1050,23 @@ fn validate_provider_id(id: &str) -> Result<(), Status> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::result_large_err)]
-fn authorized_workspace(
-    _local: &LocalHost,
-    _root: &Path,
-    uid: &str,
-) -> Result<WorkspaceConfig<String>, Status> {
-    #[allow(clippy::result_large_err)]
-    fn find(
-        rows: &[WorkspaceConfig<String>],
-        uid: &str,
-    ) -> Result<WorkspaceConfig<String>, Status> {
-        let mut workspaces = rows
-            .iter()
-            .filter(|workspace| workspace.workspace_uid.as_deref() == Some(uid));
-        let workspace = workspaces.next().ok_or_else(|| {
-            Status::permission_denied("ACP workspace is not registered on this agent")
-        })?;
-        if workspaces.next().is_some() {
-            return Err(Status::failed_precondition(
-                "ACP workspace identity is ambiguous",
-            ));
-        }
-        Ok(workspace.clone())
+fn authorized_workspace(root: &Path, uid: &str) -> Result<WorkspaceConfig<String>, Status> {
+    let rows = gitterm_core::workspace_document::read_legacy_local_workspaces(root)
+        .map_err(Status::internal)?;
+    let mut workspaces = rows
+        .into_iter()
+        .filter(|row| row.workspace_uid.as_deref() == Some(uid));
+    let workspace = workspaces.next().ok_or_else(|| {
+        Status::permission_denied("ACP workspace is not registered on this agent")
+    })?;
+    if workspaces.next().is_some() {
+        return Err(Status::failed_precondition(
+            "ACP workspace identity is ambiguous",
+        ));
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        use crate::agentd::workspace_catalog::CatalogError;
-
-        let rows = _local
-            .workspace_catalog()
-            .ok_or(CatalogError::Inactive)
-            .and_then(|writer| writer.snapshot())
-            .and_then(|snapshot| snapshot.phone_rows.clone())
-            .map_err(|error| match error {
-                CatalogError::Inactive => Status::unavailable("workspace catalog unavailable"),
-                error => Status::unavailable(format!("workspace catalog unavailable: {error:?}")),
-            })?;
-        find(&rows, uid)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let rows = gitterm_core::workspace_document::read_legacy_local_workspaces(_root)
-            .map_err(Status::internal)?;
-        find(&rows, uid)
-    }
+    Ok(workspace)
 }
 
 fn record_from_start(
@@ -964,6 +1104,8 @@ fn record_from_start(
         },
         acp: Some(Registration {
             workspace_uid: start.workspace_uid,
+            catalog_tab_id: None,
+            catalog_no_tab: true,
             agent,
             closed: false,
             unreaped: false,

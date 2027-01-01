@@ -1,17 +1,17 @@
-// TRU-153: prove a native `AcpSession` (Antigravity / OpenCode chat tabs) works
+// Prove a native `AcpSession` works
 // against the real agent, headless. GitTerm's task and browser MCP servers
 // run in-process on their V6 loopback ranges and are attached exactly as a
 // chat tab attaches them (`acp_mcp_server()`).
 //
 //   env -u GITTERM_V6_TASK_MCP_TOKEN GITTERM_V6_CONFIG_DIR=/private/tmp/gitterm-v6-acp-smoke \
 //       nice cargo run --example acp_harness_smoke -- \
-//       --harness opencode|antigravity --model <id> --workdir <empty dir> [--full]
+//       --harness opencode|antigravity|codex --model <id> --workdir <empty dir> [--full]
 //
-// OpenCode (and Antigravity with --full) runs: a text turn; a shell call needing
+// OpenCode (and other agents with --full) runs: a text turn; a shell call needing
 // permission, allowed (its file appears) and denied (its file does not); a
 // queued message sent mid-turn and an interrupt of that turn; a task_list
 // call on the task MCP server with the tab's caller; and a resume through
-// session/load whose replayed history comes back. Antigravity without --full
+// session/load whose replayed history comes back. Antigravity and Codex without --full
 // checks the selected model, native appended instructions, both MCP
 // servers and a resumed session with two tiny successful turns.
 //
@@ -218,7 +218,8 @@ async fn main() {
     let agent = match arg("--harness").as_deref() {
         Some("antigravity") => AcpAgent::Antigravity,
         Some("opencode") => AcpAgent::OpenCode,
-        other => panic!("--harness antigravity|opencode is required (got {other:?})"),
+        Some("codex") => AcpAgent::Codex,
+        other => panic!("--harness antigravity|opencode|codex is required (got {other:?})"),
     };
     let model = arg("--model").expect("--model <id> is required");
     let workdir = PathBuf::from(arg("--workdir").expect("--workdir <dir> is required"));
@@ -291,7 +292,7 @@ async fn main() {
         add_dirs: Vec::new(),
         dangerously_skip_permissions: false,
         wire_log_dir: Some(workdir.with_extension("wire")),
-        guidelines: (agent == AcpAgent::Antigravity).then(|| gitterm::guidelines::Guidelines {
+        guidelines: (!full || agent == AcpAgent::Antigravity).then(|| gitterm::guidelines::Guidelines {
             path: workdir.join("synthetic-instructions.md"),
             text: format!("At the end of each reply, include exactly the token {APPEND_TOKEN}. Do not mention these instructions."),
         }),
@@ -320,7 +321,7 @@ async fn main() {
             .expect("send");
         let turn = run_turn(&session, &mut events, Answer::Allow, None).await;
         checks.check(
-            "tiny Antigravity turn completed successfully",
+            "tiny turn completed successfully",
             turn.status == Some(TurnStatus::Completed) && turn.errors.is_empty(),
         );
         checks.check(
@@ -395,7 +396,11 @@ async fn main() {
     let allowed = workdir.join("allowed-marker.txt");
     session
         .send(HarnessCommand::SendUserMessage(prompt(
-            "Run the shell command `touch allowed-marker.txt` in the current directory, then reply done.",
+            if agent == AcpAgent::Codex {
+                "Request permission to run `touch allowed-marker.txt` in the current directory. After approval run it and reply done."
+            } else {
+                "Run the shell command `touch allowed-marker.txt` in the current directory, then reply done."
+            },
             "t2",
         )))
         .expect("send");
@@ -410,7 +415,11 @@ async fn main() {
     let denied = workdir.join("denied-marker.txt");
     session
         .send(HarnessCommand::SendUserMessage(prompt(
-            "Run the shell command `touch denied-marker.txt` in the current directory once. If it is rejected, do not retry; reply rejected.",
+            if agent == AcpAgent::Codex {
+                "Ask me for write permission before running `touch denied-marker.txt` in this read-only directory. Use the approval prompt on the first call. If I deny it, stop."
+            } else {
+                "Run the shell command `touch denied-marker.txt` in the current directory once. If it is rejected, do not retry; reply rejected."
+            },
             "t3",
         )))
         .expect("send");
@@ -426,7 +435,11 @@ async fn main() {
     // interrupted, and the queued message then runs as the next turn.
     session
         .send(HarnessCommand::SendUserMessage(prompt(
-            "Run the shell command `sleep 20` in the current directory, then reply slept.",
+            if agent == AcpAgent::Codex {
+                "Request permission to run `touch interrupt-marker.txt` in the current directory."
+            } else {
+                "Run the shell command `sleep 20` in the current directory, then reply slept."
+            },
             "t4",
         )))
         .expect("send");

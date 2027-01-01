@@ -1006,6 +1006,7 @@ impl LivePrs {
         snapshot.groups.clear();
         snapshot.found.clear();
         let mut client = (self.client)()?;
+        client.stop_reads_when(self.stopped.clone());
         let next_branch = {
             // Keep requests outside the published snapshot: a completion while
             // gh is running must survive publication of that older snapshot.

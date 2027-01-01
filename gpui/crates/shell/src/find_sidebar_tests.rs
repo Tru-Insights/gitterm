@@ -565,9 +565,11 @@ fn each_open_and_resume_action_has_the_iced_outcome_and_precedence() {
     assert_eq!(preview_actions(&entry, &remote, &facts).0.len(), 1);
     entry.backend = ChatBackend::Codex;
     assert_eq!(
-        preview_actions(&entry, &id, &FindFacts::default()).0.len(),
-        1
+        preview_actions(&entry, &id, &FindFacts::default()).0,
+        actions
     );
+    facts.machines[1].claude_chat = true;
+    assert_eq!(preview_actions(&entry, &remote, &facts).0.len(), 1);
     for outcome in [
         FindOutcome::Open { id: id.clone() },
         FindOutcome::Resume {

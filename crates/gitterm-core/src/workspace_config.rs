@@ -609,6 +609,13 @@ pub struct WorkspaceTabConfig {
 }
 
 impl WorkspaceTabConfig {
+    pub fn acp_agent(&self) -> Option<crate::chat::types::AcpAgent> {
+        match self.agent_config.as_ref()?.backend() {
+            crate::chat::types::AgentBackend::Acp(agent) => Some(agent),
+            _ => None,
+        }
+    }
+
     /// Project identity without changing the persisted DTO or reconstructing
     /// a tab/workspace and losing unrelated settings.
     pub fn session_identity(&self) -> crate::session::SavedIdentity {
@@ -1366,8 +1373,62 @@ pub enum ChatWorkspaceEdit {
     },
 }
 
+/// The tab field that holds the catalog's own id for that tab.
+pub const CATALOG_TAB_ID: &str = "catalog_tab_id";
+
 impl WorkspacesFile {
+    fn unique_acp_tab(&self, owner: &WorkspaceConfig, selected: &WorkspaceTabConfig) -> bool {
+        let Some(uid) = owner.workspace_uid.as_ref() else {
+            return false;
+        };
+        let Some(session) = selected.session_uid.as_ref() else {
+            return false;
+        };
+        let tab_id = selected.extra.get(CATALOG_TAB_ID);
+        let handle = selected.extra.get("agent_chat_session_id");
+        self.workspaces
+            .iter()
+            .filter(|row| row.workspace_uid.as_ref() == Some(uid))
+            .count()
+            == 1
+            && !self
+                .workspaces
+                .iter()
+                .flat_map(|row| &row.tabs)
+                .any(|other| {
+                    !std::ptr::eq(other, selected)
+                        && (other.session_uid.as_ref() == Some(session)
+                            || tab_id.is_some_and(|id| other.extra.get(CATALOG_TAB_ID) == Some(id))
+                            || handle.is_some_and(|id| {
+                                other.extra.get("agent_chat_session_id") == Some(id)
+                            }))
+                })
+    }
+
     pub fn chat_workspace(&mut self, edit: ChatWorkspaceEdit) -> Result<WorkspaceTarget, String> {
+        let (root_id, shown_id) = match &edit {
+            ChatWorkspaceEdit::Make { root, .. } => (root, root),
+            ChatWorkspaceEdit::Add { root, chat, .. } => (root, chat),
+        };
+        for id in std::iter::once(root_id).chain((shown_id != root_id).then_some(shown_id)) {
+            let mut matches = self
+                .workspaces
+                .iter()
+                .flat_map(|row| row.tabs.iter().map(move |tab| (row, tab)))
+                .filter(|(_, tab)| tab.chat_session_id.as_deref() == Some(id));
+            let Some((owner, selected)) =
+                matches.clone().find(|(_, tab)| tab.acp_agent().is_some())
+            else {
+                continue;
+            };
+            if matches.nth(1).is_some()
+                || !local_workspace(owner)
+                || !owner.active
+                || !self.unique_acp_tab(owner, selected)
+            {
+                return Err("ACP chat selection is missing or ambiguous".into());
+            }
+        }
         let (target, root, shown, made) = match edit {
             ChatWorkspaceEdit::Make {
                 root,

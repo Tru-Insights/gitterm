@@ -3,6 +3,14 @@ use std::sync::Arc;
 mod worker_recovery;
 pub use worker_recovery::{WorkerRecoveryEvidence, WorkerRecoveryTarget};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKER_DELEGATION_ROWS_SCANNED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static WORKER_FINALITY_ROWS_SCANNED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 use super::model::*;
 use super::{validate_task, validate_task_transition};
 use std::collections::{HashMap, HashSet};
@@ -12,6 +20,11 @@ use std::{fs, io};
 #[cfg(any(feature = "agent-host", test))]
 use std::{fs::OpenOptions, io::Write};
 
+fn open_worker_delegation(delegation: &Delegation) -> bool {
+    delegation.status.accepts_completion()
+        && !(delegation.status == DelegationStatus::Interrupted && delegation.has_result())
+}
+
 #[derive(Debug)]
 pub struct TaskStoreError {
     operation: &'static str,
@@ -20,7 +33,11 @@ pub struct TaskStoreError {
 }
 
 impl TaskStoreError {
-    fn new(operation: &'static str, path: impl Into<PathBuf>, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        operation: &'static str,
+        path: impl Into<PathBuf>,
+        detail: impl Into<String>,
+    ) -> Self {
         Self {
             operation,
             path: path.into(),
@@ -1094,6 +1111,8 @@ impl TaskStore {
     }
 
     pub fn delegation(&self, delegation_id: &str) -> Option<&Delegation> {
+        #[cfg(test)]
+        WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.set(rows.get() + self.delegations().len()));
         self.document
             .delegations
             .iter()
@@ -1618,15 +1637,13 @@ impl TaskStore {
     /// still report: requested, running, interrupted or blocked), newest
     /// first.
     pub fn open_worker_delegations(&self, task_id: &str) -> Vec<&Delegation> {
+        #[cfg(test)]
+        WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.set(rows.get() + self.delegations().len()));
         self.document
             .delegations
             .iter()
             .rev()
-            .filter(|delegation| {
-                delegation.status.accepts_completion()
-                    && !(delegation.status == DelegationStatus::Interrupted
-                        && delegation.has_result())
-            })
+            .filter(|delegation| open_worker_delegation(delegation))
             .filter(|delegation| {
                 matches!(
                     &delegation.child,
@@ -1634,6 +1651,45 @@ impl TaskStore {
                 )
             })
             .collect()
+    }
+
+    /// Resolve the newest eligible model choice for each restored queue entry.
+    pub(crate) fn queued_worker_choices<'a>(
+        &self,
+        requests: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<bool> {
+        let mut requested: HashMap<_, _> = requests
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key, index))
+            .collect();
+        let mut choices = vec![false; requested.len()];
+        if requested.is_empty() {
+            return choices;
+        }
+        for delegation in self.document.delegations.iter().rev() {
+            #[cfg(test)]
+            WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.set(rows.get() + 1));
+            let DelegationChild::TaskSession {
+                task_id,
+                preset_name: Some(preset),
+                ..
+            } = &delegation.child
+            else {
+                continue;
+            };
+            if !open_worker_delegation(delegation) {
+                continue;
+            }
+            if let Some(index) = requested.remove(&(task_id.as_str(), preset.as_str())) {
+                choices[index] =
+                    delegation.result.is_none() && delegation.options.user_model_choice;
+                if requested.is_empty() {
+                    break;
+                }
+            }
+        }
+        choices
     }
 
     pub fn worker_requiring_recovery(&self, task_id: &str) -> Option<&Delegation> {
@@ -1676,6 +1732,8 @@ impl TaskStore {
             return true;
         }
         self.document.delegations.iter().rev().find(|delegation| {
+            #[cfg(test)]
+            WORKER_FINALITY_ROWS_SCANNED.with(|rows| rows.set(rows.get() + 1));
             matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, task_session_id, .. }
                 if child == task_id && task_session_id.as_deref() == Some(session_id))
         }).is_some_and(|delegation| matches!(delegation.status, DelegationStatus::Completed | DelegationStatus::Failed { .. }))

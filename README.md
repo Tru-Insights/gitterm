@@ -109,6 +109,24 @@ eval "$(starship init bash)"   # bash
 Invoke-Expression (&starship init powershell)
 ```
 
+### Native Codex chat
+
+In a local workspace, choose **+ Session → New Codex chat**. The GitTerm
+agent runs `codex-acp` on the host Mac. Install the adapter on the agent's
+PATH and sign in to Codex with your ChatGPT account. Tested with
+`@agentclientprotocol/codex-acp` 2.18.0.
+
+```sh
+npm install -g @agentclientprotocol/codex-acp
+codex login
+```
+
+Chats start in read-only mode and use the adapter's default model. Use the
+chat controls to change permissions, model or reasoning effort. To continue
+a saved local Codex conversation, select **Resume as Chat**. Open chats
+are also available from a paired phone. **+ Session → CLI → Codex** still
+opens a terminal.
+
 ### Agent Presets
 
 GitTerm V6 ships with configurable AI coding agent presets. Option+click the `+` tab button to pick from your configured agents, or click `+` to launch the default. Presets are stored in `~/.config/gitterm-v6/config.json`:

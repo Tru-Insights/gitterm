@@ -59,6 +59,7 @@ fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) 
     }
     let uid = uuid::Uuid::new_v4().to_string();
     let registration = Event::Registered {
+        acp_binding: None,
         session_uid: uid.clone(),
         agent_chat_id: "agent-handle".into(),
         claude_session_id: None,
@@ -157,6 +158,7 @@ fn tru150_terminal_caller_uid_collision_is_rejected(cx: &mut TestAppContext) {
         owner.agent_event(
             generation,
             Event::Registered {
+                acp_binding: None,
                 session_uid: uid.clone(),
                 agent_chat_id: "intruder".into(),
                 claude_session_id: None,

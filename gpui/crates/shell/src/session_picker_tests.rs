@@ -79,6 +79,25 @@ fn rows(model: &PickerModel) -> Vec<PickerRow> {
 }
 
 #[test]
+fn native_codex_uses_the_live_chat_catalog_and_leaves_the_cli_separate() {
+    let mut data = inputs();
+    data.acp_chats = crate::chat::live_acp_catalog(&Default::default());
+    let mut model = opened(data);
+    let codex = labels(&model)
+        .iter()
+        .position(|label| label == "New Codex chat")
+        .unwrap();
+    assert_eq!(
+        model.activate(codex),
+        Some(SessionPickerEvent::Selected(
+            SessionPickerOutcome::AcpChat {
+                id: AcpAgent::Codex
+            }
+        ))
+    );
+}
+
+#[test]
 fn normal_root_matches_iced_labels_descriptions_icons_and_order() {
     let model = opened(inputs());
     assert_eq!(model.affordance_label(), "+ Session");

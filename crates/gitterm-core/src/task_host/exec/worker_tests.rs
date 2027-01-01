@@ -195,8 +195,15 @@ type TestExecutor = Executor<FakeTerminals, Sink>;
 fn fixture() -> (tempfile::TempDir, TestExecutor, DesktopSettings) {
     let root = tempfile::tempdir().unwrap();
     let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    git2::Repository::init(root.path()).unwrap();
+    let repository = crate::task_worktree::resolve_repository(root.path()).unwrap();
     for id in ["first", "second", "third"] {
         let mut task = crate::delegation_test_support::test_task(id, root.path());
+        task.repository = repository.identity.clone();
+        task.worktree.path = Some(repository.top_level.clone());
+        task.workspace.location = WorkspaceLocationIdentity::Local {
+            directory: repository.top_level.clone(),
+        };
         task.branch = format!("task/TRU-150-{id}");
         task.lifecycle = TaskLifecycle::Ready;
         store.insert(task).unwrap();
@@ -1196,6 +1203,7 @@ async fn agent_and_plain_launch_documents_match_the_shell_host_sequence() {
                     preset_name: agent.then(|| "Worker".into()),
                     origin: launch.origin,
                     user_model_choice: false,
+                    caller_guard: None,
                     worker: awaiting,
                     provider: None,
                     harness: harness.clone(),
@@ -1355,6 +1363,8 @@ async fn queue_promotion_preserves_the_recorded_preset_index_with_duplicate_name
             preset_idx: Some(1),
             origin: TaskLaunchOrigin::Agent,
             user_model_choice: false,
+            worker_model_choice: false,
+            caller_guard: None,
         });
     let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
     executor
@@ -2116,4 +2126,482 @@ async fn acp_worker_stop_tracking_keeps_the_terminal_open() {
     assert!(executor.workers.needs_input(&session));
     executor.deliver_results(true).await.unwrap();
     assert!(executor.sink.delivered.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_policy_blocked_queue_skips_grants_until_promotion_and_rechecks_add_dirs() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Guarded {
+        caller: Caller,
+        primary: PathBuf,
+        grants: AtomicUsize,
+        resolutions: AtomicUsize,
+        catalog_reads: AtomicUsize,
+    }
+    impl CallerFacts for Guarded {
+        fn caller(&self, _: &str) -> Result<Caller, String> {
+            self.resolutions.fetch_add(1, Ordering::Relaxed);
+            Ok(self.caller.clone())
+        }
+        fn task_caller_guard(&self, uid: Option<&str>) -> Result<Option<Caller>, String> {
+            uid.map(|uid| self.caller(uid)).transpose()
+        }
+        fn task_workspace_uid(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            primary: &Path,
+        ) -> Result<Option<String>, String> {
+            self.grants.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(primary, self.primary);
+            Ok(Some("fixture-acp-workspace".into()))
+        }
+        fn workspace_document(
+            &self,
+        ) -> Option<Result<Arc<crate::workspace_config::WorkspacesFile>, String>> {
+            self.catalog_reads.fetch_add(1, Ordering::Relaxed);
+            Some(Ok(Arc::new(Default::default())))
+        }
+
+        fn chat_sessions(&self) -> Vec<session::State> {
+            Vec::new()
+        }
+    }
+
+    let (root, mut executor, mut settings) = fixture();
+    settings.max_concurrent_local_tasks = 2;
+    settings.agent_presets[0].command = "codex".into();
+    let live = launch(&mut executor, root.path(), &settings, "second").await;
+    worker(&mut executor, "second", None);
+    let shared = launch(&mut executor, root.path(), &settings, "second").await;
+    let sessions = executor.workers.working_sessions();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.contains(&live) && sessions.contains(&shared));
+    let home = root.path().join("home");
+    let extra = root.path().join("additional");
+    let replacement = root.path().join("replacement");
+    let alias = root.path().join("repo-alias");
+    std::fs::create_dir(&home).unwrap();
+    for path in [&extra, &replacement] {
+        git2::Repository::init(path).unwrap();
+    }
+    std::os::unix::fs::symlink(&extra, &alias).unwrap();
+    let store = executor.host.store_mut().as_mut().unwrap();
+    let mut task = store.get("first").unwrap().clone();
+    task.workspace_uid = Some("fixture-acp-workspace".into());
+    let crate::tasks::WorkspaceLocationIdentity::Local { directory: primary } =
+        &task.workspace.location
+    else {
+        panic!("expected local task");
+    };
+    let primary = primary.clone();
+    store.replace(task).unwrap();
+    let caller = Caller {
+        tab: crate::delegations::CallerTab {
+            session_uid: FIXTURE_PARENT.into(),
+            chat_session_id: Some("fixture-provider".into()),
+            workspace: "Fixture".into(),
+            cwd: primary.clone(),
+            home: home.clone(),
+            repos: vec![primary.clone(), alias.clone()],
+            remote: false,
+        },
+        target: session::Target {
+            tab_id: 1,
+            session_uid: FIXTURE_PARENT.into(),
+            task_id: None,
+            task_session_id: None,
+        },
+        workspace_uid: 1,
+        local_root: Some(home),
+    };
+    let extra = crate::delegations::resolve_add_dir(&alias, &caller.tab).unwrap();
+    configured_worker(
+        &mut executor,
+        "first",
+        None,
+        crate::tasks::DelegationRunOptions {
+            add_dirs: vec![extra],
+            ..Default::default()
+        },
+    );
+    let task_file = root.path().join("tasks.json");
+    let mut history: crate::tasks::TaskStoreDocument =
+        serde_json::from_slice(&std::fs::read(&task_file).unwrap()).unwrap();
+    let mut cancelled = history.delegations[0].clone();
+    cancelled.status = crate::tasks::DelegationStatus::Cancelled;
+    let padding = 10_001 - history.delegations.len();
+    history.delegations.extend((0..padding).map(|index| {
+        let mut entry = cancelled.clone();
+        entry.delegation_id = format!("cancelled-{index}");
+        entry
+    }));
+    std::fs::write(&task_file, serde_json::to_vec(&history).unwrap()).unwrap();
+    *executor.host.store_mut() = Some(TaskStore::load(&task_file).unwrap());
+    assert_eq!(
+        executor.host.store().as_ref().unwrap().delegations().len(),
+        10_001
+    );
+    let facts = Arc::new(Guarded {
+        caller: caller.clone(),
+        primary,
+        grants: AtomicUsize::new(0),
+        resolutions: AtomicUsize::new(0),
+        catalog_reads: AtomicUsize::new(0),
+    });
+    executor.callers = facts.clone();
+    let now = chrono::Utc::now().timestamp();
+    executor.update_worker_plan_limits(crate::limits::PlanLimitsEvent::CodexRead(Some(Box::new(
+        crate::plan_limits::PlanLimits {
+            provider: Provider::Codex,
+            observed_at: now,
+            local: Some(true),
+            windows: vec![crate::plan_limits::LimitWindow {
+                label: "7d".into(),
+                used_percent: Some(99.0),
+                resets_at: Some(now + 86_400),
+            }],
+            alerts: vec![],
+            plan_type: None,
+            credits: None,
+        },
+    ))));
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    let ctx = context(root.path(), &settings, &env);
+    assert!(matches!(
+        executor
+            .launch_delegated_worker(&request("first"), &ctx, Some(&caller))
+            .await
+            .unwrap(),
+        Started::Queued(1)
+    ));
+    crate::tasks::store::WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.set(0));
+    crate::tasks::store::WORKER_FINALITY_ROWS_SCANNED.with(|rows| rows.set(0));
+    facts.grants.store(0, Ordering::Relaxed);
+    facts.resolutions.store(0, Ordering::Relaxed);
+    let before = std::fs::read(root.path().join("tasks.json")).unwrap();
+    for _ in 0..40 {
+        executor.promote_worker_queue(&ctx).await.unwrap();
+    }
+    assert_eq!(
+        crate::tasks::store::WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.get()),
+        0
+    );
+    assert_eq!(
+        crate::tasks::store::WORKER_FINALITY_ROWS_SCANNED.with(|rows| rows.get()),
+        0
+    );
+    assert_eq!(facts.grants.load(Ordering::Relaxed), 0);
+    assert_eq!(facts.resolutions.load(Ordering::Relaxed), 0);
+    assert_eq!(facts.catalog_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        std::fs::read(root.path().join("tasks.json")).unwrap(),
+        before
+    );
+    assert_eq!(executor.host.launch_queue().len(), 1);
+
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+    executor.host.launch_queue_mut()[0].user_model_choice = true;
+    executor.promote_worker_queue(&ctx).await.unwrap();
+    assert!(facts.grants.load(Ordering::Relaxed) > 0);
+    assert!(facts.resolutions.load(Ordering::Relaxed) > 0);
+    let task = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap();
+    assert_eq!(task.lifecycle, TaskLifecycle::Failed);
+    assert!(executor.host.launch_queue().is_empty());
+    assert_eq!(executor.terminals.0.lock().unwrap().commands.len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_worker_rejects_redirects_before_writing_a_brief() {
+    for same_repository in [false, true] {
+        check_queued_worker_redirect(same_repository).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_queued_worker_redirect(same_repository: bool) {
+    let (root, mut executor, mut settings) = fixture();
+    settings.agent_presets[0].command = "codex".into();
+    let repo = root.path().join("source");
+    let replacement = root.path().join("replacement");
+    std::fs::create_dir(&repo).unwrap();
+    crate::task_host::exec::tests::git(&repo, &["init", "-b", "main"]);
+    crate::task_host::exec::tests::git(&repo, &["commit", "--allow-empty", "-m", "Fixture"]);
+    if same_repository {
+        crate::task_host::exec::tests::git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sibling",
+                replacement.to_str().unwrap(),
+            ],
+        );
+    } else {
+        std::fs::create_dir(&replacement).unwrap();
+        crate::task_host::exec::tests::git(&replacement, &["init", "-b", "main"]);
+        crate::task_host::exec::tests::git(
+            &replacement,
+            &["commit", "--allow-empty", "-m", "Fixture"],
+        );
+    }
+    let source = crate::task_worktree::resolve_repository(&repo).unwrap();
+    let checkout = root.path().join("queued-checkout");
+    crate::task_host::exec::tests::git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "worker",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let store = executor.host.store_mut().as_mut().unwrap();
+    let mut task = store.get("first").unwrap().clone();
+    task.repository = source.identity;
+    task.workspace.location = crate::tasks::WorkspaceLocationIdentity::Local {
+        directory: source.top_level,
+    };
+    task.worktree.path = Some(checkout.canonicalize().unwrap());
+    store.replace(task).unwrap();
+    store
+        .record_lifecycle_signal(
+            "first",
+            TaskLifecycle::Queued,
+            None,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    executor
+        .host
+        .launch_queue_mut()
+        .push(crate::task_host::QueuedTaskLaunch {
+            task_id: "first".into(),
+            preset_idx: Some(0),
+            origin: TaskLaunchOrigin::Agent,
+            user_model_choice: false,
+            worker_model_choice: false,
+            caller_guard: None,
+        });
+    let env = [("HOME".into(), root.path().display().to_string())];
+    std::fs::rename(&checkout, root.path().join("displaced-checkout")).unwrap();
+    std::os::unix::fs::symlink(&replacement, &checkout).unwrap();
+    executor
+        .promote_worker_queue(&context(root.path(), &settings, &env))
+        .await
+        .unwrap();
+    let task = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap();
+    assert_eq!(task.lifecycle, TaskLifecycle::Failed);
+    assert!(!root.path().join("task-briefs").exists());
+    assert!(task.sessions.is_empty());
+    assert!(executor.terminals.0.lock().unwrap().commands.is_empty());
+}
+
+#[tokio::test]
+async fn queued_worker_override_stays_with_its_preset_and_restores_from_the_delegation() {
+    let (root, mut executor, mut settings) = fixture();
+    let holder = launch(&mut executor, root.path(), &settings, "first").await;
+    settings.agent_presets[0].command = "codex".into();
+    let mut alternate = settings.agent_presets[0].clone();
+    alternate.name = "Alternate".into();
+    settings.agent_presets.push(alternate);
+    configured_worker(
+        &mut executor,
+        "second",
+        None,
+        crate::tasks::DelegationRunOptions {
+            user_model_choice: true,
+            ..Default::default()
+        },
+    );
+    let env = [("HOME".into(), root.path().display().to_string())];
+    let ctx = context(root.path(), &settings, &env);
+    let mut launch = request("second");
+    assert!(matches!(
+        executor.launch_worker(&launch, &ctx).await.unwrap(),
+        Started::Queued(1)
+    ));
+    launch.preset_name = Some("Alternate".into());
+    assert!(matches!(
+        executor.launch_worker(&launch, &ctx).await.unwrap(),
+        Started::Queued(1)
+    ));
+    let entry = &executor.host.launch_queue()[0];
+    assert_eq!(entry.preset_idx, Some(0));
+    assert!(entry.worker_model_choice);
+    assert!(!entry.user_model_choice);
+
+    let mut restored = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    let queue = crate::task_host::restore_task_launch_queue(&mut restored, &settings.agent_presets)
+        .unwrap();
+    assert_eq!(queue[0].preset_idx, Some(0));
+    assert!(queue[0].worker_model_choice);
+    assert!(!queue[0].user_model_choice);
+
+    executor.workers.worker_reported_live(&holder, false);
+    executor.promote_worker_queue(&ctx).await.unwrap();
+    assert!(executor.host.launch_queue().is_empty());
+    assert_eq!(executor.terminals.0.lock().unwrap().commands.len(), 2);
+}
+
+#[test]
+fn restoring_one_hundred_queued_tasks_traverses_delegations_once() {
+    use crate::tasks::{
+        DelegationResult, HarnessKind, HarnessSelection, TaskHandoff, TaskStoreDocument,
+    };
+
+    let (root, mut executor, settings) = fixture();
+    configured_worker(
+        &mut executor,
+        "first",
+        None,
+        crate::tasks::DelegationRunOptions {
+            user_model_choice: true,
+            ..Default::default()
+        },
+    );
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .record_lifecycle_signal(
+            "first",
+            TaskLifecycle::Queued,
+            None,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    let file = root.path().join("tasks.json");
+    let mut document: TaskStoreDocument =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let template = document.tasks.remove(0);
+    let original = document.delegations.remove(0);
+    let delegation = |id: usize, sequence: usize, status, choice, result| {
+        let mut row = original.clone();
+        row.delegation_id = format!("fixture-{id}-{sequence}");
+        row.status = status;
+        row.options.user_model_choice = choice;
+        row.result = result;
+        if let DelegationChild::TaskSession {
+            task_id,
+            preset_name,
+            ..
+        } = &mut row.child
+        {
+            *task_id = format!("queued-{id}");
+            *preset_name = Some(settings.agent_presets[0].name.clone());
+        }
+        row
+    };
+    document.tasks = (0..100)
+        .map(|id| {
+            let mut task = template.clone();
+            task.task_id = format!("queued-{id}");
+            task.harness = Some(HarnessSelection {
+                kind: HarnessKind::TerminalPreset {
+                    preset_name: settings.agent_presets[0].name.clone(),
+                },
+                model: None,
+            });
+            task
+        })
+        .collect();
+    let result = || {
+        Some(DelegationResult {
+            handoff: Some(TaskHandoff {
+                summary: "Synthetic worker report".into(),
+                decisions: Vec::new(),
+                next_steps: Vec::new(),
+                blockers: Vec::new(),
+                updated_by_session_id: None,
+                updated_at: template.updated_at.clone(),
+            }),
+            ..Default::default()
+        })
+    };
+    document.delegations = (0..10_001)
+        .map(|index| match index {
+            0..100 => delegation(index, 0, DelegationStatus::Requested, true, None),
+            100 => delegation(0, 1, DelegationStatus::Requested, false, None),
+            101 => delegation(1, 1, DelegationStatus::Interrupted, false, result()),
+            102 => delegation(2, 1, DelegationStatus::Blocked, true, result()),
+            _ => delegation(index % 100, index, DelegationStatus::Cancelled, false, None),
+        })
+        .collect();
+    std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
+    let mut store = TaskStore::load(file).unwrap();
+    assert_eq!(store.delegations().len(), 10_001);
+    crate::tasks::store::WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.set(0));
+    let queue =
+        crate::task_host::restore_task_launch_queue(&mut store, &settings.agent_presets).unwrap();
+    assert_eq!(
+        crate::tasks::store::WORKER_DELEGATION_ROWS_SCANNED.with(|rows| rows.get()),
+        10_000 // The oldest row is already shadowed by a newer choice.
+    );
+    assert_eq!(queue.len(), 100);
+    for (i, entry) in queue.iter().enumerate() {
+        assert_eq!(entry.task_id, format!("queued-{i}"));
+        assert_eq!(entry.worker_model_choice, !matches!(i, 0 | 2));
+        assert!(!entry.user_model_choice);
+    }
+}
+
+#[tokio::test]
+async fn worker_assessment_shares_finality_across_provider_counts_and_local_slots() {
+    let (root, mut executor, mut settings) = fixture();
+    settings.max_concurrent_local_tasks = 2;
+    settings.agent_presets[0].command = "claude".into();
+    let claude_id = worker(&mut executor, "first", None);
+    launch(&mut executor, root.path(), &settings, "first").await;
+    settings.agent_presets[0].command = "codex".into();
+    let codex_id = worker(&mut executor, "first", None);
+    launch(&mut executor, root.path(), &settings, "first").await;
+    worker(&mut executor, "second", None);
+    launch(&mut executor, root.path(), &settings, "second").await;
+
+    let counts = || crate::tasks::store::WORKER_FINALITY_ROWS_SCANNED.with(|rows| rows.get());
+    crate::tasks::store::WORKER_FINALITY_ROWS_SCANNED.with(|rows| rows.set(0));
+    let usage = executor.working_worker_usage();
+    assert_eq!(usage.slot_holders, ["first", "second"]);
+    assert_eq!(usage.provider_count(Provider::Claude), 1);
+    assert_eq!(usage.provider_count(Provider::Codex), 2);
+    assert_eq!(counts(), 6);
+
+    let store = executor.host.store_mut().as_mut().unwrap();
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    store
+        .set_delegation_status(
+            &claude_id,
+            DelegationStatus::Failed {
+                message: "Synthetic final worker".into(),
+            },
+            &timestamp,
+        )
+        .unwrap();
+    store.cancel_delegation(&codex_id, &timestamp).unwrap();
+    crate::tasks::store::WORKER_FINALITY_ROWS_SCANNED.with(|rows| rows.set(0));
+    let usage = executor.working_worker_usage();
+    assert_eq!(usage.slot_holders, ["first", "second"]);
+    assert_eq!(usage.provider_count(Provider::Claude), 0);
+    assert_eq!(usage.provider_count(Provider::Codex), 2);
+    assert_eq!(counts(), 6);
 }

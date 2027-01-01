@@ -108,10 +108,11 @@ impl TaskHostOwner {
 }
 
 pub(super) fn agent_registered(uid: &str, agent_chat_id: &str, cx: &mut App) {
-    if let Some(pane) = chat_panes(cx).into_iter().find(|pane| {
-        let pane = pane.read(cx);
-        pane.is_agent_local() && pane.target().session_uid == uid
-    }) {
+    let pane = cx
+        .try_global::<crate::work_sidebar::IcedWorkSource>()
+        .and_then(|source| source.owner.upgrade())
+        .and_then(|owner| owner.read(cx).chats.get(uid).cloned());
+    if let Some(pane) = pane.filter(|pane| pane.read(cx).is_agent_local()) {
         pane.update(cx, |pane, cx| pane.agent_registered(agent_chat_id, cx));
     }
 }

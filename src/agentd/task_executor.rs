@@ -198,6 +198,7 @@ impl Runs {
                     reply,
                     launch,
                     delegation_id,
+                    caller_guard,
                     response,
                     ..
                 } => {
@@ -210,9 +211,10 @@ impl Runs {
                         .map(|delegation| delegation.parent.session_uid.clone());
                     let result = match inputs.settings() {
                         Ok(settings) => exec
-                            .launch_worker(
+                            .launch_delegated_worker(
                                 &launch,
                                 &inputs.context(&settings, caller.as_deref(), self.jobs.len()),
+                                caller_guard.as_deref(),
                             )
                             .await
                             .and_then(|started| match started {
@@ -361,12 +363,16 @@ pub(super) async fn dispatch(
     }
     let caller_uid = envelope.caller.clone();
     let label = classify_operation(&envelope.operation).label;
-    let worker = envelope.caller.as_deref().and_then(|uid| {
-        exec.workers
-            .session_states()
-            .into_iter()
-            .find(|state| state.target.session_uid == uid)
-    });
+    let worker = envelope
+        .caller
+        .as_deref()
+        .filter(|_| envelope.admission.is_none())
+        .and_then(|uid| {
+            exec.workers
+                .session_states()
+                .into_iter()
+                .find(|state| state.target.session_uid == uid)
+        });
     let (task, cwd) = if let Some(worker) = worker {
         let task = worker.target.task_id;
         let cwd = task
@@ -374,17 +380,27 @@ pub(super) async fn dispatch(
             .and_then(|id| exec.host.store().as_ref()?.get(id)?.worktree.path.clone());
         (task, cwd)
     } else {
-        match envelope
-            .caller
-            .as_deref()
-            .map(|uid| exec.callers.caller(uid))
-            .transpose()
-        {
+        let admitted = match envelope.caller.as_deref() {
+            Some(uid) => exec.callers.authorize_task_caller(uid).await.map(Some),
+            None => Ok(None),
+        };
+        match admitted {
             Err(error) => {
                 envelope.reply.send(Err(error));
                 return;
             }
             Ok(caller) => {
+                if caller
+                    .as_ref()
+                    .and_then(|(_, admission)| admission.as_ref())
+                    != envelope.admission.as_ref()
+                {
+                    envelope.reply.send(Err(
+                        "Task caller authorization changed while the request was queued".into(),
+                    ));
+                    return;
+                }
+                let caller = caller.map(|(caller, _)| caller);
                 if let Some(uid) = &envelope.caller {
                     exec.host.issue_caller(uid);
                 }

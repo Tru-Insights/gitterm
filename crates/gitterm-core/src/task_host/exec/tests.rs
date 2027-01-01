@@ -128,7 +128,7 @@ struct Fixture {
 fn req<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
 }
-fn git(dir: &Path, args: &[&str]) {
+pub(super) fn git(dir: &Path, args: &[&str]) {
     let mut command = std::process::Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_none_or(|n| n.starts_with("GIT_")) {
@@ -444,6 +444,7 @@ async fn executor_worker_preparation_returns_launch_after_saved_delegation() {
             preset_index,
             delegation_id,
             response,
+            ..
         } = effects.into_iter().next().unwrap()
         else {
             panic!("worker launch")
@@ -536,6 +537,56 @@ async fn executor_adopts_existing_checkout_and_refuses_busy_reuse() {
     assert!(refused.is_err());
     assert!(effects.is_empty());
     assert_eq!(std::fs::read(f.root.join("tasks.json")).unwrap(), before);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn executor_refuses_checkout_redirect_during_adoption() {
+    use std::os::unix::fs::symlink;
+
+    let mut f = Fixture::new();
+    let parent = f.repo.parent().unwrap();
+    let checkout = parent.join("requested");
+    let alias = parent.join("alias");
+    let sibling = parent.join("sibling");
+    for (branch, path) in [("requested", &checkout), ("sibling", &sibling)] {
+        git(
+            &f.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path.to_str().unwrap(),
+                "main",
+            ],
+        );
+    }
+    symlink(&checkout, &alias).unwrap();
+    // Request the stable alias, then put its original target back before the
+    // authorization fence. Only the adoption lookup sees the sibling.
+    let displaced = parent.join("displaced");
+    let requested = checkout.clone();
+    f.executor.effects.adoption_resolution_hook = Some(Box::new(move |before| {
+        if before {
+            std::fs::rename(&requested, &displaced).unwrap();
+            symlink(&sibling, &requested).unwrap();
+        } else {
+            std::fs::remove_file(&requested).unwrap();
+            std::fs::rename(&displaced, &requested).unwrap();
+        }
+    }));
+    let (effect, pending) = f.dispatch(Op::DelegateTask(req(
+        json!({"title":"Redirect","objective":"Work here","checkout":alias}),
+    )));
+    let effects = f.executor.execute_effect(effect, "delegate_task").await;
+    assert!(effects.is_empty());
+    assert!(pending
+        .await
+        .unwrap_err()
+        .contains("checkout resolution changed"));
+    assert!(f.saved().tasks().is_empty());
+    assert!(!f.root.join("task-briefs").exists());
 }
 
 #[tokio::test]
@@ -1079,4 +1130,40 @@ async fn executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs() {
     assert_eq!(value["entries"][0]["live"]["title"], "Example");
     assert_eq!(value["entries"][0]["live"]["conflicting"], true);
     assert_eq!(value["root_chat_id"], "conversation");
+}
+
+#[tokio::test]
+async fn task_create_preserves_the_caller_guard_through_repository_resolution() {
+    struct Guarded(Arc<LiveCallers>);
+    impl CallerFacts for Guarded {
+        fn caller(&self, uid: &str) -> Result<Caller, String> {
+            self.0.caller(uid)
+        }
+        fn task_caller_guard(&self, caller: Option<&str>) -> Result<Option<Caller>, String> {
+            caller.map(|uid| self.0.caller(uid)).transpose()
+        }
+        fn task_workspace_uid(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &Path,
+        ) -> Result<Option<String>, String> {
+            Ok(Some("fixture-workspace".into()))
+        }
+        fn chat_sessions(&self) -> Vec<session::State> {
+            self.0.chat_sessions()
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.executor.callers = Arc::new(Guarded(fixture.callers.clone()));
+    let (effect, reply) = fixture.dispatch(Op::Create(req(json!({
+        "title":"Task","objective":"Work","repository_path":fixture.repo
+    }))));
+    let mut execute = Box::pin(fixture.executor.execute_effect(effect, "task_create"));
+    assert!(futures_util::poll!(&mut execute).is_pending());
+    fixture.callers.0.lock().unwrap()[0].workspace_uid += 1;
+    assert!(execute.await.is_empty());
+    assert!(reply.await.unwrap_err().contains("changed"));
+    assert!(fixture.saved().tasks().is_empty());
 }

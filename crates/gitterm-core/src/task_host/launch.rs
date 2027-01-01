@@ -27,6 +27,7 @@ use std::path::PathBuf;
 const STORE_GONE: &str = "GitTerm's task store became unavailable";
 /// Private saved launch data. Session extras are omitted from task tool responses.
 pub(crate) const WORKER_LAUNCH_COMMAND: &str = "worker_launch_command";
+const ACP_QUEUE_GUARD: &str = "acp_queue_requires_live_caller";
 
 /// A launch the local concurrency limit or plan policy deferred: the task
 /// sits in the store as `Queued`; this remembers which preset to start when
@@ -37,6 +38,8 @@ pub struct QueuedTaskLaunch {
     pub preset_idx: Option<usize>,
     pub origin: TaskLaunchOrigin,
     pub user_model_choice: bool,
+    pub worker_model_choice: bool,
+    pub caller_guard: Option<Box<crate::delegation_state::Caller>>,
 }
 
 fn restored_task_preset_index<C>(
@@ -76,18 +79,26 @@ pub fn restore_task_launch_queue<C>(
                 task.task_id.clone(),
                 task.updated_at.clone(),
                 task.harness.clone(),
+                task.extra.contains_key(ACP_QUEUE_GUARD),
             )
         })
         .collect();
     queued.sort_by(|a, b| a.1.cmp(&b.1));
     let mut launches = Vec::new();
-    for (task_id, _, harness) in queued {
-        match restored_task_preset_index(harness.as_ref(), presets) {
+    for (task_id, _, harness, needs_live_caller) in queued {
+        let preset = if needs_live_caller {
+            Err("The ACP caller changed when the agent restarted; request the worker again".into())
+        } else {
+            restored_task_preset_index(harness.as_ref(), presets)
+        };
+        match preset {
             Ok(index) => launches.push(QueuedTaskLaunch {
+                worker_model_choice: false,
                 task_id,
                 preset_idx: Some(index),
                 origin: TaskLaunchOrigin::Agent,
                 user_model_choice: false,
+                caller_guard: None,
             }),
             Err(error) => {
                 store.record_lifecycle_signal(
@@ -98,6 +109,13 @@ pub fn restore_task_launch_queue<C>(
                 )?;
             }
         }
+    }
+    let choices = store.queued_worker_choices(launches.iter().map(|entry| {
+        let preset = entry.preset_idx.expect("restored queue preset");
+        (entry.task_id.as_str(), presets[preset].name.as_str())
+    }));
+    for (entry, choice) in launches.iter_mut().zip(choices) {
+        entry.worker_model_choice = choice;
     }
     Ok(launches)
 }
@@ -184,6 +202,7 @@ pub struct LaunchRequest {
     /// The requester's own explicit choice. The worker's choice counts for
     /// policy too, but only the requester's is kept on a queue entry.
     pub user_model_choice: bool,
+    pub caller_guard: Option<Box<crate::delegation_state::Caller>>,
     pub worker: Option<AwaitingWorker>,
     /// The provider the final command spends (see [`launch_provider`]).
     pub provider: Option<Provider>,
@@ -314,6 +333,23 @@ impl TaskHost {
             })
     }
 
+    pub(in crate::task_host) fn launch_policy_blocked(
+        &self,
+        policy: &LaunchPolicy,
+        provider: Provider,
+        origin: TaskLaunchOrigin,
+        user_model_choice: bool,
+    ) -> bool {
+        origin.policy_blocked(
+            &policy.evaluation,
+            provider,
+            policy.running_workers > 0
+                || (provider == Provider::Codex
+                    && (self.delegations.busy() || policy.codex_runs > 0)),
+            user_model_choice,
+        )
+    }
+
     /// Decides whether `request` starts now or waits. `facts` are the
     /// frontend's current mutation facts with its slot holders; the host adds
     /// the policy decision. A queued launch is acknowledged only after the
@@ -334,14 +370,7 @@ impl TaskHost {
         // tasks without delegations, must pass policy unless explicitly
         // overridden.
         facts.policy_blocked = request.provider.is_some_and(|provider| {
-            request.origin.policy_blocked(
-                &policy.evaluation,
-                provider,
-                policy.running_workers > 0
-                    || (provider == Provider::Codex
-                        && (self.delegations.busy() || policy.codex_runs > 0)),
-                user_model_choice,
-            )
+            self.launch_policy_blocked(&policy, provider, request.origin, user_model_choice)
         });
         facts.policy_reason = policy.reason;
         let decision = self
@@ -364,23 +393,49 @@ impl TaskHost {
         let task_id = request.task_id;
         match decision {
             TaskMutationAction::QueueSession { position, .. } => {
+                if let Some(entry) = self
+                    .launch_queue
+                    .iter()
+                    .find(|entry| entry.task_id == task_id)
+                {
+                    if request.caller_guard.is_some() && request.caller_guard != entry.caller_guard
+                    {
+                        return Err(
+                            "The queued task belongs to a different caller authorization".into(),
+                        );
+                    }
+                }
                 if let Some(position) = update_queued_task_request(
                     &mut self.launch_queue,
                     &task_id,
                     request.origin,
                     request.user_model_choice,
                 ) {
+                    let entry = &mut self.launch_queue[position];
+                    if entry.preset_idx == request.preset_idx {
+                        entry.worker_model_choice = worker_choice;
+                    }
                     return Ok(LaunchAdmission::Queued {
                         position: position + 1,
                     });
                 }
                 let store = self.store_mut().as_mut().ok_or(STORE_GONE)?;
                 let timestamp = chrono::Utc::now().to_rfc3339();
+                let mut task = store
+                    .get(&task_id)
+                    .cloned()
+                    .ok_or("Queued task disappeared")?;
                 if let Some(selection) = request.harness {
-                    store
-                        .record_requested_harness(&task_id, selection, &timestamp)
-                        .map_err(|error| error.to_string())?;
+                    task.harness = Some(selection);
+                    task.updated_at.clone_from(&timestamp);
                 }
+                if request.caller_guard.is_some() {
+                    task.extra
+                        .insert(ACP_QUEUE_GUARD.into(), serde_json::Value::Bool(true));
+                } else {
+                    task.extra.remove(ACP_QUEUE_GUARD);
+                }
+                store.replace(task).map_err(|error| error.to_string())?;
                 store
                     .record_lifecycle_signal(&task_id, TaskLifecycle::Queued, None, &timestamp)
                     .map_err(|error| error.to_string())?;
@@ -389,6 +444,8 @@ impl TaskHost {
                     preset_idx: request.preset_idx,
                     origin: request.origin,
                     user_model_choice: request.user_model_choice,
+                    worker_model_choice: worker_choice,
+                    caller_guard: request.caller_guard,
                 });
                 Ok(LaunchAdmission::Queued { position })
             }

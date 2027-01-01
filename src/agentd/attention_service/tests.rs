@@ -2005,13 +2005,14 @@ async fn spawned_terminal_titles_use_saved_session_and_worker_ids() {
     let worker = manager
         .start_inner(
             WS.into(),
-            launch.cwd,
+            launch.cwd.clone(),
             launch.kind,
             launch.command,
             launch.env,
             launch.cols,
             launch.rows,
             Some(WorkerLaunch {
+                expected_checkout: std::path::Path::new(&launch.cwd).canonicalize().unwrap(),
                 session_id: worker_uid.into(),
                 exit_tx,
                 receipt_dir: None,
@@ -2113,4 +2114,42 @@ async fn finishing_a_parked_terminal_emits_notice_after_catalog_wake() {
     assert!(row["parked"].is_null());
     assert_eq!(row["park_wake_reason"], "finished");
     assert!(muted.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn catalog_owned_attention_uses_renamed_workspace_for_completion() {
+    let app = Desktop::new().await;
+    let mut viewer = app.watch(VIEWER, true, None, 0);
+    let old = app.hub.catalog().unwrap();
+    app.hub
+        .state
+        .lock()
+        .unwrap()
+        .viewers
+        .get_mut(&key(VIEWER))
+        .unwrap()
+        .notifier = NeedsYouNotifier::new(Instant::now() - Duration::from_secs(5));
+    app.hub.admit_acp_chat(SESSION, WS, "Previous workspace");
+    app.chat_event(input_request("rename-pending"));
+    assert_eq!(notices(&mut viewer).len(), 1);
+
+    let mut renamed = (*old).clone();
+    renamed.document["workspaces"][0]["name"] = json!("Renamed workspace");
+    app.hub
+        .reconcile_catalog_chats(&old, &renamed, &HashSet::from([WS]), app.at(1));
+    let row = app.hub.state.lock().unwrap().rows[&TargetId::Session(SESSION.into())].clone();
+    assert_eq!(row.title, "Renamed workspace");
+    assert_eq!(row.pending, 1);
+    assert!(notices(&mut viewer).is_empty());
+
+    app.chat_event(completed_turn());
+    assert!(matches!(
+        viewer.events.try_recv().unwrap().event,
+        Some(Event::Session(row)) if row.reason() == pb::SessionAttentionReason::CompletedUnread
+    ));
+    let row = app.hub.state.lock().unwrap().rows[&TargetId::Session(SESSION.into())].clone();
+    assert_eq!(row.title, "Renamed workspace");
+    assert!(notices(&mut viewer).is_empty());
+    app.chat_event(completed_turn());
+    assert!(viewer.events.try_recv().is_err());
 }

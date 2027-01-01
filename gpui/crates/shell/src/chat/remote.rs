@@ -251,7 +251,11 @@ impl ChatPane {
             tab.tab
                 .extra
                 .insert(crate::local_agent::CHAT_ID.into(), id.into());
-            if let Err(error) = self.persist_live_tab(cx) {
+            if !matches!(
+                self.controller.config.backend(),
+                gitterm_core::chat::types::AgentBackend::Acp(_)
+            ) && let Err(error) = self.persist_live_tab(cx)
+            {
                 self.show_notice(format!("Save agent chat identity: {error:#}"), cx);
             }
         }

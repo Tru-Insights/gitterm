@@ -35,13 +35,22 @@ pub fn opencode_config_content_with_guidelines(
     config
 }
 
-/// Antigravity's native ACP instruction extension (1.5.11). User prompts
-/// stay untouched; OpenCode continues to read its instructions config file.
+/// Send launch instructions separately from user prompts.
 pub fn session_params(config: &AcpSessionConfig, mcp_servers: Vec<Value>) -> Value {
     let mut params = json!({"cwd": config.cwd, "mcpServers": mcp_servers});
     if config.agent == AcpAgent::Antigravity {
         if let Some(guidelines) = &config.guidelines {
             params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": guidelines.text}}});
+        }
+    } else if config.agent == AcpAgent::Codex {
+        if let Some(guidelines) = &config.guidelines {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": guidelines.text}],
+            });
+        }
+        if !config.add_dirs.is_empty() {
+            params["additionalDirectories"] = json!(config.add_dirs);
         }
     }
     params
@@ -107,6 +116,10 @@ impl std::fmt::Debug for AcpSessionConfig {
 
 impl AcpSessionConfig {
     pub fn args(&self) -> Vec<String> {
+        if self.agent == AcpAgent::Codex {
+            // codex-acp speaks ACP directly, without an "acp" subcommand.
+            return Vec::new();
+        }
         let mut args = vec!["acp".to_string()];
         if self.agent == AcpAgent::Antigravity {
             if self.dangerously_skip_permissions {
@@ -132,6 +145,9 @@ pub fn resolve_program_on_path(program: &str, path: &std::ffi::OsStr) -> Result<
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| {
+            if program == AcpAgent::Codex.program() {
+                return "Could not find `codex-acp` on PATH. Install it with `npm install -g @agentclientprotocol/codex-acp` and sign in with `codex login`.".into();
+            }
             format!(
                 "could not find the `{program}` executable on PATH ({})",
                 path.to_string_lossy()
@@ -139,13 +155,16 @@ pub fn resolve_program_on_path(program: &str, path: &std::ffi::OsStr) -> Result<
         })
 }
 
-/// Only OpenCode needs a process-local config overlay. Antigravity uses
-/// its own sign-in, with no credential/settings overrides from GitTerm.
+/// Process-local settings only. Each agent uses its own sign-in.
 pub fn prepare_agent_env(config: &AcpSessionConfig) -> Vec<(String, String)> {
     match config.agent {
         AcpAgent::OpenCode => vec![(
             OPENCODE_CONFIG_CONTENT_ENV.to_string(),
             opencode_config_content_with_guidelines(config.guidelines.as_ref()).to_string(),
+        )],
+        AcpAgent::Codex => vec![(
+            "INITIAL_AGENT_MODE".into(),
+            config.agent.default_mode().into(),
         )],
         AcpAgent::Antigravity | AcpAgent::Gemini => Vec::new(),
     }
@@ -175,9 +194,13 @@ pub struct Launch {
     pub snapshots: Box<dyn SnapshotRecorder>,
     pub(crate) strict_resume: bool,
     pub(crate) history_only: bool,
+    pub(crate) check_spawn: Option<SpawnCheck>,
     pub(crate) register_process: Option<ProcessRegistration>,
     pub(crate) confirm_identity: Option<IdentityConfirmation>,
 }
+
+#[cfg(feature = "acp-host")]
+type SpawnCheck = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 #[cfg(feature = "acp-host")]
 pub(crate) type ProcessRegistration = Box<dyn FnOnce(u32) -> Result<(), String> + Send>;
@@ -196,6 +219,15 @@ impl Launch {
     pub fn history_only(mut self) -> Self {
         self.strict_resume = true;
         self.history_only = true;
+        self
+    }
+
+    /// Recheck the host's publication immediately before the provider starts.
+    pub fn with_spawn_check(
+        mut self,
+        check: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        self.check_spawn = Some(Box::new(check));
         self
     }
 
@@ -231,6 +263,7 @@ pub fn local_launch(
         snapshots,
         strict_resume: false,
         history_only: false,
+        check_spawn: None,
         register_process: None,
         confirm_identity: None,
     }
@@ -285,7 +318,7 @@ pub fn new_chat_config(
 ) -> AgentBackendConfig {
     let model = match agent {
         AcpAgent::Antigravity => chat.antigravity_model.trim().to_string(),
-        AcpAgent::Gemini => String::new(),
+        AcpAgent::Gemini | AcpAgent::Codex => String::new(),
         AcpAgent::OpenCode => chat.opencode_model.trim().to_string(),
     };
     AgentBackendConfig::Acp {
@@ -299,6 +332,47 @@ pub fn new_chat_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_starts_the_adapter_with_workspace_context_and_interactive_defaults() {
+        let agent = AcpAgent::Codex;
+        let backend = new_chat_config(&Default::default(), agent);
+        let saved = serde_json::to_value(&backend).unwrap();
+        assert_eq!(saved["agent"], "codex");
+        let mut config = session_config(
+            &serde_json::from_value(saved).unwrap(),
+            "/project".into(),
+            Some("existing".into()),
+            vec![],
+            Some(crate::guidelines::Guidelines {
+                path: "/guidelines.md".into(),
+                text: "Use the workspace tools".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(config.agent.program(), "codex-acp");
+        assert!(config.args().is_empty());
+        assert_eq!(config.mode.as_deref(), Some("read-only"));
+        assert_eq!(config.resume.as_deref(), Some("existing"));
+        assert_eq!(config.model, None);
+        assert_eq!(
+            prepare_agent_env(&config),
+            [("INITIAL_AGENT_MODE".into(), "read-only".into())]
+        );
+        config.add_dirs.push("/sibling".into());
+        let params = session_params(
+            &config,
+            vec![json!({"name": agent.mcp_server_name("gitterm_tasks")})],
+        );
+        assert_eq!(params["mcpServers"][0]["name"], "gitterm_tasks");
+        assert_eq!(params["additionalDirectories"], json!(["/sibling"]));
+        assert_eq!(
+            params["systemPrompt"],
+            json!({
+                "mode":"append","content":[{"type":"text","text":"Use the workspace tools"}]
+            })
+        );
+    }
 
     #[test]
     fn acp_launch_args_preserve_interactive_defaults_and_scope_worker_flags_to_antigravity() {

@@ -710,20 +710,13 @@ fn durable_remote_open_preserves_the_fenced_resume_reason() {
     let mut retry = opened_info(0, false);
     retry.read_only_reason = Some("ownership fence required".into());
     assert!(link.on_opened(retry));
-    assert!(matches!(
-        events.try_recv(),
-        Ok(HarnessEvent::RemoteReconnected { .. })
-    ));
     assert!(events.try_recv().is_err());
     assert!(link.on_opened(opened_info(0, false)));
     assert!(matches!(
         events.try_recv(),
         Ok(HarnessEvent::RemoteChatRegistered { .. })
     ));
-    assert!(matches!(
-        events.try_recv(),
-        Ok(HarnessEvent::RemoteReconnected { .. })
-    ));
+    assert!(events.try_recv().is_err());
     assert!(
         writes.try_recv().is_err(),
         "reattach must not replay the refused draft"
@@ -739,10 +732,6 @@ fn durable_remote_open_reports_registration_once() {
         matches!(events.try_recv(), Ok(HarnessEvent::RemoteChatRegistered { chat_id }) if chat_id == "chat-1")
     );
     assert!(link.on_opened(opened_info(0, false)));
-    assert!(matches!(
-        events.try_recv(),
-        Ok(HarnessEvent::RemoteReconnected { .. })
-    ));
     assert!(events.try_recv().is_err());
 }
 
@@ -804,7 +793,7 @@ async fn hidden_chat_detaches_and_resumes_at_its_last_event() {
     assert!(received.try_recv().is_err());
     assert!(output.try_recv().is_err());
     visibility.send(true).unwrap();
-    let Call::Attach { open, .. } = recv(&mut received).await else {
+    let Call::Attach { open, frames, .. } = recv(&mut received).await else {
         panic!("reattach");
     };
     assert_eq!(
@@ -814,7 +803,13 @@ async fn hidden_chat_detaches_and_resumes_at_its_last_event() {
             after_seq: Some(1)
         }
     );
+    frames.send(Ok(opened(2, false))).unwrap();
+    let replay = HarnessEvent::TextDelta("while hidden".into());
+    frames.send(Ok(event(replay.clone(), 2, false))).unwrap();
+    assert_eq!(recv(&mut output).await, replay);
+    assert!(output.try_recv().is_err());
     drop(commands);
+    drop(frames);
     finished(task).await;
 }
 
@@ -884,16 +879,7 @@ fn a_reattached_link_forwards_each_event_once() {
     assert_eq!(link.on_event(&wire(&ready), 1, true), Ok(false));
     assert_eq!(link.on_event(&wire(&request), 5, true), Ok(false));
     assert_eq!(link.on_event(&wire(&delta("b")), 7, false), Ok(false));
-    assert_eq!(
-        drain(&mut rx),
-        vec![
-            HarnessEvent::RemoteReconnected {
-                machine: "mini".into(),
-                history_gap: false
-            },
-            delta("b")
-        ]
-    );
+    assert_eq!(drain(&mut rx), vec![delta("b")]);
 
     // Back past the buffer: the tab reloads, so the open prompt is
     // shown again, and only events after the head follow.

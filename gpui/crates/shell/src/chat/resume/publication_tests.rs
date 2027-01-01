@@ -343,3 +343,235 @@ fn owner_tru274_queued_close_then_chat_setting(cx: &mut TestAppContext) {
     );
     assert_catalog(&shell, &file, cx);
 }
+
+#[gpui::test]
+fn acp_ready_confirmation_preserves_reserved_id_and_adopted_handle_after_move(
+    cx: &mut TestAppContext,
+) {
+    use gitterm_core::{chat::types::AcpAgent, remote::catalog::CATALOG_TAB_ID};
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let repo = tempfile::tempdir().unwrap();
+    let (root, shell, pane, cx) = fixture(cx, repo.path());
+    let store = cx.read(|cx| cx.global::<LiveWorkspaces>().0.clone());
+    let origin = uuid::Uuid::new_v4().to_string();
+    let destination = uuid::Uuid::new_v4().to_string();
+    let caller = "draft";
+    let config = AgentBackendConfig::Acp {
+        agent: AcpAgent::Codex,
+        model: "fixture".into(),
+        mode: None,
+        effort: None,
+    };
+    let workspace = store
+        .transact_workspaces({
+            let origin = origin.clone();
+            move |file| {
+                let source = &mut file.workspaces[0];
+                source.workspace_uid = Some(origin);
+                source
+                    .tabs
+                    .retain(|tab| tab.session_uid.as_deref() != Some(caller));
+                Ok(source.clone())
+            }
+        })
+        .wait()
+        .unwrap();
+    let tab_id = pane.update(cx, |pane, cx| {
+        let services = pane.live_tab.as_ref().unwrap().services.clone();
+        let mut draft = tab(repo.path(), caller.into(), None);
+        draft.agent_config = Some(config.clone());
+        draft.extra.insert(
+            super::super::acp::OWNER_WORKSPACE_UID.into(),
+            origin.clone().into(),
+        );
+        let mut live = LiveTab::new(services, &workspace, draft);
+        let reservation = live.submit_acp_open(&store).wait().unwrap().unwrap();
+        let tab_id = reservation.id.clone();
+        live.acp_reservation = Some(Arc::new(std::sync::OnceLock::from(reservation)));
+        pane.live_tab = Some(live);
+        pane.configure_acp(config, cx);
+        assert!(pane.live_claim.is_some());
+        tab_id
+    });
+    let handle = format!("acp-{caller}");
+    let alias = root.path().join("moved-checkout-alias");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    store
+        .transact_workspaces({
+            let destination = destination.clone();
+            let handle = handle.clone();
+            let tab_id = tab_id.clone();
+            move |file| {
+                let source = &mut file.workspaces[0];
+                let mut tab = source.tabs.pop().unwrap();
+                assert_eq!(tab.extra[CATALOG_TAB_ID], tab_id);
+                tab.dir = alias.to_str().unwrap().into();
+                tab.repo_dir = Some(tab.dir.clone());
+                tab.extra
+                    .insert(crate::local_agent::CHAT_ID.into(), handle.into());
+                tab.chat_session_id = Some("moved-ready-provider".into());
+                let mut target = source.clone();
+                target.name = "Destination".into();
+                target.workspace_uid = Some(destination);
+                target.chats = vec!["moved-ready-provider".into()];
+                target.tabs = vec![tab];
+                file.workspaces.push(target);
+                Ok(())
+            }
+        })
+        .wait()
+        .unwrap();
+    pane.update(cx, |pane, cx| {
+        assert_eq!(
+            pane.live_tab
+                .as_ref()
+                .unwrap()
+                .acp_reservation
+                .as_ref()
+                .unwrap()
+                .get()
+                .map(|reservation| &reservation.id),
+            Some(&tab_id),
+        );
+        let stamp = pane.controller.source.clone();
+        pane.receive_runtime_event(
+            &stamp,
+            RuntimeEvent::Harness(HarnessEvent::Ready {
+                session_id: Some("moved-ready-provider".into()),
+                permission_mode: None,
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            }),
+            cx,
+        );
+        pane.shutdown.drain().unwrap();
+    });
+    store.drain().wait().unwrap();
+    let disk = document(root.path());
+    assert!(
+        !disk.workspaces[0]
+            .tabs
+            .iter()
+            .any(|tab| tab.session_uid.as_deref() == Some(caller))
+    );
+    let saved = &disk.workspaces[1].tabs[0];
+    assert_eq!(saved.extra[CATALOG_TAB_ID], tab_id);
+    assert_eq!(saved.extra[crate::local_agent::CHAT_ID], handle);
+    assert_eq!(saved.extra[super::super::acp::OWNER_WORKSPACE_UID], origin);
+    assert_eq!(
+        saved.chat_session_id.as_deref(),
+        Some("moved-ready-provider")
+    );
+    assert_eq!(
+        disk.workspaces[1].workspace_uid.as_deref(),
+        Some(destination.as_str())
+    );
+    assert_eq!(disk.workspaces[1].chats, ["moved-ready-provider"]);
+    assert!(shell.read_with(cx, |shell, cx| shell.owner.read(cx).error.is_none()));
+}
+
+#[gpui::test]
+fn acp_move_ack_after_confirmation_row_recovers_full_catalog(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let repo = tempfile::tempdir().unwrap();
+    let (root, shell, _pane, cx) = fixture(cx, repo.path());
+    let store = cx.read(|cx| cx.global::<LiveWorkspaces>().0.clone());
+    let uid = "draft";
+    let origin = uuid::Uuid::new_v4().to_string();
+    let destination = uuid::Uuid::new_v4().to_string();
+    let (_, seeded) = store
+        .transact_workspaces(move |file| {
+            let source = &mut file.workspaces[0];
+            source.workspace_uid = Some(origin);
+            let tab = &mut source.tabs[1];
+            tab.agent_config = Some(AgentBackendConfig::Acp {
+                agent: gitterm_core::chat::types::AcpAgent::Codex,
+                model: "fixture".into(),
+                mode: None,
+                effort: None,
+            });
+            tab.extra
+                .insert(crate::local_agent::CHAT_ID.into(), "acp-draft".into());
+            let mut target = source.clone();
+            target.name = "Destination".into();
+            target.workspace_uid = Some(destination);
+            target.tabs.clear();
+            file.workspaces.push(target);
+            Ok(file.clone())
+        })
+        .wait_ordered()
+        .unwrap();
+    shell.update_in(cx, |shell, _, cx| {
+        shell.owner.update(cx, |owner, cx| {
+            owner.apply_desktop_document(store.root(), seeded, cx)
+        });
+    });
+    let moved = store
+        .transact_workspaces(|file| {
+            let tab = file.workspaces[0].tabs.remove(1);
+            file.workspaces[1].tabs.push(tab);
+            Ok(file.clone())
+        })
+        .wait_ordered()
+        .unwrap();
+    let saved = LiveWorkspaceSaved::wait(store.transact_workspaces_with(
+        |file| {
+            file.workspaces[1].tabs[0].chat_session_id = Some("moved-provider".into());
+            Ok(1)
+        },
+        LiveWorkspaceSaved::from_document,
+    ))
+    .unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.owner.update(cx, |owner, cx| {
+            owner
+                .publish_workspace(saved, false, cx)
+                .expect("publish later confirmation");
+        });
+        let source = cx.global::<crate::work_sidebar::IcedWorkSource>();
+        assert!(
+            crate::remote_workspaces::saved_acp_tab(
+                &source.workspaces,
+                uid,
+                "acp-draft",
+                Some("moved-provider"),
+            )
+            .is_err()
+        );
+        let owner = shell.owner.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let recovered =
+                crate::owner::WorkspaceOwner::reconcile_chat_move(&owner, &store, moved, cx).await;
+            done.send(recovered).unwrap();
+        })
+        .detach();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        cx.run_until_parked();
+        if let Ok(recovered) = result.try_recv() {
+            recovered.unwrap();
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "move reconciliation did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.read(|cx| {
+        let source = cx.global::<crate::work_sidebar::IcedWorkSource>();
+        let (row, _) = crate::remote_workspaces::saved_acp_tab(
+            &source.workspaces,
+            uid,
+            "acp-draft",
+            Some("moved-provider"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(source.workspaces[row].name, "Destination");
+    });
+    assert_catalog(&shell, &document(root.path()), cx);
+}

@@ -2227,16 +2227,26 @@ impl crate::Shell {
         });
         let indexed = indexed
             .ok_or_else(|| anyhow::anyhow!("Saved conversation metadata unavailable: {id}"))?;
-        anyhow::ensure!(
-            indexed.backend == gitterm_core::chats::ChatBackend::Claude,
-            "Resume for this recorded backend is unavailable"
-        );
         let mut tab =
             crate::chat::resume::tab(&indexed.cwd, fresh_target().session_uid, Some(id.into()));
-        if let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() {
-            tab.agent_config = Some(gitterm_core::chats::new_claude_chat_config(
-                &crate::workspace_config::load_iced_settings_from(&source.config).chat,
-            ));
+        match indexed.backend {
+            gitterm_core::chats::ChatBackend::Codex
+                if !saved.is_legacy_remote()
+                    && crate::workspace_config::workspace_remote_id(&saved).is_none() =>
+            {
+                tab.agent_config = Some(gitterm_core::harness::acp_launch::new_chat_config(
+                    &self.chat_defaults,
+                    gitterm_core::chat::types::AcpAgent::Codex,
+                ));
+            }
+            gitterm_core::chats::ChatBackend::Claude => {
+                if let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() {
+                    tab.agent_config = Some(gitterm_core::chats::new_claude_chat_config(
+                        &crate::workspace_config::load_iced_settings_from(&source.config).chat,
+                    ));
+                }
+            }
+            _ => anyhow::bail!("Resume for this recorded backend is unavailable"),
         }
         self.mount_opened_live_chat(workspace, tab, None, window, cx)
     }
@@ -3380,17 +3390,10 @@ impl crate::Shell {
         let entry = indexed
             .or_else(|| self.indexed_chat(id, cx))
             .ok_or_else(|| anyhow::anyhow!("Saved conversation metadata unavailable: {}", id.id))?;
-        let mode = if mode == ResumeMode::Chat
-            && entry.backend == gitterm_core::chats::ChatBackend::Codex
-        {
-            ResumeMode::Session
-        } else {
-            mode
-        };
         if mode == ResumeMode::Chat {
             anyhow::ensure!(
                 can_resume_as_chat(&entry, ChatMachine::Local, false),
-                "Resume as Chat requires a Claude chat whose recorded directory exists"
+                "Resume as Chat requires a Claude or Codex chat whose recorded directory exists"
             );
         }
         if mode == ResumeMode::RecreateDirectory {
@@ -3428,9 +3431,6 @@ impl crate::Shell {
             .as_deref()
             .map(canonical)
             .unwrap_or_else(|| cwd.clone());
-        let matches = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
-            local(w) && w.chats.is_empty() && (cwd.starts_with(&w.dir) || root.starts_with(&w.dir))
-        };
         let owns = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
             local(w)
                 && w.chats.iter().any(|owned| {
@@ -3445,8 +3445,17 @@ impl crate::Shell {
         if owner.is_none() && into.is_none() {
             let mut best = None;
             let mut tied = false;
-            for (id, row) in catalog.all().filter(|(_, w)| matches(w)) {
+            for (id, row) in catalog.all().filter(|(_, w)| local(w)) {
+                // An open project can be the chat's exact cwd even if it owns other chats.
+                let exact = row.active && cwd == std::path::Path::new(&row.dir);
+                if !exact
+                    && (!row.chats.is_empty()
+                        || !(cwd.starts_with(&row.dir) || root.starts_with(&row.dir)))
+                {
+                    continue;
+                }
                 let rank = (
+                    exact,
                     row.active,
                     std::path::Path::new(&row.dir).components().count(),
                 );

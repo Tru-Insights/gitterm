@@ -59,6 +59,26 @@ struct PhoneStartRecord {
 }
 
 impl Record {
+    #[cfg(target_os = "macos")]
+    fn matches_live_acp(&self, chat: &super::claude_chats::ChatInfo) -> bool {
+        chat.is_acp
+            && self.chat_id == chat.chat_id
+            && self.start.session_uid == chat.session_uid
+            && self.start.cwd == chat.cwd
+            && self.confirmed
+            && self.start.resume.is_some()
+            && self.start.resume == chat.claude_session_id
+    }
+
+    #[cfg(target_os = "macos")]
+    fn matches_reserved_acp(&self, chat: &super::claude_chats::ChatInfo) -> bool {
+        chat.is_acp
+            && self.chat_id == chat.chat_id
+            && self.start.session_uid == chat.session_uid
+            && self.start.cwd == chat.cwd
+            && chat.claude_session_id.is_none()
+    }
+
     fn has_live_uid(&self) -> bool {
         !self.is_phone_terminal() && self.acp.as_ref().is_none_or(|acp| acp.is_open())
     }
@@ -538,6 +558,27 @@ impl LocalHost {
         }
     }
 
+    fn admit_acp_workspace(
+        &self,
+        record: &Record,
+        _workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    ) {
+        if record.tools_rejected || !record.start.gitterm_tools {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(uid) = _workspace.workspace_uid.as_deref() {
+            self.task_progress.admit_chat(
+                &record.chat_id,
+                &record.start.session_uid,
+                Some(uid),
+                self.workspace_catalog(),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.admit_task_progress(record);
+    }
+
     fn observe_task_progress(&self, chat_id: &str, event: &HarnessEvent) {
         if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
             owner.observe_chat_progress(chat_id, event);
@@ -779,6 +820,7 @@ impl LocalHost {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn browser_caller_generation(&self, uid: &str) -> u64 {
         if self
             .agent_chats()
@@ -944,6 +986,79 @@ impl LocalHost {
                     .is_some_and(|r| r.start.gitterm_tools)
             })
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn acp_caller_owner<'a>(
+        &self,
+        catalog: &acp::catalog::Catalog<'a>,
+        chat: &super::claude_chats::ChatInfo,
+        check_checkout: bool,
+    ) -> Result<&'a gitterm_core::workspace_config::WorkspaceConfig<String>, String> {
+        let records = self.records.lock().expect("registry poisoned");
+        let record = records
+            .get(&chat.chat_id)
+            .ok_or("missing ACP registration")?;
+        if !record.start.gitterm_tools || record.tools_rejected || !record.matches_live_acp(chat) {
+            return Err("ACP caller identity changed".into());
+        }
+        let owner = catalog.owner(record)?;
+        if check_checkout {
+            drop(records);
+            owner
+                .validate_cwd(&chat.cwd)
+                .map_err(|error| error.message().to_owned())?;
+        }
+        let workspace = owner.workspace;
+        if !workspace.active {
+            return Err("calling workspace is closed or unknown".into());
+        }
+        Ok(workspace)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn live_acp_caller(
+        &self,
+        uid: &str,
+    ) -> Result<Option<(super::claude_chats::ChatInfo, String)>, String> {
+        self.live_acp_caller_with(uid, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn live_acp_caller_with(
+        &self,
+        uid: &str,
+        bootstrap: bool,
+    ) -> Result<Option<(super::claude_chats::ChatInfo, String)>, String> {
+        let id = format!("acp-{uid}");
+        let Some(registry) = self.chats.upgrade() else {
+            return Err("agent shutting down".into());
+        };
+        let records = self.records.lock().expect("registry poisoned");
+        let live = registry.get(&id);
+        let Some(record) = records.get(&id) else {
+            return if live.is_none() {
+                Ok(None)
+            } else {
+                Err("missing ACP registration".into())
+            };
+        };
+        if record.acp.is_none() {
+            return Ok(None);
+        }
+        let live = live.ok_or("ACP caller is closed or unknown")?;
+        let chat = live.info().ok_or("ACP caller is closed or unknown")?;
+        if !record.start.gitterm_tools
+            || record.tools_rejected
+            || !(record.matches_live_acp(&chat) || bootstrap && record.matches_reserved_acp(&chat))
+        {
+            return Err("ACP caller identity changed or is awaiting provider confirmation".into());
+        }
+        let generation = live
+            .runtime_generation()
+            .ok_or("missing ACP runtime generation")?
+            .to_owned();
+        Ok(Some((chat, generation)))
     }
 
     pub(super) fn has_live_snapshot_chat(&self, id: &str) -> bool {
@@ -2028,15 +2143,56 @@ impl LocalHost {
                 super::protocol::v6::ChatClosed { session_uid },
             ));
         }
-        let ids: Vec<_> = self
-            .records
-            .lock()
-            .expect("registry poisoned")
-            .keys()
-            .cloned()
-            .collect();
-        for id in ids {
-            self.registered(&id);
+        let registrations = self.chats.upgrade().map_or_else(Vec::new, |chats| {
+            let chats = chats.list_with_acp();
+            #[cfg(target_os = "macos")]
+            let snapshot = chats
+                .iter()
+                .any(|chat| chat.is_acp)
+                .then(|| self.acp_catalog_snapshot().ok())
+                .flatten();
+            #[cfg(target_os = "macos")]
+            let catalog = snapshot
+                .as_deref()
+                .and_then(|snapshot| acp::catalog::Catalog::new(snapshot).ok());
+            let records = self.records.lock().expect("registry poisoned");
+            chats
+                .into_iter()
+                .filter_map(|mut chat| {
+                    let record = records.get(&chat.chat_id)?;
+                    let acp = record.acp.is_some();
+                    #[cfg(target_os = "macos")]
+                    if acp {
+                        let owner = catalog.as_ref()?.owner(record).ok()?;
+                        if chat.cwd != record.start.cwd
+                            || chat.session_uid != record.start.session_uid
+                            || chat
+                                .claude_session_id
+                                .as_ref()
+                                .is_some_and(|id| Some(id) != record.start.resume.as_ref())
+                        {
+                            return None;
+                        }
+                        chat.workspace.clone_from(&owner.workspace.name);
+                        chat.claude_session_id = record
+                            .confirmed
+                            .then(|| record.start.resume.clone())
+                            .flatten();
+                    }
+                    Some((
+                        chat,
+                        record.start.gitterm_tools,
+                        acp,
+                        record
+                            .acp
+                            .as_ref()
+                            .and_then(acp::Registration::durable_binding),
+                    ))
+                })
+                .collect()
+        });
+        for (info, tools, acp, binding) in registrations {
+            self.emit_registered(info, tools, acp, binding);
         }
         let mut link = self.link.lock().expect("task link poisoned");
         link.replay_done = true;
@@ -2186,17 +2342,28 @@ impl LocalHost {
         }
     }
     fn registered(&self, chat_id: &str) {
-        let (tools, acp) = {
+        let (tools, acp, binding, provider) = {
             let records = self.records.lock().expect("registry poisoned");
             let Some(record) = records.get(chat_id) else {
                 return;
             };
-            (record.start.gitterm_tools, record.acp.is_some())
+            (
+                record.start.gitterm_tools,
+                record.acp.is_some(),
+                record
+                    .acp
+                    .as_ref()
+                    .and_then(acp::Registration::durable_binding),
+                record
+                    .confirmed
+                    .then(|| record.start.resume.clone())
+                    .flatten(),
+            )
         };
         if !tools && !acp {
             return;
         }
-        let Some(info) = self
+        let Some(mut info) = self
             .chats
             .upgrade()
             .and_then(|chats| chats.get(chat_id))
@@ -2204,6 +2371,22 @@ impl LocalHost {
         else {
             return;
         };
+        if acp {
+            info.claude_session_id = provider;
+        }
+        self.emit_registered(info, tools, acp, binding);
+    }
+
+    fn emit_registered(
+        &self,
+        info: super::claude_chats::ChatInfo,
+        tools: bool,
+        acp: bool,
+        acp_binding: Option<super::protocol::v6::AcpChatBinding>,
+    ) {
+        if !tools && !acp {
+            return;
+        }
         if tools {
             self.update_pr_recipient(
                 &info.session_uid,
@@ -2219,7 +2402,9 @@ impl LocalHost {
             return;
         }
         if tools {
-            if !link.replay_done {
+            // ACP registration adoption can be waiting for the desktop's
+            // ordered catalog or repo keys even after the link is Ready.
+            if !link.replay_done && !acp {
                 link.replayed.insert(info.session_uid.clone());
             }
             link.announced.insert(info.session_uid.clone());
@@ -2234,6 +2419,7 @@ impl LocalHost {
                     claude_session_id: info.claude_session_id,
                     workspace: info.workspace,
                     cwd: info.cwd,
+                    acp_binding,
                 })),
             }));
         }
@@ -4710,6 +4896,7 @@ mod tests {
             url: "http://127.0.0.1:9/mcp".into(),
             token: "agent-tasks".into(),
             callers: Arc::new(NoCallers),
+            proxy_admissions: Default::default(),
         }));
         host.install_browser(Some((
             "http://127.0.0.1:10/mcp".into(),
@@ -4758,6 +4945,7 @@ mod tests {
                 url: "tasks-endpoint".into(),
                 token: "tasks-token".into(),
                 callers: Arc::new(NoCallers),
+                proxy_admissions: Default::default(),
             });
             let browser = Some(("browser-endpoint".into(), "browser-token".into()));
             if tasks_first {

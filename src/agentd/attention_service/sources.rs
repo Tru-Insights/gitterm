@@ -16,6 +16,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Chat {
     pending: HashSet<String>,
+    catalog_owned: bool,
     running: bool,
     reason: Option<AttentionReason>,
     blocked_in_front: bool,
@@ -124,6 +125,19 @@ impl AttentionHub {
         )
     }
 
+    pub(in crate::agentd) fn admit_acp_chat(&self, session: &str, workspace: &str, title: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed_catalog_chats.contains(session) {
+            return;
+        }
+        let chat = state.chats.entry(session.into()).or_insert_with(|| Chat {
+            workspace: workspace.into(),
+            title: title.into(),
+            ..Default::default()
+        });
+        chat.catalog_owned = true;
+    }
+
     pub(in crate::agentd) fn chat_event(
         &self,
         workspace: &str,
@@ -144,7 +158,7 @@ impl AttentionHub {
         let between_workspaces = state.removed_catalog_chats.contains_key(session);
         let existing = state.chats.get(session);
         let update_workspace = existing.is_none()
-            || existing.is_some_and(|chat| chat.workspace != workspace)
+            || existing.is_some_and(|chat| !chat.catalog_owned && chat.workspace != workspace)
                 && self
                     .catalog()
                     .is_ok_and(|catalog| catalog_session(&catalog, Some(workspace), session));
@@ -154,7 +168,7 @@ impl AttentionHub {
         if update_workspace {
             chat.workspace = workspace.into();
         }
-        if chat.title != title {
+        if !chat.catalog_owned && chat.title != title {
             chat.title = title.into();
         }
         match event {
@@ -227,6 +241,7 @@ impl AttentionHub {
         }
         let mut removed = Vec::new();
         let mut added = HashMap::new();
+        let mut renamed = Vec::new();
         for uid in changed {
             let previous: HashMap<_, _> = sessions(old, uid).collect();
             let next: HashMap<_, _> = sessions(new, uid).collect();
@@ -236,13 +251,23 @@ impl AttentionHub {
                     .filter(|(session, _)| !next.contains_key(*session))
                     .map(|(session, chat_tab)| (*uid, *session, *chat_tab)),
             );
+            let previous_title = old.workspace_row(uid).and_then(|row| row["name"].as_str());
+            if let Some(title) = new
+                .workspace_row(uid)
+                .and_then(|row| row["name"].as_str())
+                .filter(|title| Some(*title) != previous_title)
+            {
+                renamed.extend(next.iter().filter_map(|(&session, &chat_tab)| {
+                    (chat_tab && previous.contains_key(session)).then_some((*uid, session, title))
+                }));
+            }
             added.extend(
                 next.keys()
                     .filter(|session| !previous.contains_key(*session))
                     .map(|session| (*session, *uid)),
             );
         }
-        if removed.is_empty() && added.is_empty() {
+        if removed.is_empty() && added.is_empty() && renamed.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap();
@@ -278,6 +303,14 @@ impl AttentionHub {
             }
             let chat = state.chats.get_mut(session).map(|chat| {
                 chat.workspace = workspace.into();
+                if chat.catalog_owned {
+                    if let Some(title) = new
+                        .workspace_row(workspace)
+                        .and_then(|row| row["name"].as_str())
+                    {
+                        chat.title = title.into();
+                    }
+                }
                 chat.project()
             });
             let terminal = state.terminals.get_mut(session).map(|terminal| {
@@ -285,6 +318,20 @@ impl AttentionHub {
                 terminal.clone()
             });
             if let Some(row) = terminal.or(chat) {
+                observed |= self.set_row(
+                    &mut state,
+                    TargetId::Session(session.into()),
+                    Some(row),
+                    now,
+                );
+            }
+        }
+        for (workspace, session, title) in renamed {
+            if let Some(chat) = state.chats.get_mut(session).filter(|chat| {
+                chat.catalog_owned && chat.workspace == workspace && chat.title != title
+            }) {
+                chat.title = title.into();
+                let row = chat.project();
                 observed |= self.set_row(
                     &mut state,
                     TargetId::Session(session.into()),

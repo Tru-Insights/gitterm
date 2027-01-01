@@ -58,10 +58,19 @@ impl CommandReply {
     }
 }
 
+/// ACP identity admitted by the agent proxy for this specific request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCallerAdmission {
+    pub session_uid: String,
+    pub runtime_generation: String,
+    pub workspace_uid: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandEnvelope<O> {
     pub operation: O,
     pub caller: Option<String>,
+    pub admission: Option<TaskCallerAdmission>,
     pub reply: CommandReply,
 }
 
@@ -108,6 +117,15 @@ impl Drop for PendingReply {
 
 impl<O> CommandSender<O> {
     pub fn enqueue(&self, operation: O, caller: Option<String>) -> Result<PendingReply, String> {
+        self.enqueue_with_admission(operation, caller, None)
+    }
+
+    fn enqueue_with_admission(
+        &self,
+        operation: O,
+        caller: Option<String>,
+        admission: Option<TaskCallerAdmission>,
+    ) -> Result<PendingReply, String> {
         let (sender, response) = oneshot::channel();
         let id = ReplyId(uuid::Uuid::new_v4());
         // Serialize admission with close, including the enqueue itself.
@@ -119,6 +137,7 @@ impl<O> CommandSender<O> {
         let envelope = CommandEnvelope {
             operation,
             caller,
+            admission,
             reply: CommandReply(Arc::new(ReplyTicket {
                 id,
                 replies: Arc::downgrade(&self.replies),
@@ -139,7 +158,16 @@ impl<O> CommandSender<O> {
     }
 
     pub async fn dispatch(&self, operation: O, caller: Option<String>) -> CommandResult {
-        self.dispatch_with_timeout(operation, caller, COMMAND_TIMEOUT)
+        self.dispatch_with_admission(operation, caller, None).await
+    }
+
+    pub(crate) async fn dispatch_with_admission(
+        &self,
+        operation: O,
+        caller: Option<String>,
+        admission: Option<TaskCallerAdmission>,
+    ) -> CommandResult {
+        self.dispatch_with_timeout(operation, caller, admission, COMMAND_TIMEOUT)
             .await
     }
 
@@ -147,11 +175,20 @@ impl<O> CommandSender<O> {
         &self,
         operation: O,
         caller: Option<String>,
+        admission: Option<TaskCallerAdmission>,
         timeout: Duration,
     ) -> CommandResult {
-        tokio::time::timeout(timeout, self.enqueue(operation, caller)?)
-            .await
-            .map_err(|_| "GitTerm timed out while handling the task command".to_string())?
+        tokio::time::timeout(
+            timeout,
+            self.enqueue_with_admission(operation, caller, admission)?,
+        )
+        .await
+        .map_err(|_| "GitTerm timed out while handling the task command".to_string())?
+    }
+
+    /// Replies still waiting for a queued or executing command.
+    pub fn pending_reply_count(&self) -> usize {
+        self.replies.lock().unwrap().pending.len()
     }
 
     /// Owner shutdown releases waiters even if deferred reply clones survive.
@@ -312,7 +349,7 @@ mod tests {
     async fn timeout_and_cancel_release_storage_without_retracting_accepted_commands() {
         let (sender, mut receiver) = command_channel();
         let result = sender
-            .dispatch_with_timeout("timeout", None, Duration::from_millis(1))
+            .dispatch_with_timeout("timeout", None, None, Duration::from_millis(1))
             .await;
         assert_eq!(
             result.unwrap_err(),

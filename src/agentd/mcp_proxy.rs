@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use super::protocol::v6::TaskHostHello;
 use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
+use hyper::{body::HttpBody, Body, Client, Method, Request, Response, Server, StatusCode};
 
 #[derive(Default)]
 pub struct AppLink {
@@ -17,6 +17,7 @@ pub struct OwnedTasks {
     pub url: String,
     pub token: String,
     pub callers: Arc<dyn gitterm_core::task_host::exec::CallerFacts>,
+    pub proxy_admissions: gitterm_core::task_mcp::TaskProxyAdmissions,
 }
 
 pub(super) struct BrowserLaunchGrant {
@@ -115,6 +116,36 @@ fn error(status: StatusCode, message: &str) -> Response<Body> {
     Response::builder().status(status).header("content-type", "application/json")
         .body(Body::from(serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":message}}).to_string())).unwrap()
 }
+/// ACP providers can initialize MCP while session/load is still in progress.
+/// Before confirmation, the proxy only forwards the protocol handshake.
+async fn bootstrap_request(request: &mut Request<Body>) -> bool {
+    if request.method() != Method::POST {
+        return false;
+    }
+    const MAX_BOOTSTRAP_BYTES: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = request.body_mut().data().await {
+        let Ok(chunk) = chunk else { return false };
+        if chunk.len() > MAX_BOOTSTRAP_BYTES - bytes.len() {
+            return false;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let permitted = matches!(
+        message["method"].as_str(),
+        Some("initialize" | "notifications/initialized" | "tools/list" | "ping")
+    );
+    if permitted {
+        // Forward exactly the method we validated, even with duplicate JSON keys.
+        request.headers_mut().remove(hyper::header::CONTENT_LENGTH);
+        *request.body_mut() = Body::from(message.to_string());
+    }
+    permitted
+}
+
 async fn forward(
     mut request: Request<Body>,
     app: Arc<AppLink>,
@@ -139,18 +170,27 @@ async fn forward(
             "MCP supports POST, GET and DELETE",
         ));
     }
+    use gitterm_core::task_mcp::{caller_from_query, TASK_PROXY_ADMISSION_HEADER};
+
+    request.headers_mut().remove(TASK_PROXY_ADMISSION_HEADER);
+    let mut ticket = None;
     let owned = if request.uri().path() == "/tasks/mcp" {
-        let tasks = app.tasks.lock().expect("task MCP poisoned");
+        let tasks = app.tasks.lock().expect("task MCP poisoned").clone();
         if let Some(tasks) = tasks.as_ref() {
-            let caller = request.uri().query().and_then(|query| {
-                url::form_urlencoded::parse(query.as_bytes())
-                    .find(|(key, _)| key == "caller")
-                    .map(|(_, value)| value.into_owned())
-            });
-            if caller
-                .as_deref()
-                .is_none_or(|uid| tasks.callers.caller(uid).is_err())
-            {
+            let authorized = match caller_from_query(request.uri().query()) {
+                Some(uid) => match tasks.callers.authorize_task_caller(&uid).await {
+                    Ok((_, admission)) => {
+                        ticket = admission.map(|admitted| tasks.proxy_admissions.issue(admitted));
+                        true
+                    }
+                    Err(_) => {
+                        bootstrap_request(&mut request).await
+                            && tasks.callers.authorize_transport(&uid).await.is_ok()
+                    }
+                },
+                None => false,
+            };
+            if !authorized {
                 return Ok(error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unknown or closed task caller",
@@ -190,6 +230,12 @@ async fn forward(
     };
     request.headers_mut().remove("host");
     request.headers_mut().remove("connection");
+    if let Some(ticket) = &ticket {
+        request.headers_mut().insert(
+            TASK_PROXY_ADMISSION_HEADER,
+            ticket.header_value().parse().expect("UUID header"),
+        );
+    }
     request.headers_mut().insert(
         "authorization",
         match format!("Bearer {bearer}").parse() {
@@ -213,6 +259,28 @@ async fn forward(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn acp_bootstrap_only_accepts_transport_methods() {
+        for (method, allowed) in [
+            ("initialize", true),
+            ("tools/list", true),
+            ("notifications/initialized", true),
+            ("tools/call", false),
+        ] {
+            let body = serde_json::json!({"jsonrpc":"2.0","method":method,"id":1}).to_string();
+            let mut request = hyper::Request::post("/tasks/mcp")
+                .body(hyper::Body::from(body.clone()))
+                .unwrap();
+            assert_eq!(super::bootstrap_request(&mut request).await, allowed);
+            if allowed {
+                assert_eq!(
+                    hyper::body::to_bytes(request.into_body()).await.unwrap(),
+                    body.as_bytes()
+                );
+            }
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

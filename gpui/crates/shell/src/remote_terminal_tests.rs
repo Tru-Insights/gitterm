@@ -562,6 +562,7 @@ fn tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli(cx: &mu
                         "New chat",
                         "New Antigravity chat",
                         "New OpenCode chat",
+                        "New Codex chat",
                         "CLI ›",
                         "Terminal"
                     ]
@@ -569,7 +570,7 @@ fn tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli(cx: &mu
             } else {
                 assert_eq!(labels, ["New chat", "CLI ›", "Terminal"]);
             }
-            model.activate(if index == 3 { 3 } else { 1 });
+            model.activate(if index == 3 { 4 } else { 1 });
             assert!(model.entries().iter().any(|entry| matches!(entry,
                 crate::session_picker::PickerEntry::Row(row) if row.label == "Codex"
             )));

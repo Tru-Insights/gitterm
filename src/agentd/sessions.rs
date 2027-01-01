@@ -1186,6 +1186,9 @@ impl SessionManager {
         }
         let cwd_canonical = std::fs::canonicalize(cwd_path)
             .map_err(|err| format!("could not resolve cwd {cwd}: {err}"))?;
+        if let Some(launch) = &worker_launch {
+            launch.check_checkout(&cwd_canonical)?;
+        }
         if !cwd_canonical.is_dir() {
             return Err(format!(
                 "cwd {} is not a directory",

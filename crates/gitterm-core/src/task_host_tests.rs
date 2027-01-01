@@ -318,6 +318,8 @@ fn preview_host_never_promotes_queued_work() {
         preset_idx: Some(0),
         origin: TaskLaunchOrigin::Agent,
         user_model_choice: false,
+        worker_model_choice: false,
+        caller_guard: None,
     }]);
     assert!(matches!(host.next_queued_launch(0, 1), Promotion::Stop));
     assert_eq!(host.launch_queue().len(), 1);

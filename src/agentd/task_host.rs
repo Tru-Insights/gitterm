@@ -1,7 +1,6 @@
 //! Agent task owner. The kernel leases outlive ingress and the worker barrier.
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
-    hash::{Hash, Hasher},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -438,6 +437,24 @@ impl AgentTaskHost {
         )
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn hold_fixture_executor(
+        &self,
+    ) -> tokio::sync::OwnedMutexGuard<AgentExecutor> {
+        self.executor.clone().lock_owned().await
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn wait_for_fixture_task_request(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.commands.pending_reply_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fixture task request never queued");
+    }
+
     #[cfg(unix)]
     pub(super) fn start_preview(
         desktop_root: &Path,
@@ -805,6 +822,7 @@ impl AgentTaskHost {
             url: connection.endpoint().into(),
             token,
             callers: callers.clone(),
+            proxy_admissions: connection.proxy_admissions(),
         };
         if task_bind_error.is_none() {
             local.install_tasks(Some(task_descriptor.clone()));
@@ -1822,6 +1840,8 @@ impl AgentTaskHost {
                 preset_idx: None,
                 origin: gitterm_core::task_commands::TaskLaunchOrigin::User,
                 user_model_choice: false,
+                worker_model_choice: false,
+                caller_guard: None,
             });
         self.publish(&executor);
     }
@@ -2238,41 +2258,165 @@ impl AgentCallerFacts {
         Self { local }
     }
 }
-type ChatWorkspaces = (
-    Arc<[gitterm_core::workspace_config::WorkspaceConfig<String>]>,
-    Option<String>,
-);
-
+#[cfg(target_os = "macos")]
 impl AgentCallerFacts {
-    fn chat_workspaces(&self, _local: &LocalHost, _chat: &str) -> Result<ChatWorkspaces, String> {
-        #[cfg(target_os = "macos")]
-        if let Some(writer) = _local.workspace_catalog() {
-            let rows = writer
-                .snapshot()
-                .and_then(|snapshot| snapshot.phone_rows.clone())
-                .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
-            return Ok((rows, _local.phone_workspace_uid(_chat)));
+    pub(super) fn chat_runtime_id(chat_id: &str, generation: Option<&str>) -> usize {
+        generation.map_or_else(
+            || identity_hash(chat_id),
+            |generation| identity_hash((chat_id, generation)),
+        ) as usize
+    }
+
+    pub(super) fn browser_catalog_callers(&self, uids: &HashSet<String>) -> Vec<Caller> {
+        self.batch_chat_callers(Some(uids))
+    }
+
+    fn batch_chat_callers(&self, browser: Option<&HashSet<String>>) -> Vec<Caller> {
+        let Some(local) = self.local.upgrade() else {
+            return Vec::new();
+        };
+        let Ok(snapshot) = local.acp_catalog_snapshot() else {
+            return Vec::new();
+        };
+        let Ok(rows) = &snapshot.phone_rows else {
+            return Vec::new();
+        };
+        let chats = local.agent_chats();
+        let catalog = chats
+            .iter()
+            .any(|chat| chat.is_acp)
+            .then(|| super::local_host::acp::catalog::Catalog::new(&snapshot).ok())
+            .flatten();
+        let calls = chats
+            .into_iter()
+            .filter_map(|chat| {
+                if browser.is_some_and(|uids| !uids.contains(&chat.session_uid)) {
+                    return None;
+                }
+                if chat.is_acp {
+                    let (chat, generation) = local.live_acp_caller(&chat.session_uid).ok()??;
+                    let workspace = local
+                        .acp_caller_owner(catalog.as_ref()?, &chat, browser.is_some())
+                        .ok()?;
+                    Self::caller_from_chat(chat, Some(&generation), workspace).ok()
+                } else {
+                    let workspace = Self::legacy_workspace(&local, &chat, rows).ok()?;
+                    Self::caller_from_chat(chat, None, workspace).ok()
+                }
+            })
+            .collect();
+        if local.acp_catalog_current(&snapshot) {
+            calls
+        } else {
+            Vec::new()
         }
-        Err("workspace catalog unavailable".into())
+    }
+
+    fn caller_from_chat(
+        chat: super::claude_chats::ChatInfo,
+        generation: Option<&str>,
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    ) -> Result<Caller, String> {
+        let home = PathBuf::from(&workspace.dir);
+        let repos: Vec<PathBuf> = workspace.repos.iter().map(PathBuf::from).collect();
+        if !home.is_absolute()
+            || repos.iter().any(|repo| !repo.is_absolute())
+            || !Path::new(&chat.cwd).is_absolute()
+        {
+            return Err("caller workspace paths must be absolute".into());
+        }
+        Ok(Caller {
+            target: session::Target {
+                tab_id: Self::chat_runtime_id(&chat.chat_id, generation),
+                session_uid: chat.session_uid.clone(),
+                task_id: None,
+                task_session_id: None,
+            },
+            workspace_uid: workspace.workspace_uid.as_ref().map_or_else(
+                || identity_hash((&workspace.name, &home, &repos)),
+                identity_hash,
+            ),
+            local_root: Some(home.clone()),
+            tab: CallerTab {
+                session_uid: chat.session_uid,
+                chat_session_id: chat.claude_session_id,
+                workspace: workspace.name.clone(),
+                cwd: chat.cwd.into(),
+                remote: false,
+                home,
+                repos,
+            },
+        })
+    }
+
+    fn legacy_workspace<'a>(
+        local: &LocalHost,
+        chat: &super::claude_chats::ChatInfo,
+        rows: &'a [gitterm_core::workspace_config::WorkspaceConfig<String>],
+    ) -> Result<&'a gitterm_core::workspace_config::WorkspaceConfig<String>, String> {
+        let workspace_uid = local.phone_workspace_uid(&chat.chat_id);
+        let mut matches = rows.iter().filter(|workspace| {
+            workspace.active
+                && workspace_uid.as_ref().map_or_else(
+                    || workspace.name == chat.workspace,
+                    |uid| workspace.workspace_uid.as_ref() == Some(uid),
+                )
+        });
+        let workspace = matches
+            .next()
+            .ok_or("calling workspace is closed or unknown")?;
+        if matches.next().is_some() {
+            return Err("calling workspace identity is ambiguous".into());
+        }
+        Ok(workspace)
     }
 }
-fn identity_hash(value: impl Hash) -> u64 {
+
+#[cfg(target_os = "macos")]
+fn identity_hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
     let mut hash = DefaultHasher::new();
     value.hash(&mut hash);
     hash.finish()
 }
 impl CallerFacts for AgentCallerFacts {
     #[cfg(target_os = "macos")]
+    fn task_caller_guard(&self, caller: Option<&str>) -> Result<Option<Caller>, String> {
+        let Some(uid) = caller else { return Ok(None) };
+        let local = self.local.upgrade().ok_or("agent shutting down")?;
+        if local.live_acp_caller(uid)?.is_some() {
+            return self.caller(uid).map(Some);
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "macos")]
     fn task_workspace_uid(
         &self,
         caller: Option<&str>,
         name: &str,
         repository: &Path,
-    ) -> Option<String> {
-        let local = self.local.upgrade()?;
-        let writer = local.workspace_catalog()?;
-        let snapshot = writer.snapshot().ok()?;
-        let rows = snapshot.phone_rows.as_ref().ok()?;
+    ) -> Result<Option<String>, String> {
+        let Some(local) = self.local.upgrade() else {
+            return Ok(None);
+        };
+        if let Some(uid) = caller {
+            if let Some((_, _, workspace)) = local.authorize_acp_caller(uid, Some(repository))? {
+                return workspace
+                    .workspace_uid
+                    .map(Some)
+                    .ok_or("missing ACP workspace identity".into());
+            }
+        }
+        let Some(snapshot) = local
+            .workspace_catalog()
+            .and_then(|writer| writer.snapshot().ok())
+        else {
+            return Ok(None);
+        };
+        let Ok(rows) = &snapshot.phone_rows else {
+            return Ok(None);
+        };
         let granted = |row: &&gitterm_core::workspace_config::WorkspaceConfig<String>| {
             super::server::GitTermAgentService::checkout_grants(row).contains(repository)
         };
@@ -2280,7 +2424,7 @@ impl CallerFacts for AgentCallerFacts {
             if let Some(chat) = local
                 .agent_chats()
                 .into_iter()
-                .find(|chat| chat.session_uid == caller)
+                .find(|chat| !chat.is_acp && chat.session_uid == caller)
             {
                 if let Some(uid) = local.phone_workspace_uid(&chat.chat_id) {
                     if rows
@@ -2288,14 +2432,14 @@ impl CallerFacts for AgentCallerFacts {
                         .filter(granted)
                         .any(|row| row.workspace_uid.as_ref() == Some(&uid))
                     {
-                        return Some(uid);
+                        return Ok(Some(uid));
                     }
                 }
             }
         }
         let mut matches = rows.iter().filter(|row| row.name == name).filter(granted);
-        let uid = matches.next()?.workspace_uid.clone()?;
-        matches.next().is_none().then_some(uid)
+        let uid = matches.next().and_then(|row| row.workspace_uid.clone());
+        Ok(uid.filter(|_| matches.next().is_none()))
     }
 
     #[cfg(target_os = "macos")]
@@ -2312,69 +2456,94 @@ impl CallerFacts for AgentCallerFacts {
         )
     }
 
-    fn caller(&self, uid: &str) -> Result<Caller, String> {
-        let local = self.local.upgrade().ok_or("agent shutting down")?;
-        if let Some(chat) = local
-            .agent_chats()
-            .into_iter()
-            .find(|c| c.session_uid == uid)
+    fn caller(&self, _uid: &str) -> Result<Caller, String> {
+        #[cfg(target_os = "macos")]
         {
-            let (workspaces, workspace_uid) = self.chat_workspaces(&local, &chat.chat_id)?;
-            let mut matches = workspaces.iter().filter(|workspace| {
-                workspace.active
-                    && workspace_uid.as_ref().map_or_else(
-                        || workspace.name == chat.workspace,
-                        |uid| workspace.workspace_uid.as_ref() == Some(uid),
-                    )
-            });
-            let workspace = matches
-                .next()
-                .ok_or("calling workspace is closed or unknown")?;
-            if matches.next().is_some() {
-                return Err("calling workspace name is ambiguous".into());
+            let local = self.local.upgrade().ok_or("agent shutting down")?;
+            let snapshot = local
+                .workspace_catalog()
+                .ok_or("workspace catalog unavailable")?
+                .snapshot()
+                .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
+            if let Some((chat, generation)) = local.live_acp_caller(_uid)? {
+                let catalog = super::local_host::acp::catalog::Catalog::new(&snapshot)?;
+                let workspace = local.acp_caller_owner(&catalog, &chat, false)?;
+                return Self::caller_from_chat(chat, Some(&generation), workspace);
             }
-            let home = PathBuf::from(&workspace.dir);
-            let repos: Vec<PathBuf> = workspace.repos.iter().map(PathBuf::from).collect();
-            if !home.is_absolute()
-                || repos.iter().any(|r| !r.is_absolute())
-                || !Path::new(&chat.cwd).is_absolute()
-            {
-                return Err("caller workspace paths must be absolute".into());
-            }
-            return Ok(Caller {
-                target: session::Target {
-                    tab_id: identity_hash(&chat.chat_id) as usize,
-                    session_uid: uid.into(),
-                    task_id: None,
-                    task_session_id: None,
-                },
-                workspace_uid: workspace.workspace_uid.as_ref().map_or_else(
-                    || identity_hash((&workspace.name, &home, &repos)),
-                    identity_hash,
-                ),
-                local_root: Some(home.clone()),
-                tab: CallerTab {
-                    session_uid: uid.into(),
-                    chat_session_id: chat.claude_session_id,
-                    workspace: workspace.name.clone(),
-                    cwd: chat.cwd.into(),
-                    remote: false,
-                    home,
-                    repos,
-                },
-            });
+            let chat = local
+                .agent_chats()
+                .into_iter()
+                .find(|chat| !chat.is_acp && chat.session_uid == _uid)
+                .ok_or("The agent chat caller is closed or unknown")?;
+            let rows = snapshot
+                .phone_rows
+                .as_ref()
+                .map_err(|error| format!("{error:?}"))?;
+            let workspace = Self::legacy_workspace(&local, &chat, rows)?;
+            Self::caller_from_chat(chat, None, workspace)
         }
-        Err("The agent chat caller is closed or unknown".into())
+        #[cfg(not(target_os = "macos"))]
+        Err("workspace catalog unavailable".into())
     }
+
+    #[cfg(target_os = "macos")]
+    fn authorize_caller<'a>(&'a self, uid: &'a str) -> ExecFuture<'a, Caller> {
+        Box::pin(async move {
+            self.authorize_task_caller(uid)
+                .await
+                .map(|(caller, _)| caller)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn authorize_task_caller<'a>(
+        &'a self,
+        uid: &'a str,
+    ) -> ExecFuture<'a, (Caller, Option<gitterm_core::task_mcp::TaskCallerAdmission>)> {
+        let local = self.local.clone();
+        let uid = uid.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let host = local.upgrade().ok_or("agent shutting down")?;
+                match host.authorize_acp_caller(&uid, None)? {
+                    Some((chat, generation, workspace)) => {
+                        let caller = Self::caller_from_chat(chat, Some(&generation), &workspace)?;
+                        let admission = gitterm_core::task_mcp::TaskCallerAdmission {
+                            session_uid: uid,
+                            runtime_generation: generation,
+                            workspace_uid: workspace
+                                .workspace_uid
+                                .ok_or("missing ACP workspace identity")?,
+                        };
+                        Ok((caller, Some(admission)))
+                    }
+                    None => Self::new(local).caller(&uid).map(|caller| (caller, None)),
+                }
+            })
+            .await
+            .map_err(|error| format!("check agent caller: {error}"))?
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn authorize_transport<'a>(&'a self, uid: &'a str) -> ExecFuture<'a, ()> {
+        let local = self.local.clone();
+        let uid = uid.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                local
+                    .upgrade()
+                    .ok_or("agent shutting down")?
+                    .authorize_acp_transport(&uid)
+            })
+            .await
+            .map_err(|error| format!("check ACP transport: {error}"))?
+        })
+    }
+
     fn chat_sessions(&self) -> Vec<session::State> {
-        let Some(local) = self.local.upgrade() else {
-            return Vec::new();
-        };
-        local
-            .agent_chats()
+        self.open_chat_callers()
             .into_iter()
-            .map(|c| c.session_uid)
-            .filter_map(|uid| self.caller(&uid).ok())
             .map(|c| session::State {
                 target: c.target,
                 control: session::TurnControl::Harness,
@@ -2382,6 +2551,21 @@ impl CallerFacts for AgentCallerFacts {
                 last_tab: false,
             })
             .collect()
+    }
+
+    fn task_chat_sessions(&self, _task: &str) -> Vec<session::State> {
+        // Hosted chat runtimes have no task target. The progress inbox maps
+        // saved task tabs separately, on catalog publications.
+        Vec::new()
+    }
+
+    fn open_chat_callers(&self) -> Vec<Caller> {
+        #[cfg(target_os = "macos")]
+        return self.batch_chat_callers(None);
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
     }
 }
 
@@ -2937,7 +3121,7 @@ mod tests {
                         program: "/bin/sh".into(),
                         args: vec!["-c".into(), "exec sleep 60".into()],
                         env: [("PATH".into(), "/usr/bin:/bin".into())].into(),
-                        cwd: root.path().into(),
+                        cwd: root.path().canonicalize().unwrap(),
                     },
                     "worker-session".into(),
                 )

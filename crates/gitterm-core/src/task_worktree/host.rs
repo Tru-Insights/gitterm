@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::process::Output;
 
-pub fn resolve_repository(path: &Path) -> Result<ResolvedRepository, TaskWorktreeError> {
+fn resolve_checkout_identity(path: &Path) -> Result<(PathBuf, PathBuf), TaskWorktreeError> {
     let output = run_git(
         path,
         "resolve repository",
@@ -44,6 +44,12 @@ pub fn resolve_repository(path: &Path) -> Result<ResolvedRepository, TaskWorktre
             error.to_string(),
         )
     })?;
+
+    Ok((top_level, common_dir))
+}
+
+pub fn resolve_repository(path: &Path) -> Result<ResolvedRepository, TaskWorktreeError> {
+    let (top_level, common_dir) = resolve_checkout_identity(path)?;
 
     let current_branch_output = git_command()
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -251,51 +257,53 @@ pub fn resolve_worktree_adoption_blocking(
     request: &AdoptWorktreeRequest,
 ) -> Result<AdoptedWorktreeResolution, TaskWorktreeError> {
     let repository = resolve_repository(&request.repository_path)?;
-    let registered = registered_worktrees(&repository.top_level)?
-        .iter()
-        .any(|path| paths_equal(path, &request.worktree_path));
-    if !registered {
-        return Err(TaskWorktreeError::new(
-            "adopt worktree",
+    let path = request.worktree_path.canonicalize().map_err(|error| {
+        TaskWorktreeError::new(
+            "resolve adopted checkout",
             &request.worktree_path,
-            "path is not a registered worktree of this repository",
-        ));
-    }
+            error.to_string(),
+        )
+    })?;
+    verify_worker_checkout(
+        &repository.top_level,
+        &repository.identity.common_dir,
+        &path,
+    )
+    .map_err(|error| TaskWorktreeError::new("adopt worktree", &path, error))?;
     let branch_output = git_command()
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(&request.worktree_path)
+        .current_dir(&path)
         .output()
         .map_err(|error| {
-            TaskWorktreeError::new(
-                "read worktree branch",
-                &request.worktree_path,
-                error.to_string(),
-            )
+            TaskWorktreeError::new("read worktree branch", &path, error.to_string())
         })?;
     if !branch_output.status.success() {
         return Err(TaskWorktreeError::new(
             "adopt worktree",
-            &request.worktree_path,
+            &path,
             "worktree is on a detached HEAD; check out a branch before adopting it",
         ));
     }
-    let branch = stdout_text(
-        &branch_output,
-        &request.worktree_path,
-        "read worktree branch",
-    )?
-    .trim()
-    .to_string();
+    let branch = stdout_text(&branch_output, &path, "read worktree branch")?
+        .trim()
+        .to_string();
     if branch.is_empty() {
         return Err(TaskWorktreeError::new(
             "adopt worktree",
-            &request.worktree_path,
+            &path,
             "worktree branch name is empty",
         ));
     }
     let base = infer_adoption_base(&repository, &branch)?;
+    verify_worker_checkout(
+        &repository.top_level,
+        &repository.identity.common_dir,
+        &path,
+    )
+    .map_err(|error| TaskWorktreeError::new("recheck adopted checkout", &path, error))?;
     Ok(AdoptedWorktreeResolution {
         repository,
+        path,
         base,
         branch,
     })
@@ -397,24 +405,43 @@ fn worktree_admin_lock(common_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>
 pub fn prepare_task_worktree_blocking(
     request: &PrepareTaskWorktreeRequest,
 ) -> Result<PreparedTaskWorktree, TaskWorktreeError> {
-    prepare_task_worktree_with(request, || Ok(()))
+    prepare_task_worktree_with(request, None, || Ok(()), || Ok(()))
 }
 
-fn prepare_task_worktree_with<F>(
+pub(crate) fn prepare_task_worktree_for_repository_blocking(
     request: &PrepareTaskWorktreeRequest,
-    after_add: F,
-) -> Result<PreparedTaskWorktree, TaskWorktreeError>
-where
-    F: FnOnce() -> Result<(), String>,
-{
+    authorized: &ResolvedRepository,
+    recheck: impl Fn() -> Result<(), String>,
+) -> Result<PreparedTaskWorktree, TaskWorktreeError> {
+    prepare_task_worktree_with(request, Some(authorized), &recheck, &recheck)
+}
+
+fn prepare_task_worktree_with(
+    request: &PrepareTaskWorktreeRequest,
+    authorized: Option<&ResolvedRepository>,
+    before_write: impl FnOnce() -> Result<(), String>,
+    after_verify: impl FnOnce() -> Result<(), String>,
+) -> Result<PreparedTaskWorktree, TaskWorktreeError> {
     let resolved = resolve_task_preparation_blocking(request)?;
     let repository = resolved.repository;
     let base = resolved.base;
-    let proposal = resolved.proposal;
+    let mut proposal = resolved.proposal;
     let admin = worktree_admin_lock(&repository.identity.common_dir);
     let _admin = admin
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Git uses the same canonical checkout checked here even if the
+    // request used an alias that was retargeted while awaiting authorization.
+    if authorized.is_some_and(|expected| {
+        repository.top_level != expected.top_level
+            || repository.identity.common_dir != expected.identity.common_dir
+    }) {
+        return Err(TaskWorktreeError::new(
+            "validate authorized repository",
+            &request.repository_path,
+            "repository changed after authorization",
+        ));
+    }
     if request.worktree_root.starts_with(&repository.top_level) {
         return Err(TaskWorktreeError::new(
             "validate worktree root",
@@ -430,63 +457,80 @@ where
             "worktree path has no parent directory",
         )
     })?;
+    verify_worker_checkout(
+        &repository.top_level,
+        &repository.identity.common_dir,
+        &repository.top_level,
+    )
+    .map_err(|error| {
+        TaskWorktreeError::new("recheck source checkout", &repository.top_level, error)
+    })?;
+    before_write().map_err(|error| {
+        TaskWorktreeError::new("recheck worktree caller grant", &proposal.path, error)
+    })?;
     fs::create_dir_all(parent).map_err(|error| {
         TaskWorktreeError::new("create worktree parent", parent, error.to_string())
     })?;
     ensure_safe_worktree_path(&repository, &request.worktree_root, &proposal.path)?;
-
-    let output = git_command()
-        .args(["worktree", "add", "-b"])
-        .arg(&proposal.branch)
-        .arg(&proposal.path)
-        .arg(&base.commit)
-        .current_dir(&repository.top_level)
-        .output()
-        .map_err(|error| {
-            TaskWorktreeError::new("run git worktree add", &proposal.path, error.to_string())
-        })?;
-    if !output.status.success() {
-        let primary = command_failure("run git worktree add", &proposal.path, &output);
-        return Err(rollback_failed_preparation(
-            &repository,
-            &proposal,
-            &base.commit,
-            primary,
-        ));
-    }
-
-    if let Err(detail) = after_add() {
-        let primary = TaskWorktreeError::new("verify prepared worktree", &proposal.path, detail);
-        return Err(rollback_failed_preparation(
-            &repository,
-            &proposal,
-            &base.commit,
-            primary,
-        ));
-    }
-
-    let verification = verify_prepared_worktree(&repository, &proposal, &base.commit);
-    if let Err(primary) = verification {
-        return Err(rollback_failed_preparation(
-            &repository,
-            &proposal,
-            &base.commit,
-            primary,
-        ));
-    }
-    let path = fs::canonicalize(&proposal.path).map_err(|error| {
-        TaskWorktreeError::new(
-            "canonicalize prepared path",
-            &proposal.path,
-            error.to_string(),
-        )
+    let parent = parent.canonicalize().map_err(|error| {
+        TaskWorktreeError::new("resolve worktree parent", parent, error.to_string())
     })?;
+    proposal.path = parent.join(proposal.path.file_name().expect("proposed checkout name"));
+    ensure_safe_worktree_path(&repository, &request.worktree_root, &proposal.path)?;
+    reject_collisions(&repository, &proposal)?;
+
+    // Create the ref separately so rollback knows it owns the branch even
+    // when Git fails during checkout and removes its temporary registration.
+    run_git(
+        &repository.top_level,
+        "create task branch",
+        &["branch", "--", &proposal.branch, &base.commit],
+    )?;
+    let prepare = || {
+        let output = git_command()
+            .args(["worktree", "add", "--"])
+            .arg(&proposal.path)
+            .arg(&proposal.branch)
+            .current_dir(&repository.top_level)
+            .output()
+            .map_err(|error| {
+                TaskWorktreeError::new("run git worktree add", &proposal.path, error.to_string())
+            })?;
+        if !output.status.success() {
+            return Err(command_failure(
+                "run git worktree add",
+                &proposal.path,
+                &output,
+            ));
+        }
+        verify_prepared_worktree(&repository, &proposal, &base.commit)?;
+        after_verify().map_err(|error| {
+            TaskWorktreeError::new(
+                "recheck prepared worktree caller grant",
+                &proposal.path,
+                error,
+            )
+        })?;
+        // The caller recheck can block. Do not publish a redirect that
+        // appeared during it.
+        check_canonical_checkout_path(&proposal.path).map_err(|error| {
+            TaskWorktreeError::new("recheck prepared checkout", &proposal.path, error)
+        })
+    };
+    if let Err(primary) = prepare() {
+        return Err(rollback_failed_preparation(
+            &repository,
+            &proposal,
+            &base.commit,
+            primary,
+        ));
+    }
 
     Ok(PreparedTaskWorktree {
         repository,
         base,
         branch: proposal.branch,
-        path,
+        path: proposal.path,
     })
 }
 
@@ -867,7 +911,29 @@ pub fn persist_adopted_worktree(
     task_id: String,
     timestamp: &str,
 ) -> Result<(), crate::tasks::TaskStoreError> {
-    let record = adopted_task_record(resolution, workspace_name, path, task_id.clone(), timestamp);
+    let canonical = path.canonicalize().map_err(|error| {
+        crate::tasks::TaskStoreError::new("resolve adopted checkout", path, error.to_string())
+    })?;
+    if canonical != resolution.path {
+        return Err(crate::tasks::TaskStoreError::new(
+            "verify adopted checkout",
+            path,
+            "checkout changed after adoption",
+        ));
+    }
+    verify_worker_checkout(
+        &resolution.repository.top_level,
+        &resolution.repository.identity.common_dir,
+        &resolution.path,
+    )
+    .map_err(|error| crate::tasks::TaskStoreError::new("verify adopted checkout", path, error))?;
+    let record = adopted_task_record(
+        resolution,
+        workspace_name,
+        &resolution.path,
+        task_id.clone(),
+        timestamp,
+    );
     store.insert(record)?;
     store.complete_worktree_preparation(
         &task_id,
@@ -875,7 +941,7 @@ pub fn persist_adopted_worktree(
             repository: resolution.repository.identity.clone(),
             base: resolution.base.clone(),
             branch: resolution.branch.clone(),
-            path: path.to_path_buf(),
+            path: resolution.path.clone(),
         },
         timestamp,
     )
@@ -892,6 +958,63 @@ pub fn check_open_worktree(repository: &Path, path: &Path) -> Result<(), String>
         || !path.join(".git").exists()
     {
         return Err("Worktree is no longer available".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_canonical_checkout_path(path: &Path) -> Result<(), String> {
+    let actual = path
+        .canonicalize()
+        .map_err(|error| format!("Resolve task checkout {}: {error}", path.display()))?;
+    if actual != path {
+        return Err(format!(
+            "Task checkout {} changed to {}",
+            path.display(),
+            actual.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Verify against the canonical source, common directory and worker checkout
+/// saved at admission. Resolving a historical alias here cannot establish it.
+pub(crate) fn verify_worker_checkout(
+    repository: &Path,
+    saved_common_dir: &Path,
+    worktree: &Path,
+) -> Result<(), String> {
+    check_canonical_checkout_path(repository)?;
+    check_canonical_checkout_path(saved_common_dir)?;
+    check_canonical_checkout_path(worktree)?;
+    let (source_root, source_common) =
+        resolve_checkout_identity(repository).map_err(|error| error.to_string())?;
+    let (worker_root, worker_common) = if repository == worktree {
+        (source_root.clone(), source_common.clone())
+    } else {
+        resolve_checkout_identity(worktree).map_err(|error| error.to_string())?
+    };
+    let registered = registered_worktrees(repository).map_err(|error| error.to_string())?;
+    if source_root != repository
+        || worker_root != worktree
+        || source_common != saved_common_dir
+        || worker_common != saved_common_dir
+        || [&source_root, &worker_root]
+            .iter()
+            .any(|root| registered.iter().filter(|path| *path == *root).count() != 1)
+    {
+        return Err(format!(
+            "Worker checkout {} no longer belongs to the saved task repository {}",
+            worktree.display(),
+            repository.display()
+        ));
+    }
+    for checkout in std::iter::once(repository).chain((worktree != repository).then_some(worktree))
+    {
+        let git = git2::Repository::open(checkout)
+            .map_err(|error| format!("Open task checkout {}: {error}", checkout.display()))?;
+        if git.is_worktree() {
+            crate::workers::verify_worktree_registration(checkout, saved_common_dir, git.path())?;
+        }
     }
     Ok(())
 }
@@ -1121,6 +1244,12 @@ fn verify_prepared_worktree(
     proposal: &TaskWorktreeProposal,
     base_commit: &str,
 ) -> Result<(), TaskWorktreeError> {
+    verify_worker_checkout(
+        &repository.top_level,
+        &repository.identity.common_dir,
+        &proposal.path,
+    )
+    .map_err(|error| TaskWorktreeError::new("verify repository identity", &proposal.path, error))?;
     let head = stdout_text(
         &run_git(
             &proposal.path,
@@ -1157,14 +1286,6 @@ fn verify_prepared_worktree(
             format!("expected {}, found {branch}", proposal.branch),
         ));
     }
-    let prepared_repository = resolve_repository(&proposal.path)?;
-    if prepared_repository.identity.common_dir != repository.identity.common_dir {
-        return Err(TaskWorktreeError::new(
-            "verify repository identity",
-            &proposal.path,
-            "prepared worktree belongs to a different repository common directory",
-        ));
-    }
     Ok(())
 }
 
@@ -1174,171 +1295,122 @@ fn rollback_failed_preparation(
     base_commit: &str,
     primary: TaskWorktreeError,
 ) -> TaskWorktreeError {
-    let mut rollback_failures = Vec::new();
-    let mut preserve_created_artifacts = false;
-    let dirty = if proposal.path.exists() {
-        match git_command()
-            .args(["status", "--porcelain=v1"])
-            .current_dir(&proposal.path)
-            .output()
-        {
-            Ok(output) if output.status.success() => !output.stdout.is_empty(),
-            Ok(output) => {
-                preserve_created_artifacts = true;
-                rollback_failures.push(
-                    command_failure("inspect rollback changes", &proposal.path, &output)
-                        .to_string(),
-                );
-                false
-            }
-            Err(error) => {
-                preserve_created_artifacts = true;
-                rollback_failures.push(format!(
-                    "failed to inspect rollback changes in {}: {error}",
-                    proposal.path.display()
-                ));
-                false
-            }
-        }
-    } else {
-        false
-    };
-    if dirty {
-        preserve_created_artifacts = true;
-        rollback_failures
-            .push("prepared path contains changes; preserved it for manual cleanup".to_string());
-    }
-    if !preserve_created_artifacts {
-        let registered = match registered_worktrees(&repository.top_level) {
-            Ok(paths) => paths.iter().any(|path| paths_equal(path, &proposal.path)),
-            Err(error) => {
-                preserve_created_artifacts = true;
-                rollback_failures.push(error.to_string());
-                false
-            }
-        };
-        if registered && !preserve_created_artifacts {
-            let output = git_command()
-                .args(["worktree", "remove", "--force"])
-                .arg(&proposal.path)
-                .current_dir(&repository.top_level)
-                .output();
-            match output {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => {
-                    preserve_created_artifacts = true;
-                    rollback_failures.push(
+    let clean_up = || {
+        verify_worker_checkout(
+            &repository.top_level,
+            &repository.identity.common_dir,
+            &repository.top_level,
+        )?;
+        let registrations =
+            registered_worktrees(&repository.top_level).map_err(|error| error.to_string())?;
+        let parent = proposal.path.parent().expect("proposed checkout parent");
+        check_canonical_checkout_path(parent)?;
+        match fs::symlink_metadata(&proposal.path) {
+            Ok(_) => {
+                verify_prepared_worktree(repository, proposal, base_commit)
+                    .map_err(|error| error.to_string())?;
+                let status = run_git(
+                    &proposal.path,
+                    "inspect rollback changes",
+                    &[
+                        "-c",
+                        "core.fsmonitor=false",
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain=v1",
+                        "--untracked-files=all",
+                        "--ignored",
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+                if !status.stdout.is_empty() {
+                    return Err(
+                        "prepared path contains changes; preserved it for manual cleanup".into(),
+                    );
+                }
+                check_canonical_checkout_path(&proposal.path)?;
+                let output = git_command()
+                    .args(["worktree", "remove", "--"])
+                    .arg(&proposal.path)
+                    .current_dir(&repository.top_level)
+                    .output()
+                    .map_err(|error| format!("run worktree rollback: {error}"))?;
+                if !output.status.success() {
+                    return Err(
                         command_failure("roll back worktree", &proposal.path, &output).to_string(),
                     );
                 }
-                Err(error) => {
-                    preserve_created_artifacts = true;
-                    rollback_failures.push(format!(
-                        "failed to run worktree rollback for {}: {error}",
-                        proposal.path.display()
-                    ));
-                }
             }
-        }
-        if !preserve_created_artifacts && proposal.path.exists() {
-            if let Err(error) = remove_created_path(&proposal.path) {
-                preserve_created_artifacts = true;
-                rollback_failures.push(format!(
-                    "failed to remove created path {}: {error}",
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && !registrations.iter().any(|path| path == &proposal.path) => {}
+            Err(error) => {
+                return Err(format!(
+                    "inspect rollback checkout {}: {error}",
                     proposal.path.display()
-                ));
+                ))
             }
         }
-    }
-
-    let branch_ref = format!("refs/heads/{}", proposal.branch);
-    let branch_exists = git_command()
-        .args(["show-ref", "--verify", "--quiet", &branch_ref])
-        .current_dir(&repository.top_level)
-        .output();
-    match branch_exists {
-        Ok(output) if output.status.success() => {
-            let commit = git_command()
-                .args(["rev-parse", "--verify", "--end-of-options", &branch_ref])
-                .current_dir(&repository.top_level)
-                .output();
-            let actual = match commit {
-                Ok(output) if output.status.success() => {
-                    String::from_utf8_lossy(&output.stdout).trim().to_string()
-                }
-                Ok(output) => {
-                    rollback_failures.push(
-                        command_failure(
-                            "inspect rollback branch commit",
-                            &repository.top_level,
-                            &output,
-                        )
-                        .to_string(),
-                    );
-                    String::new()
-                }
-                Err(error) => {
-                    rollback_failures.push(format!(
-                        "failed to inspect rollback branch commit {}: {error}",
-                        proposal.branch
-                    ));
-                    String::new()
-                }
-            };
-            if actual == base_commit && !preserve_created_artifacts {
-                let delete = git_command()
-                    .args(["branch", "-D", "--", &proposal.branch])
-                    .current_dir(&repository.top_level)
-                    .output();
-                match delete {
-                    Ok(output) if output.status.success() => {}
-                    Ok(output) => rollback_failures.push(
-                        command_failure("roll back branch", &repository.top_level, &output)
-                            .to_string(),
-                    ),
-                    Err(error) => rollback_failures.push(format!(
-                        "failed to run branch rollback for {}: {error}",
-                        proposal.branch
-                    )),
-                }
-            } else {
-                rollback_failures.push(format!(
-                    "branch {} moved away from the prepared base; preserved it for manual cleanup",
+        let branch_ref = format!("refs/heads/{}", proposal.branch);
+        let symbolic = git_command()
+            .args(["symbolic-ref", "--quiet", "--no-recurse", &branch_ref])
+            .current_dir(&repository.top_level)
+            .output()
+            .map_err(|error| format!("inspect rollback branch {branch_ref}: {error}"))?;
+        match symbolic.status.code() {
+            Some(0) => {
+                return Err(format!(
+                    "branch {} became a symbolic ref; preserved it for manual cleanup",
                     proposal.branch
-                ));
+                ))
+            }
+            Some(1) => {}
+            _ => {
+                return Err(command_failure(
+                    "inspect rollback branch",
+                    &repository.top_level,
+                    &symbolic,
+                )
+                .to_string())
             }
         }
-        Ok(output) if output.status.code() == Some(1) => {}
-        Ok(output) => rollback_failures.push(
-            command_failure("inspect rollback branch", &repository.top_level, &output).to_string(),
-        ),
-        Err(error) => rollback_failures.push(format!(
-            "failed to inspect rollback branch {}: {error}",
-            proposal.branch
-        )),
-    }
-
-    if rollback_failures.is_empty() {
-        primary
-    } else {
+        let output = run_git(
+            &repository.top_level,
+            "inspect rollback branch",
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref) %(worktreepath)",
+                &branch_ref,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        let branches = stdout_text(&output, &repository.top_level, "inspect rollback branch")
+            .map_err(|error| error.to_string())?;
+        if branches.trim().is_empty() {
+            return Ok(());
+        }
+        if branches.trim_end() != format!("{branch_ref} {base_commit}") {
+            return Err(format!(
+                "branch {} is still attached or changed; preserved it for manual cleanup",
+                proposal.branch
+            ));
+        }
+        run_git(
+            &repository.top_level,
+            "roll back branch",
+            &["update-ref", "--no-deref", "-d", &branch_ref, base_commit],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok::<(), String>(())
+    };
+    if let Err(error) = clean_up() {
         TaskWorktreeError::new(
             primary.operation,
             primary.path,
-            format!(
-                "{}; rollback requires attention: {}",
-                primary.detail,
-                rollback_failures.join("; ")
-            ),
+            format!("{}; rollback requires attention: {error}", primary.detail),
         )
-    }
-}
-
-fn remove_created_path(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || metadata.is_file() {
-        fs::remove_file(path)
     } else {
-        fs::remove_dir_all(path)
+        primary
     }
 }
 
@@ -1662,6 +1734,67 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn worktree_preparation_refuses_a_retargeted_repository_alias_before_writes() {
+        let allowed = TestRepository::new();
+        let private = TestRepository::new();
+        let alias = allowed._temp.path().join("alias");
+        std::os::unix::fs::symlink(&allowed.path, &alias).unwrap();
+        let mut request = allowed.request("retargeted", None, "Alias check", "main");
+        request.repository_path.clone_from(&alias);
+        let authorized = resolve_task_preparation_blocking(&request).unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&private.path, &alias).unwrap();
+        let error =
+            prepare_task_worktree_for_repository_blocking(&request, &authorized.repository, || {
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("changed after authorization"));
+        assert!(!request.worktree_root.exists());
+        for repo in [&allowed, &private] {
+            assert_eq!(git_stdout(&repo.path, &["branch", "--list"]), "* main");
+        }
+    }
+
+    #[test]
+    fn worker_checkout_validation_accepts_main_managed_and_adopted_worktrees() {
+        let fixture = TestRepository::new();
+        let request = fixture.request("member", None, "Managed fixture", "main");
+        let managed = prepare_task_worktree_blocking(&request).unwrap();
+        let adopted_path = fixture._temp.path().join("adopted");
+        git_ok(
+            &fixture.path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "adopted",
+                adopted_path.to_str().unwrap(),
+            ],
+        );
+        let adopted = resolve_worktree_adoption_blocking(&AdoptWorktreeRequest {
+            repository_path: fixture.path.clone(),
+            worktree_path: adopted_path.clone(),
+        })
+        .unwrap();
+        let repository = &adopted.repository;
+        for path in [&repository.top_level, &managed.path, &adopted.path] {
+            verify_worker_checkout(&repository.top_level, &repository.identity.common_dir, path)
+                .unwrap();
+        }
+        let copied = fixture._temp.path().join("unregistered");
+        fs::create_dir(&copied).unwrap();
+        fs::copy(adopted_path.join(".git"), copied.join(".git")).unwrap();
+        assert!(verify_worker_checkout(
+            &repository.top_level,
+            &repository.identity.common_dir,
+            &copied
+        )
+        .is_err());
+    }
+
     #[test]
     fn creates_task_branch_from_named_base_without_touching_main_checkout() {
         let repository = TestRepository::new();
@@ -1815,6 +1948,29 @@ mod tests {
     }
 
     #[test]
+    fn revoked_grant_under_worktree_lock_prevents_parent_creation() {
+        let repository = TestRepository::new();
+        let request = repository.request("revoked", None, "Revoked fixture", "main");
+        let authorized = resolve_task_preparation_blocking(&request).unwrap();
+        let admin = worktree_admin_lock(&authorized.repository.identity.common_dir);
+        let error =
+            prepare_task_worktree_for_repository_blocking(&request, &authorized.repository, || {
+                assert!(matches!(
+                    admin.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                Err("caller grant revoked".into())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("caller grant revoked"));
+        assert!(!request.worktree_root.exists());
+        assert_eq!(
+            git_stdout(&repository.path, &["branch", "--list"]),
+            "* main"
+        );
+    }
+
+    #[test]
     fn failed_post_add_verification_rolls_back_only_created_artifacts() {
         let repository = TestRepository::new();
         let request = repository.request("task-rollback", None, "Rollback fixture", "main");
@@ -1828,9 +1984,12 @@ mod tests {
         )
         .unwrap();
 
-        let error = prepare_task_worktree_with(&request, || {
-            Err("injected verification failure".to_string())
-        })
+        let error = prepare_task_worktree_with(
+            &request,
+            None,
+            || Ok(()),
+            || Err("injected verification failure".to_string()),
+        )
         .unwrap_err();
 
         assert!(error.to_string().contains("injected verification failure"));

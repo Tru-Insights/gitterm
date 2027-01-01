@@ -53,6 +53,33 @@ fn failed_checkout_rolls_back_the_created_branch_and_worktree() {
 }
 
 #[test]
+fn failed_checkout_rollback_preserves_symbolic_branch_and_target() {
+    let repository = TestRepository::new();
+    let request = repository.request("symbolic-rollback", None, "Symbolic ref", "main");
+    let resolved = resolve_task_preparation_blocking(&request).unwrap();
+    fs::create_dir_all(resolved.proposal.path.parent().unwrap()).unwrap();
+    let branch_ref = format!("refs/heads/{}", resolved.proposal.branch);
+    let target = "refs/heads/unowned";
+    git_ok(&repository.path, &["branch", "unowned"]);
+    git_ok(&repository.path, &["symbolic-ref", &branch_ref, target]);
+    let error = rollback_failed_preparation(
+        &resolved.repository,
+        &resolved.proposal,
+        &resolved.base.commit,
+        TaskWorktreeError::new("run git worktree add", &resolved.proposal.path, "fixture checkout failed"),
+    );
+    assert!(error.to_string().contains("rollback requires attention"));
+    assert_eq!(
+        git_stdout(&repository.path, &["symbolic-ref", "--no-recurse", &branch_ref]),
+        target
+    );
+    assert_eq!(
+        git_stdout(&repository.path, &["rev-parse", target]),
+        resolved.base.commit
+    );
+}
+
+#[test]
 fn rollback_preserves_changes_created_after_checkout() {
     let repository = TestRepository::new();
     let request = repository.request("changed-rollback", None, "Preserve changes", "main");
@@ -60,7 +87,7 @@ fn rollback_preserves_changes_created_after_checkout() {
         .unwrap()
         .proposal;
 
-    let error = prepare_task_worktree_with(&request, || {
+    let error = prepare_task_worktree_with(&request, None, || Ok(()), || {
         fs::write(proposal.path.join("keep.txt"), "keep my work\n").unwrap();
         Err("injected verification failure".to_string())
     })
@@ -267,4 +294,29 @@ fn adoption_refuses_foreign_unregistered_and_detached_worktrees() {
         git_stdout(&foreign.path, &["rev-parse", "HEAD"]),
         foreign.initial_commit
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_a_redirect_and_its_sibling_checkout() {
+    let repository = TestRepository::new();
+    let request = repository.request("redirected-rollback", None, "Redirect fixture", "main");
+    let proposal = resolve_task_preparation_blocking(&request).unwrap().proposal;
+    let sibling = repository._temp.path().join("sibling");
+    git_ok(&repository.path, &["worktree", "add", "-b", "sibling", sibling.to_str().unwrap()]);
+    let displaced = repository._temp.path().join("displaced");
+    let error = prepare_task_worktree_with(&request, None, || Ok(()), || {
+        // The last grant check runs only after Git's completed checkout has
+        // been verified. Then a concurrent filesystem change redirects it.
+        assert!(proposal.path.join("README.md").is_file());
+        fs::rename(&proposal.path, &displaced).unwrap();
+        std::os::unix::fs::symlink(&sibling, &proposal.path).unwrap();
+        Err("caller grant revoked".into())
+    }).unwrap_err();
+    assert!(error.to_string().contains("caller grant revoked"));
+    assert!(error.to_string().contains("rollback requires attention"));
+    assert!(proposal.path.is_symlink());
+    assert!(displaced.join("README.md").is_file());
+    assert_eq!(git_stdout(&sibling, &["branch", "--show-current"]), "sibling");
+    assert_eq!(git_stdout(&repository.path, &["rev-parse", &proposal.branch]), repository.initial_commit);
 }

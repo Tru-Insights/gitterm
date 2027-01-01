@@ -446,3 +446,330 @@ fn ended_host_observation_fences_a_delayed_attach_handle_save() {
     );
     assert_eq!(file.workspaces[0].tabs[0].extra["agent_chat_ended"], true);
 }
+
+#[test]
+fn delayed_acp_save_follows_the_exact_tab_through_two_moves() {
+    use gitterm_core::{chat::types::AcpAgent, remote::catalog::CATALOG_TAB_ID};
+    let root = tempfile::tempdir().unwrap();
+    let mut file = serde_json::from_value::<gitterm_core::workspace_config::WorkspacesFile>(
+        serde_json::json!({"active_workspace":0,"workspaces":(0..3).map(|index| serde_json::json!({
+            "name":"Same name","abbrev":"A","color":"blue","dir":root.path(),
+            "workspace_uid":format!("10000000-0000-4000-8000-00000000000{index}"),"tabs":[]
+        })).collect::<Vec<_>>()}),
+    )
+    .unwrap();
+    let mut saved = tab(
+        root.path(),
+        "fixture-caller".into(),
+        Some("fixture-provider".into()),
+    );
+    saved.agent_config = Some(AgentBackendConfig::Acp {
+        agent: AcpAgent::Codex,
+        model: "fixture".into(),
+        mode: None,
+        effort: None,
+    });
+    let origin = file.workspaces[0].workspace_uid.clone().unwrap();
+    saved
+        .extra
+        .insert(CATALOG_TAB_ID.into(), "fixture-tab".into());
+    saved.extra.insert(
+        super::super::acp::OWNER_WORKSPACE_UID.into(),
+        origin.clone().into(),
+    );
+    let mut delayed = LiveTab::new(
+        ServiceContext::production(root.path(), "moved-acp-save-test").unwrap(),
+        &file.workspaces[0],
+        saved.clone(),
+    );
+    delayed.tab.extra.insert(
+        super::super::acp::OWNER_WORKSPACE_UID.into(),
+        "stale owner".into(),
+    );
+    delayed.tab.startup_command = Some("saved settings".into());
+    file.workspaces[0].tabs.push(saved);
+    for source in 0..2 {
+        let tab = file.workspaces[source].tabs.remove(0);
+        file.workspaces[source + 1].tabs.push(tab);
+        assert_eq!(
+            delayed.update_document(&mut file, true, false).unwrap(),
+            source + 1
+        );
+        let tab = &file.workspaces[source + 1].tabs[0];
+        assert_eq!(tab.extra[super::super::acp::OWNER_WORKSPACE_UID], origin);
+        assert_eq!(tab.startup_command.as_deref(), Some("saved settings"));
+        assert!(file.workspaces[source].tabs.is_empty());
+    }
+    let tab = file.workspaces[2].tabs.remove(0);
+    assert!(delayed.update_document(&mut file, true, false).is_err());
+    assert!(file.workspaces.iter().all(|row| row.tabs.is_empty()));
+    file.workspaces[2].tabs.push(tab);
+    file.workspaces[2].tabs[0]
+        .extra
+        .insert(CATALOG_TAB_ID.into(), "new-tab".into());
+    assert!(delayed.update_document(&mut file, true, false).is_err());
+}
+
+#[test]
+fn acp_history_open_assigns_the_first_uid_to_the_verified_tab() {
+    use gitterm_core::{chat::types::AcpAgent, remote::catalog::CATALOG_TAB_ID};
+    let root = tempfile::tempdir().unwrap();
+    let mut file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{
+            "name":"Fixture","abbrev":"F","color":"blue","dir":root.path(),
+            "workspace_uid":"10000000-0000-4000-8000-000000000001","tabs":[]
+        }]}))
+        .unwrap();
+    let mut incoming = tab(
+        root.path(),
+        "first-caller".into(),
+        Some("legacy-provider".into()),
+    );
+    incoming.agent_config = Some(AgentBackendConfig::Acp {
+        agent: AcpAgent::Codex,
+        model: "fixture".into(),
+        mode: None,
+        effort: None,
+    });
+    incoming.extra.insert(
+        CATALOG_TAB_ID.into(),
+        "10000000-0000-4000-8000-000000000002".into(),
+    );
+    let mut old = incoming.clone();
+    old.session_uid = None;
+    file.workspaces[0].tabs.push(old.clone());
+    let live = LiveTab::new(
+        ServiceContext::production(root.path(), "acp-history-open").unwrap(),
+        &file.workspaces[0],
+        incoming,
+    );
+    file.workspaces[0].tabs.push(old);
+    assert!(live.update_document(&mut file, true, true).is_err());
+    file.workspaces[0].tabs.pop();
+    live.update_document(&mut file, true, true).unwrap();
+    let saved = &mut file.workspaces[0].tabs[0];
+    assert_eq!(saved.session_uid.as_deref(), Some("first-caller"));
+    assert_eq!(saved.extra[CATALOG_TAB_ID], live.tab.extra[CATALOG_TAB_ID]);
+    saved.session_uid = Some("conflicting-caller".into());
+    assert!(live.update_document(&mut file, true, true).is_err());
+}
+
+#[test]
+fn a_confirmed_acp_chat_saves_settings_after_its_checkout_is_deleted() {
+    use gitterm_core::chat::types::AcpAgent;
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_value(serde_json::json!({"workspaces":[{
+            "name":"A","abbrev":"A","color":"blue","dir":root.path(),
+            "workspace_uid":"00000000-0000-4000-8000-000000000001","tabs":[]
+        }],"active_workspace":0}))
+        .unwrap();
+    let config = |model: &str| {
+        Some(AgentBackendConfig::Acp {
+            agent: AcpAgent::Codex,
+            model: model.into(),
+            mode: None,
+            effort: None,
+        })
+    };
+    let mut draft = tab(&checkout, "fresh-uid".into(), None);
+    draft.agent_config = config("first");
+    let mut live = LiveTab::new(
+        ServiceContext::production(root.path(), "deleted-checkout-fixture").unwrap(),
+        &file.workspaces[0],
+        draft,
+    );
+    std::fs::write(
+        root.path().join("workspaces.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+    let store = DesktopStore::open(root.path()).unwrap();
+    let reservation = live.submit_acp_open(&store).wait().unwrap().unwrap();
+    live.acp_reservation = Some(Arc::new(std::sync::OnceLock::from(reservation)));
+    live.tab.chat_session_id = Some("fresh-provider".into());
+    live.submit(&store).wait().unwrap();
+    std::fs::remove_dir(&checkout).unwrap();
+    live.tab.agent_config = config("second");
+    live.submit(&store).wait().unwrap();
+    assert_eq!(
+        store.committed_workspaces().wait().unwrap().workspaces[0].tabs[0].agent_config,
+        config("second")
+    );
+}
+
+#[test]
+fn acp_confirmation_rejects_a_replaced_fresh_reservation() {
+    use gitterm_core::{chat::types::AcpAgent, remote::catalog::CATALOG_TAB_ID};
+    let root = tempfile::tempdir().unwrap();
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_value(serde_json::json!({"workspaces":[{
+            "name":"A","abbrev":"A","color":"blue","dir":root.path(),
+            "workspace_uid":"00000000-0000-4000-8000-000000000001","tabs":[]
+        }],"active_workspace":0}))
+        .unwrap();
+    let mut draft = tab(root.path(), "fresh-uid".into(), None);
+    draft.agent_config = Some(AgentBackendConfig::Acp {
+        agent: AcpAgent::Codex,
+        model: "fixture".into(),
+        mode: None,
+        effort: None,
+    });
+    let mut live = LiveTab::new(
+        ServiceContext::production(root.path(), "fresh-reservation-fixture").unwrap(),
+        &file.workspaces[0],
+        draft,
+    );
+    std::fs::write(
+        root.path().join("workspaces.json"),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+    let store = DesktopStore::open(root.path()).unwrap();
+    let reservation = live.submit_acp_open(&store).wait().unwrap().unwrap();
+    let reserved = reservation.id.clone();
+    assert_eq!(
+        store.committed_workspaces().wait().unwrap().workspaces[0].tabs[0].extra[CATALOG_TAB_ID],
+        reserved,
+    );
+    live.acp_reservation = Some(Arc::new(std::sync::OnceLock::from(reservation)));
+    live.tab.chat_session_id = Some("fresh-provider".into());
+    let original = store.committed_workspaces().wait().unwrap().workspaces[0].tabs[0].clone();
+    let outside = root.path().parent().unwrap().display().to_string();
+    for (field, value, reason) in [
+        (
+            super::super::acp::OWNER_WORKSPACE_UID,
+            "00000000-0000-4000-8000-000000000099".to_owned(),
+            "origin changed",
+        ),
+        ("tab_kind", "terminal".into(), "identity changed"),
+        ("dir", outside.clone(), "checkout changed"),
+        ("repo_dir", outside, "checkout changed"),
+    ] {
+        let mut replaced = serde_json::to_value(&original).unwrap();
+        replaced[field] = value.into();
+        let replaced: WorkspaceTabConfig = serde_json::from_value(replaced).unwrap();
+        store
+            .transact_workspaces({
+                let replaced = replaced.clone();
+                move |file| {
+                    file.workspaces[0].tabs[0] = replaced;
+                    Ok(())
+                }
+            })
+            .wait()
+            .unwrap();
+        let error = live.submit(&store).wait().unwrap_err();
+        assert!(error.contains(reason), "{field}: {error}");
+        assert_eq!(
+            store.committed_workspaces().wait().unwrap().workspaces[0].tabs[0],
+            replaced
+        );
+    }
+    store
+        .transact_workspaces({
+            let original = original.clone();
+            move |file| {
+                file.workspaces[0].tabs[0] = original;
+                Ok(())
+            }
+        })
+        .wait()
+        .unwrap();
+    live.submit(&store).wait().unwrap();
+    let confirmed = store.committed_workspaces().wait().unwrap();
+    let confirmed = &confirmed.workspaces[0].tabs[0];
+    assert_eq!(confirmed.chat_session_id.as_deref(), Some("fresh-provider"));
+    assert!(
+        !confirmed
+            .extra
+            .contains_key(super::super::acp::OWNER_WORKSPACE_UID)
+    );
+    let replacement = uuid::Uuid::new_v4().to_string();
+    store
+        .transact_workspaces({
+            let replacement = replacement.clone();
+            move |file| {
+                let mut tab = original;
+                tab.extra.insert(CATALOG_TAB_ID.into(), replacement.into());
+                file.workspaces[0].tabs[0] = tab;
+                Ok(())
+            }
+        })
+        .wait()
+        .unwrap();
+    assert!(
+        live.submit(&store)
+            .wait()
+            .unwrap_err()
+            .contains("identity changed")
+    );
+    use gitterm_core::remote::task_host_link::{AcpChatBinding, CheckoutBinding};
+    let fence = Arc::new(());
+    let adoption = crate::remote_workspaces::adopt_acp_batch(
+        &store,
+        vec![(
+            crate::remote_workspaces::AcpRegistration {
+                recipient: gitterm_core::tasks::AgentDeliveryRecipient {
+                    session_uid: "fresh-uid".into(),
+                    agent_chat_id: "acp-fresh-uid".into(),
+                    workspace: "A".into(),
+                    cwd: root.path().to_path_buf(),
+                    claude_session_id: Some("fresh-provider".into()),
+                },
+                binding: Some(AcpChatBinding {
+                    origin_workspace_uid: "00000000-0000-4000-8000-000000000001".into(),
+                    agent: "codex".into(),
+                    checkout_binding: Some(CheckoutBinding::CatalogTabId(reserved.clone())),
+                }),
+            },
+            Arc::downgrade(&fence),
+        )],
+        false,
+    )
+    .wait()
+    .unwrap();
+    assert!(matches!(
+        adoption.checks.as_slice(),
+        [crate::remote_workspaces::AcpRegistrationCheck::Conflict(_)]
+    ));
+    assert!(adoption.changed_tabs.is_empty());
+
+    let file = store.committed_workspaces().wait().unwrap();
+    assert_eq!(
+        file.workspaces[0].tabs[0].extra[CATALOG_TAB_ID],
+        replacement
+    );
+    assert!(file.workspaces[0].tabs[0].chat_session_id.is_none());
+    assert!(
+        !file.workspaces[0].tabs[0]
+            .extra
+            .contains_key(crate::local_agent::CHAT_ID)
+    );
+
+    store
+        .transact_workspaces(move |file| {
+            let workspace = &mut file.workspaces[0];
+            workspace.tabs[0]
+                .extra
+                .insert(CATALOG_TAB_ID.into(), reserved.into());
+            workspace.bottom_terminals.push(
+                serde_json::from_value(serde_json::json!({
+                    "dir":workspace.dir, "chat_session_id":"fresh-provider",
+                    "agent_config":{"backend":"acp", "agent":"codex", "model":{"malformed":true}}
+                }))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    assert!(
+        live.submit(&store)
+            .wait()
+            .unwrap_err()
+            .contains("bottom terminal")
+    );
+}

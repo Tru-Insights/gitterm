@@ -452,18 +452,20 @@ pub const GEMINI_REPLACED_NOTE: &str = "Gemini was replaced by Antigravity; this
 pub enum AcpAgent {
     Antigravity,
     OpenCode,
+    Codex,
     /// Legacy saved state only; excluded from new-chat choices.
     Gemini,
 }
 
 impl AcpAgent {
-    pub const ALL: [AcpAgent; 2] = [AcpAgent::Antigravity, AcpAgent::OpenCode];
+    pub const ALL: [Self; 3] = [Self::Antigravity, Self::OpenCode, Self::Codex];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity",
             Self::Gemini => "Gemini",
             Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex",
         }
     }
 
@@ -472,6 +474,7 @@ impl AcpAgent {
             Self::Antigravity => "agy",
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode",
+            Self::Codex => "codex-acp",
         }
     }
 
@@ -482,12 +485,16 @@ impl AcpAgent {
         match self {
             Self::Antigravity | Self::Gemini => "default",
             Self::OpenCode => "build",
+            Self::Codex => "read-only",
         }
     }
 
-    /// The read-only planning mode both agents report as `plan`.
+    /// Codex exposes planning separately from its permission modes.
     pub fn plan_mode(self) -> &'static str {
-        "plan"
+        match self {
+            Self::Codex => "read-only",
+            _ => "plan",
+        }
     }
 
     /// The MCP server name this agent sees. Antigravity accepts these names
@@ -497,7 +504,7 @@ impl AcpAgent {
     pub fn mcp_server_name(self, name: &str) -> String {
         match self {
             Self::Antigravity | Self::Gemini => name.replace('_', "-"),
-            Self::OpenCode => name.to_string(),
+            Self::OpenCode | Self::Codex => name.to_string(),
         }
     }
 }
@@ -508,7 +515,7 @@ impl AcpAgent {
 pub enum AgentBackend {
     Pi,
     Claude,
-    /// An Agent Client Protocol agent (Antigravity, OpenCode; TRU-153).
+    /// An Agent Client Protocol agent.
     Acp(AcpAgent),
 }
 

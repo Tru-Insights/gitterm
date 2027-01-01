@@ -93,7 +93,7 @@ async fn finished_terminals_and_workers_close_their_pty_masters() {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "printf worker-done".into()],
             env: [("PATH".into(), "/usr/bin:/bin".into())].into(),
-            cwd: std::env::temp_dir(),
+            cwd: std::env::temp_dir().canonicalize().unwrap(),
         };
         workers
             .spawn(command, format!("worker-{index}"))

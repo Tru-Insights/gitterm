@@ -247,6 +247,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
             }
             let sessions = self.sessions.clone();
             let launch = WorkerLaunch {
+                expected_checkout: command.cwd.clone(),
                 session_id,
                 exit_tx: self.exit_tx.clone(),
                 receipt_dir: self.receipt_dir.clone(),
@@ -554,6 +555,7 @@ pub(crate) fn spawn_worker_child(
             Ok(())
         });
     }
+    launch.check_checkout(cwd)?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn worker {}: {error}", argv[0]))?;
@@ -584,10 +586,30 @@ pub(crate) fn spawn_worker_child(
 }
 
 pub(crate) struct WorkerLaunch {
+    pub expected_checkout: PathBuf,
     pub session_id: String,
     pub exit_tx: mpsc::UnboundedSender<WorkerExit>,
     pub receipt_dir: Option<PathBuf>,
     pub(super) progress: Option<Arc<super::task_host::progress::Inbox>>,
+}
+
+impl WorkerLaunch {
+    pub(crate) fn check_checkout(&self, cwd: &std::path::Path) -> Result<(), String> {
+        let actual = cwd.canonicalize().map_err(|error| {
+            format!(
+                "Could not resolve worker checkout {}: {error}",
+                cwd.display()
+            )
+        })?;
+        if actual != self.expected_checkout {
+            return Err(format!(
+                "Worker checkout {} changed to {}",
+                self.expected_checkout.display(),
+                actual.display(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct WorkerSession {
@@ -966,8 +988,50 @@ mod tests {
                 ("PATH".into(), "/usr/bin:/bin".into()),
             ]
             .into(),
-            cwd: std::env::temp_dir(),
+            cwd: std::env::temp_dir().canonicalize().unwrap(),
         }
+    }
+
+    #[test]
+    fn worker_child_refuses_a_redirect_after_terminal_preparation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let sibling = root.join("sibling");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let pty = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let (exit_tx, _) = mpsc::unbounded_channel();
+        let launch = WorkerLaunch {
+            expected_checkout: checkout.clone(),
+            session_id: "fixture-worker".into(),
+            exit_tx,
+            receipt_dir: None,
+            progress: None,
+        };
+        std::fs::rename(&checkout, root.join("displaced")).unwrap();
+        std::os::unix::fs::symlink(&sibling, &checkout).unwrap();
+        let error = spawn_worker_child(
+            &*pty.master,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo spawned > child-marker".into(),
+            ],
+            &[],
+            &checkout,
+            &launch,
+        )
+        .unwrap_err();
+        assert!(error.contains("Worker checkout") && error.contains("changed"));
+        assert!(!sibling.join("child-marker").exists());
     }
 
     async fn screen_contains(workers: &AgentWorkerTerminals, id: &str, needle: &str) -> String {
@@ -1009,7 +1073,7 @@ mod tests {
         "#,
         );
         std::fs::write(temp.path().join("cwd-marker"), "fixture").unwrap();
-        cmd.cwd = temp.path().into();
+        cmd.cwd = temp.path().canonicalize().unwrap();
         cmd.env.insert(
             "WORKER_MARKER".into(),
             "literal $value; no expansion".into(),

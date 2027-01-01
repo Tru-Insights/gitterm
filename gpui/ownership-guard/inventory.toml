@@ -117,6 +117,7 @@ site = [
     { file = "crates/shell/src/stage4_live.rs", function = "waiting", pattern = "cx.background_executor().timer(delay)", owner = "T7", reason = "Bound or coalesce Stage 4 transport requests and retry disconnected streams." },
     { file = "crates/shell/src/stage4_live.rs", function = "watch_presentation", pattern = "tokio::time::sleep(backoff)", owner = "T7", reason = "Bound or coalesce Stage 4 transport requests and retry disconnected streams." },
     { file = "crates/shell/src/stage4_live.rs", function = "watch_settings", pattern = "tokio::time::sleep(backoff)", owner = "T7", reason = "Bound or coalesce Stage 4 transport requests and retry disconnected streams." },
+    { file = "crates/shell/src/task_host_agent.rs", function = "flush_acp_registrations", pattern = "while in cx.spawn", owner = "T7", reason = "Recheck waiting Codex chat registrations when the agent publishes folder identities." },
     { file = "crates/shell/src/task_host.rs", function = "start_with", pattern = "tokio::runtime::Builder::new_multi_thread()", owner = "T8", reason = "Run transport and close waits on the background task runtime." },
     { file = "crates/shell/src/task_host.rs", function = "start_with", pattern = "while in cx.spawn", owner = "T7", reason = "Consume agent task-host command envelopes until disconnect." },
     { file = "crates/shell/src/task_host.rs", function = "stop", pattern = "std::thread::Builder::new()", owner = "T8", reason = "Run transport and close waits on the background task runtime." },

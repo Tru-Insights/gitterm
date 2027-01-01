@@ -105,22 +105,37 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
             .flat_map(|update| update.row["tabs"].as_array().into_iter().flatten())
             .filter_map(|tab| tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str())
             .collect();
-        let previous_tabs: HashMap<_, _> = rows
-            .iter()
-            .flat_map(|row| {
-                row["tabs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(move |tab| {
-                        let id = tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str()?;
-                        let uid = row["workspace_uid"].as_str()?;
-                        Some((id, uid))
-                    })
-            })
-            .filter(|(id, _)| requested_tabs.contains(id))
-            .map(|(id, uid)| (id.to_owned(), uid.to_owned()))
-            .collect();
+        let mut previous_tabs = HashMap::new();
+        for row in rows.iter() {
+            for tab in row["tabs"].as_array().into_iter().flatten() {
+                let key = gitterm_core::remote::catalog::CATALOG_TAB_ID;
+                let Some(id) = tab[key].as_str().filter(|id| requested_tabs.contains(id)) else {
+                    continue;
+                };
+                let uid = row["workspace_uid"].as_str().ok_or(CatalogError::Target)?;
+                previous_tabs
+                    .entry(id.to_owned())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert_with(|| Some((uid.to_owned(), tab.clone())));
+            }
+        }
+        // Validate against the original rows before applying any of the edit.
+        for update in &edit.workspaces {
+            for tab in update.row["tabs"].as_array().into_iter().flatten() {
+                let Some(id) = tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str() else {
+                    continue;
+                };
+                match previous_tabs.get(id) {
+                    Some(Some((from, original))) if from != &update.workspace_uid => {
+                        let target = serde_json::from_value(update.row.clone())
+                            .map_err(|_| CatalogError::Target)?;
+                        super::tabs::validate_moved_tab(rows, original, tab, &target)?;
+                    }
+                    Some(None) => return Err(CatalogError::Target),
+                    _ => {}
+                }
+            }
+        }
         let mut moved = HashSet::new();
         let opened_folder = edit
             .opened_folder
@@ -183,12 +198,10 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
                     tab[gitterm_core::remote::catalog::CATALOG_TAB_ID]
                         .as_str()
                         .and_then(|id| previous_tabs.get(id))
-                        .is_some_and(|from| from != uid)
+                        .is_some_and(|entry| entry.as_ref().is_some_and(|(from, _)| from != uid))
                 })
                 .collect();
             if !moved_here.is_empty() {
-                let target: WorkspaceConfig<String> =
-                    serde_json::from_value(row.clone()).map_err(|_| CatalogError::Target)?;
                 for tab in moved_here {
                     let id = tab[gitterm_core::remote::catalog::CATALOG_TAB_ID]
                         .as_str()
@@ -196,13 +209,6 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
                     if !moved.insert(id.to_owned()) {
                         return Err(CatalogError::Target);
                     }
-                    let cwd = tab["dir"].as_str().ok_or(CatalogError::Target)?;
-                    gitterm_core::remote::phone::agent_host::workspace_cwd(
-                        cwd,
-                        &target.dir,
-                        &target.repos,
-                    )
-                    .map_err(|error| CatalogError::Invalid(error.message().into()))?;
                 }
             }
             match position {

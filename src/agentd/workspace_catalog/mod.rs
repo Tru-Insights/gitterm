@@ -82,6 +82,14 @@ impl Snapshot {
     }
 
     pub(super) fn task_tab_sessions(&self, workspace: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.progress_tab_sessions(workspace)
+            .filter_map(|(tab, task)| Some((tab, task?)))
+    }
+
+    pub(super) fn progress_tab_sessions(
+        &self,
+        workspace: &str,
+    ) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.workspace_row(workspace)
             .filter(|row| projection::visible(row))
             .and_then(|row| row["tabs"].as_array())
@@ -90,7 +98,7 @@ impl Snapshot {
             .filter_map(|tab| {
                 Some((
                     tab["session_uid"].as_str()?,
-                    tab["task_session_id"].as_str()?,
+                    tab["task_session_id"].as_str(),
                 ))
             })
     }

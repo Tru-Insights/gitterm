@@ -1,6 +1,6 @@
 //! GPUI-free execution of task effects. Process and delivery owners drive the returned effects.
 use super::delegate::PendingWorker;
-use super::{DeliverySink, Executor, WorkerTerminals};
+use super::{CallerFacts, DeliverySink, Executor, WorkerTerminals};
 use crate::preview::service::{preview_notice, Access, AuthorizedTargets, Class};
 use crate::task_host::{task_control_value, HostEffect};
 use crate::{task_commands::*, task_mcp::*, task_worktree::*, tasks::*};
@@ -20,6 +20,7 @@ pub enum ExecutorEffect {
         launch: SessionLaunch,
         preset_index: usize,
         delegation_id: String,
+        caller_guard: Option<Box<crate::delegation_state::Caller>>,
         response: Value,
     },
     WorkerHandoff {
@@ -47,10 +48,47 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(|error| format!("task check stopped: {error}"))?
 }
 
+/// Check the live workspace grant after filesystem work and before the next
+/// side effect. The saved UID must be present for a guarded ACP operation.
+pub(super) fn recheck_acp_task_grant(
+    callers: &dyn CallerFacts,
+    expected: &crate::delegation_state::Caller,
+    workspace_uid: Option<&str>,
+    repository: &Path,
+    add_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let uid = &expected.tab.session_uid;
+    let granted = callers.task_workspace_uid(Some(uid), &expected.tab.workspace, repository)?;
+    if workspace_uid.is_none_or(str::is_empty) || granted.as_deref() != workspace_uid {
+        return Err("The ACP task workspace grant changed".into());
+    }
+    check_worker_add_dirs(expected, add_dirs)?;
+    if callers.task_caller_guard(Some(uid))?.as_ref() != Some(expected) {
+        return Err("The calling GitTerm tab changed during worktree authorization".into());
+    }
+    Ok(())
+}
+
+fn check_worker_add_dirs(
+    expected: &crate::delegation_state::Caller,
+    add_dirs: &[PathBuf],
+) -> Result<(), String> {
+    for path in add_dirs {
+        if crate::delegations::resolve_add_dir(path, &expected.tab)? != *path {
+            return Err(format!(
+                "Worker additional directory changed: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct PendingCreate {
     pub(super) reply: Option<TaskControlReply>,
     pub(super) manual: bool,
     pub(super) caller: Option<String>,
+    caller_guard: Option<crate::delegation_state::Caller>,
     pub(super) label: &'static str,
     pub(super) request: PrepareTaskWorktreeRequest,
     pub(super) task_id: String,
@@ -612,10 +650,12 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             assembled.request.worktree_root.clone(),
         ];
         let authorized = self.authorize_write(label, &targets)?;
+        let caller_guard = self.callers.task_caller_guard(caller.as_deref())?;
         Ok(PendingCreate {
             reply,
             manual,
             caller,
+            caller_guard,
             label,
             task_id: assembled.task_id,
             workspace_name: assembled.workspace_name,
@@ -653,10 +693,37 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     /// repository and worktree, save the preparing record, then prepare.
     pub(super) async fn resolve_create(&mut self, mut pending: PendingCreate) {
         let request = pending.request.clone();
+        let callers = self.callers.clone();
+        let caller = pending.caller.clone();
+        let name = pending.workspace_name.clone();
+        let expected = pending.caller_guard.clone();
+        let extra_dirs = pending
+            .worker
+            .as_ref()
+            .map(|worker| worker.options.add_dirs.clone())
+            .unwrap_or_default();
         let resolved = blocking(move || {
-            resolve_task_preparation_blocking(&request).map_err(|error| error.to_string())
+            let resolved =
+                resolve_task_preparation_blocking(&request).map_err(|error| error.to_string())?;
+            let workspace_uid = callers.task_workspace_uid(
+                caller.as_deref(),
+                &name,
+                &resolved.repository.top_level,
+            )?;
+            if let Some(expected) = &expected {
+                if workspace_uid.as_deref().is_none_or(str::is_empty) {
+                    return Err("Missing ACP task workspace grant".into());
+                }
+                check_worker_add_dirs(expected, &extra_dirs)?;
+            }
+            Ok((resolved, workspace_uid))
         })
         .await;
+        let repository = resolved
+            .as_ref()
+            .ok()
+            .map(|(resolved, _)| resolved.repository.clone());
+        let workspace_uid = resolved.as_ref().ok().and_then(|(_, uid)| uid.clone());
         if let Err(error) = self.save_preparing(&mut pending, resolved) {
             if let Some(worker) = &pending.worker {
                 self.cancel_worker_preparation(worker.authority());
@@ -665,8 +732,34 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return;
         }
         let request = pending.request.clone();
+        let callers = self.callers.clone();
+        let guard = pending.caller_guard.clone();
+        let add_dirs = pending
+            .worker
+            .as_ref()
+            .map(|worker| worker.options.add_dirs.clone())
+            .unwrap_or_default();
+        let services = self.host.services().clone();
+        let authorized = pending.authorized.clone();
         let prepared = blocking(move || {
-            prepare_task_worktree_blocking(&request).map_err(|error| error.to_string())
+            let repository = repository.as_ref().ok_or("missing saved task repository")?;
+            let recheck = || {
+                services
+                    .recheck(&authorized)
+                    .map_err(|denied| denied.notice().to_string())?;
+                if let Some(expected) = &guard {
+                    recheck_acp_task_grant(
+                        callers.as_ref(),
+                        expected,
+                        workspace_uid.as_deref(),
+                        &repository.top_level,
+                        &add_dirs,
+                    )?;
+                }
+                Ok::<(), String>(())
+            };
+            prepare_task_worktree_for_repository_blocking(&request, repository, recheck)
+                .map_err(|error| error.to_string())
         })
         .await;
         self.create_prepared(pending, prepared);
@@ -675,7 +768,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     fn save_preparing(
         &mut self,
         pending: &mut PendingCreate,
-        resolved: Result<ResolvedTaskPreparation, String>,
+        resolved: Result<(ResolvedTaskPreparation, Option<String>), String>,
     ) -> Result<(), String> {
         use crate::tasks::{
             ExecutorTarget, IssueProvider, IssueReference, NewTaskRecord, TaskCreator,
@@ -692,7 +785,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             pending.worker = Some(worker);
             checked?;
         }
-        let resolved = resolved?;
+        let (resolved, workspace_uid) = resolved?;
+        if pending.caller_guard.is_some() && workspace_uid.as_deref().is_none_or(str::is_empty) {
+            return Err("Missing ACP task workspace grant".into());
+        }
+        if self.callers.task_caller_guard(pending.caller.as_deref())? != pending.caller_guard {
+            return Err("The calling GitTerm tab changed before task creation".into());
+        }
         pending.targets.push(resolved.repository.top_level.clone());
         pending.targets.push(resolved.proposal.path.clone());
         pending.authorized = self.authorize_write(pending.label, &pending.targets)?;
@@ -703,7 +802,10 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 title: pending.title.clone(),
                 objective: pending.objective.clone(),
                 workspace: WorkspaceIdentity {
-                    name: pending.workspace_name.clone(),
+                    name: pending.caller_guard.as_ref().map_or_else(
+                        || pending.workspace_name.clone(),
+                        |caller| caller.tab.workspace.clone(),
+                    ),
                     location: WorkspaceLocationIdentity::Local {
                         directory: resolved.repository.top_level.clone(),
                     },
@@ -722,11 +824,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             },
             timestamp.clone(),
         );
-        record.workspace_uid = self.callers.task_workspace_uid(
-            pending.caller.as_deref(),
-            &record.workspace.name,
-            &resolved.repository.top_level,
-        );
+        record.workspace_uid = workspace_uid;
         record.created_by = Some(TaskCreator {
             kind: if pending.manual {
                 TaskCreatorKind::Manual
@@ -771,19 +869,33 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         mut pending: PendingCreate,
         prepared: Result<PreparedTaskWorktree, String>,
     ) {
-        let prepared = match self.host.services().recheck(&pending.authorized) {
+        let authority = self
+            .host
+            .services()
+            .recheck(&pending.authorized)
+            .map_err(|denied| denied.notice().to_string())
+            .and_then(|()| {
+                if self.callers.task_caller_guard(pending.caller.as_deref())?
+                    != pending.caller_guard
+                {
+                    return Err(
+                        "The calling GitTerm tab changed before saving the prepared task".into(),
+                    );
+                }
+                Ok(())
+            });
+        let prepared = match authority {
             Ok(()) => {
                 if let Some(worker) = pending.worker.take() {
                     return self.worker_prepared(pending, worker, prepared);
                 }
                 prepared
             }
-            Err(denied) => {
-                // A refused worker fails its task as a create does.
+            Err(error) => {
                 if let Some(worker) = pending.worker.take() {
                     self.cancel_worker_preparation(worker.authority());
                 }
-                Err(denied.notice().to_string())
+                Err(error)
             }
         };
         let cleanup_path = pending.worktree.clone();
@@ -963,23 +1075,30 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         caller: Option<&str>,
     ) -> Result<(String, Vec<crate::chat_facts::ChildLink>), String> {
         let uid = caller.ok_or_else(|| missing_plan_caller_error(tool))?;
-        let caller = self.callers.caller(uid)?;
+        let callers = self.callers.open_chat_callers();
+        let caller = callers
+            .iter()
+            .find(|caller| caller.tab.session_uid == uid)
+            .cloned()
+            .map_or_else(|| self.callers.caller(uid), Ok)?;
         let conversation = caller.tab.chat_session_id.ok_or_else(|| {
             format!(
                 "{tool}: this tab has no conversation id yet; call it again after your first reply"
             )
         })?;
-        let mut uids = self
-            .saved_workspaces()?
-            .into_iter()
-            .flat_map(|w| w.tabs)
-            .filter_map(|tab| Some((tab.session_uid?, tab.chat_session_id?)))
+        let file = self
+            .callers
+            .workspace_document()
+            .ok_or("workspace catalog unavailable")??;
+        let mut uids = file
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .filter_map(|tab| Some((tab.session_uid.clone()?, tab.chat_session_id.clone()?)))
             .collect::<std::collections::HashMap<_, _>>();
-        for session in self.callers.chat_sessions() {
-            if let Ok(caller) = self.callers.caller(&session.target.session_uid) {
-                if let Some(chat) = caller.tab.chat_session_id {
-                    uids.insert(caller.tab.session_uid, chat);
-                }
+        for caller in callers {
+            if let Some(chat) = caller.tab.chat_session_id {
+                uids.insert(caller.tab.session_uid, chat);
             }
         }
         let links = self
