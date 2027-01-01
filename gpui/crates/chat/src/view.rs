@@ -1868,7 +1868,6 @@ impl ChatView {
                 cx.notify();
             }
         });
-        let question = self.model.rows[index].kind == RowKind::Question;
         div()
             .id("pending-request-panel")
             .debug_selector(|| "pending-request-panel".into())
@@ -1886,9 +1885,6 @@ impl ChatView {
             .rounded(px(8.))
             .when(position > 0, |panel| {
                 panel.child("Earlier worker requests · read-only")
-            })
-            .when(pending.len() > 1 && !question, |panel| {
-                panel.child(format!("{} of {}", position + 1, pending.len()))
             })
             .child(
                 div()

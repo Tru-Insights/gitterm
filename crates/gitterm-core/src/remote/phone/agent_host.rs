@@ -968,14 +968,14 @@ pub(super) mod tests {
             auto_mode: &|| false,
         };
         let defaults = crate::settings::ChatDefaults::default().new_chat_selection();
-        assert_eq!(
-            start
-                .resolve(&phone, &workspace, false)
-                .unwrap()
-                .model
-                .as_deref(),
-            Some(defaults.model.as_str())
-        );
+        let denied = start.resolve(&phone, &workspace, false).unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert!(denied
+            .message()
+            .contains("Auto mode is disabled on the host Mac"));
+        let resolved = start.resolve(&phone, &workspace, true).unwrap();
+        assert_eq!(resolved.model.as_deref(), Some(defaults.model.as_str()));
+        assert_eq!(resolved.permission_mode, "auto");
         let mut settings = crate::settings::DesktopSettings::default();
         settings.chat.default_model = "haiku".into();
         crate::host_view::publish(
@@ -988,7 +988,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             start
-                .resolve(&phone, &workspace, false)
+                .resolve(&phone, &workspace, true)
                 .unwrap()
                 .model
                 .as_deref(),
