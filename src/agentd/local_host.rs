@@ -334,6 +334,17 @@ impl LocalHost {
         workspace_root: Option<PathBuf>,
         repair_tools: bool,
     ) -> Result<Arc<Self>, String> {
+        if let Some(config) = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+            .filter(|_| repair_tools)
+        {
+            chats.install_fresh_start_storage(
+                root.to_owned(),
+                config.join("projects"),
+                atomic_write,
+            );
+        }
         let path = root.join("chats.json");
         let acp_path = root.join("acp-chats.json");
         let records = read_records(&path)?;
@@ -1309,17 +1320,24 @@ impl LocalHost {
                     super::server::canonical_dir(&record.start.cwd, "registered cwd")?
                         == Path::new(&start.cwd)
                 };
-                if !record.start.persist
-                    || !same_workspace
-                    || !same_checkout
-                    || start
-                        .resume
-                        .as_ref()
-                        .is_some_and(|resume| record.start.resume.as_ref() != Some(resume))
+                let mismatch =
+                    || Status::already_exists("session_uid already belongs to another Claude chat");
+                if !record.start.persist || !same_workspace || !same_checkout {
+                    return Err(mismatch());
+                }
+                if let Some(requested) = start
+                    .resume
+                    .as_deref()
+                    .filter(|resume| record.start.resume.as_deref() != Some(*resume))
                 {
-                    return Err(Status::already_exists(
-                        "session_uid already belongs to another Claude chat",
-                    ));
+                    let current = record.start.resume.as_deref().ok_or_else(mismatch)?;
+                    if !local
+                        || !chats
+                            .fresh_start_replaces(current, requested)
+                            .map_err(Status::data_loss)?
+                    {
+                        return Err(mismatch());
+                    }
                 }
                 let id = record.chat_id.clone();
                 if !record.is_durable() {

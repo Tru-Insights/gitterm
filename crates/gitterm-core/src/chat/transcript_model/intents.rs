@@ -9,6 +9,11 @@ pub enum ChatIntent {
         images: Vec<gitterm_core::chat::types::ImageAttachment>,
     },
     Stop,
+    FreshStart,
+    ResolveFreshStartPrompt {
+        id: String,
+        resend: bool,
+    },
     Withdraw {
         message_id: String,
     },

@@ -181,6 +181,7 @@ pub struct ChatView {
     launch_settings: std::rc::Rc<std::cell::RefCell<crate::composer::LaunchSettings>>,
     composer: Entity<TextareaState>,
     composer_state: crate::composer::ComposerState,
+    fresh_start: Option<gitterm_core::chat::types::FreshStartView>,
     pub(crate) review: review_ui::ReviewComposer,
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
@@ -371,6 +372,7 @@ impl ChatView {
             launch_settings: Default::default(),
             composer,
             composer_state,
+            fresh_start: None,
             review: review_ui::ReviewComposer::new(window, cx),
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
@@ -664,6 +666,114 @@ impl ChatView {
         });
         Self::notify_transcript(cx);
     }
+    pub fn set_fresh_start(
+        &mut self,
+        status: gitterm_core::chat::types::FreshStartView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fresh_start.as_ref() != Some(&status) {
+            self.fresh_start = Some(status);
+            cx.notify();
+        }
+    }
+
+    fn fresh_start_action(&mut self, intent: ChatIntent, cx: &mut Context<Self>) {
+        if let Some(callback) = self.callback.clone() {
+            self.control_receipt = Some(callback(intent, cx));
+            cx.notify();
+        }
+    }
+
+    fn fresh_start_footer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let status = self.fresh_start.as_ref()?;
+        let palette = self.appearance.palette();
+        let reason = status
+            .disabled_reason
+            .clone()
+            .or_else(|| self.read_only_reason.clone());
+        let button = Button::new("fresh-start")
+            .ghost()
+            .h_auto()
+            .px_1()
+            .debug_selector(|| "fresh-start".into())
+            .label("Fresh start")
+            .disabled(reason.is_some())
+            .on_click(
+                cx.listener(|view, _, _, cx| view.fresh_start_action(ChatIntent::FreshStart, cx)),
+            );
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .text_size(px(self.appearance.size(12.)))
+                .text_color(rgb(palette.muted))
+                .children(status.available.then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(format!("Chat size: {}", status.size()))
+                        .child(if let Some(reason) = reason.as_ref() {
+                            button.tooltip(reason.clone())
+                        } else {
+                            button
+                        })
+                        .children(reason.map(|reason| div().child(reason)))
+                }))
+                .children(status.notice.clone().map(|notice| div().child(notice)))
+                .children(
+                    status
+                        .unconfirmed
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (id, text))| {
+                            let retry = id.clone();
+                            let discard = id.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child("Message delivery not confirmed")
+                                .child(text.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .child(
+                                            Button::new(("fresh-resend", index))
+                                                .ghost()
+                                                .label("Send again")
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.fresh_start_action(
+                                                        ChatIntent::ResolveFreshStartPrompt {
+                                                            id: retry.clone(),
+                                                            resend: true,
+                                                        },
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("fresh-discard", index))
+                                                .ghost()
+                                                .label("Discard")
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.fresh_start_action(
+                                                        ChatIntent::ResolveFreshStartPrompt {
+                                                            id: discard.clone(),
+                                                            resend: false,
+                                                        },
+                                                        cx,
+                                                    )
+                                                })),
+                                        ),
+                                )
+                        }),
+                ),
+        )
+    }
+
     pub fn set_status_error(&mut self, error: String, cx: &mut Context<Self>) {
         if self.read_only_reason.as_deref() == Some(error.as_str()) {
             return;
@@ -2562,7 +2672,8 @@ impl Render for ChatView {
                         self.appearance,
                         window,
                         cx,
-                    )),
+                    ))
+                    .children(self.fresh_start_footer(cx)),
             );
         div()
             .size_full()
@@ -2900,6 +3011,39 @@ impl Render for RowView {
                 .when_some(self.column_width, |row, width| row.max_w(px(width)))
                 .mx_auto()
                 .children(visual)
+                .into_any_element();
+        }
+        if self.row.kind == RowKind::FreshStart {
+            let palette = self.appearance.palette();
+            let action = self.action.clone();
+            let path = self.row.body.clone();
+            return div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .debug_selector(|| "fresh-start-divider".into())
+                .text_color(rgb(palette.muted))
+                .text_size(px(self.appearance.size(12.)))
+                .child(div().flex_1().h(px(1.)).bg(rgb(palette.border)))
+                .child(self.row.title.clone())
+                .child(
+                    Button::new(("view-chat-notes", self.row.id))
+                        .ghost()
+                        .h_auto()
+                        .label("View notes")
+                        .on_click(move |_, _, cx| {
+                            action(
+                                crate::interactions::TranscriptAction::OpenFile {
+                                    path: path.clone().into(),
+                                    review: false,
+                                    line: None,
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .child(div().flex_1().h(px(1.)).bg(rgb(palette.border)))
                 .into_any_element();
         }
         self.highlight(cx);
@@ -3497,6 +3641,7 @@ fn running_after(entry: &Entry, previous: bool) -> bool {
             HarnessEvent::TurnCompleted { .. }
             | HarnessEvent::ProcessExited { .. }
             | HarnessEvent::ConversationReset { .. }
+            | HarnessEvent::FreshStartDivider { .. }
             | HarnessEvent::RemoteDisconnected { .. },
         ) => false,
         Entry::Harness(HarnessEvent::HistoryReplayed { entries }) => {

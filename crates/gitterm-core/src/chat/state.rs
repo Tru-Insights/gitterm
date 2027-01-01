@@ -520,6 +520,7 @@ impl State {
                 owner.pop();
             }
             HarnessEvent::ConversationReset { .. }
+            | HarnessEvent::FreshStartDivider { .. }
             | HarnessEvent::TurnCompleted { .. }
             | HarnessEvent::ProcessExited { .. } => {
                 self.request_instances
@@ -1203,6 +1204,10 @@ impl State {
                 HarnessEvent::EffortChanged { effort, applied } => {
                     effects.settings_changed =
                         self.acknowledge(SettingChange::Effort(effort.clone()), applied.clone());
+                }
+                HarnessEvent::FreshStartDivider { session_id, .. } => {
+                    self.reduce(Intent::BindSession(Some(session_id.clone())));
+                    effects.session_id = Some(session_id.clone());
                 }
                 HarnessEvent::TurnStarted { session_id, .. } => {
                     self.state = AgentSessionState::Streaming;

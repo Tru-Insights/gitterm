@@ -1849,7 +1849,14 @@ fn is_set_mode(update: &Value) -> bool {
 }
 
 pub(super) fn filtered_event(event: &crate::chat::types::HarnessEvent) -> Option<Arc<str>> {
-    let filtered = without_mode_suggestions(event)?;
+    use crate::chat::types::HarnessEvent;
+    // `None` sends the original. A phone does not know the divider.
+    let filtered = match event {
+        HarnessEvent::FreshStartDivider { .. } => HarnessEvent::ConversationReset {
+            trigger: Some("clear".into()),
+        },
+        event => without_mode_suggestions(event)?,
+    };
     Some(
         serde_json::to_string(&filtered)
             .expect("permission event serializes")
@@ -4125,6 +4132,7 @@ mod tests {
                 json: r#"{"type":"text_delta","data":"hi"}"#.into(),
                 exited: false,
                 phone_json: None,
+                fresh_divider: false,
                 settings: None,
                 plan_exit: false,
                 checkout: None,

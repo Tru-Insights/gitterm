@@ -26,6 +26,7 @@ pub enum RowKind {
     Error,
     /// Iced's muted `.note`.
     Status,
+    FreshStart,
     /// Iced's yellow `.note.warn`.
     Warning,
     /// A pi block (Iced's `legacyEvent`): its label is the row title.
@@ -1047,6 +1048,7 @@ impl ChatModel {
             HarnessEvent::TurnCompleted { .. }
                 | HarnessEvent::ProcessExited { .. }
                 | HarnessEvent::ConversationReset { .. }
+                | HarnessEvent::FreshStartDivider { .. }
         ) {
             self.end_requests(ends_turn(event), changed);
         }
@@ -1476,7 +1478,7 @@ impl ChatModel {
                     self.entry(&entry, at, scope, changed);
                 }
             }
-            HarnessEvent::ConversationReset { trigger } => {
+            HarnessEvent::ConversationReset { .. } | HarnessEvent::FreshStartDivider { .. } => {
                 // Keep prior rows as history; new item/request IDs cannot target the old turn.
                 self.streams.clear();
                 self.items.clear();
@@ -1500,13 +1502,25 @@ impl ChatModel {
                 self.sub_tools.clear();
                 self.turn_start.clear();
                 self.turn_row_start.clear();
-                // `trigger` says why; Iced's note is the same for every reset.
-                let _ = trigger;
-                changed.push(self.note(
-                    RowKind::Status,
-                    scope,
-                    "Conversation cleared · Claude starts fresh; the messages above stay in the previous session".into(),
-                ));
+                let row = if let HarnessEvent::FreshStartDivider { at, notes, .. } = event {
+                    let row = self.note(RowKind::FreshStart, scope, notes.clone());
+                    let time = chrono::DateTime::from_timestamp(*at, 0)
+                        .map(|time| {
+                            time.with_timezone(&chrono::Local)
+                                .format("%H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "unknown time".into());
+                    self.rows[row].title = format!("Fresh start at {time}");
+                    row
+                } else {
+                    self.note(
+                        RowKind::Status,
+                        scope,
+                        "Conversation cleared · Claude starts fresh; the messages above stay in the previous session".into(),
+                    )
+                };
+                changed.push(row);
             }
             HarnessEvent::Error(error) => {
                 self.streams.remove(scope);
@@ -1658,7 +1672,11 @@ impl ChatModel {
             | HarnessEvent::CheckoutContext(_)
             | HarnessEvent::ExternalRuns(_) => {}
             // The unchanged Error that follows carries the visible text.
-            HarnessEvent::SettingRejected { .. } | HarnessEvent::ReadOnly { .. } => {}
+            HarnessEvent::SettingRejected { .. }
+            | HarnessEvent::ReadOnly { .. }
+            | HarnessEvent::FreshStartState(_)
+            | HarnessEvent::ClaudeBackgroundBusy(_)
+            | HarnessEvent::FreshStartContextWritten { .. } => {}
         }
     }
     /// A turn ended, its process exited or the conversation reset: the

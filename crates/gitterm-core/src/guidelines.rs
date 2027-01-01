@@ -460,7 +460,7 @@ fn documents_note_with(
     note
 }
 
-const CHECKPOINT_LINE: &str = "- Workspace checkpoint: `";
+pub(crate) const CHECKPOINT_LINE: &str = "- Workspace checkpoint: `";
 const CHAT_NOTES_LINE: &str = "- This chat's notes: `";
 const PREVIOUS_CHAT_NOTES_LINE: &str = "- Previous notes for this chat: `";
 

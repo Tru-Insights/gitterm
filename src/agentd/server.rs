@@ -2906,10 +2906,17 @@ impl GitTermAgent for GitTermAgentService {
         self.check_update_admission()?;
         let local = self.is_local(&request);
         let workspace_client = has_workspace_capability(request.metadata());
-        let external_runs = request
-            .metadata()
-            .get(gitterm_core::remote::metadata::CHAT_EXTERNAL_RUNS_HEADER)
-            .is_some_and(|value| value == "1");
+        let features = ChatStreamFeatures {
+            external_runs: request
+                .metadata()
+                .get(gitterm_core::remote::metadata::CHAT_EXTERNAL_RUNS_HEADER)
+                .is_some_and(|value| value == "1"),
+            fresh_start: local
+                && request
+                    .metadata()
+                    .get(gitterm_core::remote::metadata::CHAT_FRESH_START_HEADER)
+                    .is_some_and(|value| value == "1"),
+        };
         let mut input = request.into_inner();
         let first = input.message().await?;
         let _launch = self.admit_launch()?;
@@ -3061,11 +3068,7 @@ impl GitTermAgent for GitTermAgentService {
             .and_then(|(host, _)| host.durable_start(&attachment.opened.chat_id))
             .map(|start| (self.clone(), start, local));
         Ok(Response::new(chat_stream(
-            input,
-            attachment,
-            sequenced,
-            registered,
-            external_runs,
+            input, attachment, sequenced, registered, features,
         )))
     }
 
@@ -3122,7 +3125,13 @@ impl GitTermAgent for GitTermAgentService {
         .await
         .map_err(|error| Status::internal(format!("open ACP chat: {error}")))??;
         Ok(Response::new(match opened {
-            OpenAcp::Live(attachment) => chat_stream(input, *attachment, true, None, false),
+            OpenAcp::Live(attachment) => chat_stream(
+                input,
+                *attachment,
+                true,
+                None,
+                ChatStreamFeatures::default(),
+            ),
             OpenAcp::History { launch, reason } => acp_history_stream(*launch, reason),
         }))
     }
@@ -3283,6 +3292,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ClaudeChatHistoryRequest>,
     ) -> Result<Response<ClaudeChatHistoryResponse>, Status> {
+        let local_chats = self.is_local(&request).then(|| self.claude_chats.clone());
         let claude_config = self
             .is_local(&request)
             .then(|| std::env::var_os("CLAUDE_CONFIG_DIR"))
@@ -3314,11 +3324,21 @@ impl GitTermAgent for GitTermAgentService {
                             "Claude provider directory must be absolute",
                         ));
                     }
-                    return claude_history_json(&session_id, &root.join("projects"), None);
+                    return claude_history_with_fresh_starts(
+                        &session_id,
+                        &root.join("projects"),
+                        None,
+                        local_chats.as_deref(),
+                    );
                 }
                 None => home.join(".claude/projects"),
             };
-            claude_history_json(&session_id, &projects, indexed)
+            claude_history_with_fresh_starts(
+                &session_id,
+                &projects,
+                indexed,
+                local_chats.as_deref(),
+            )
         })
         .await
         .map_err(|err| Status::internal(format!("chat history task failed: {err}")))??;
@@ -3329,11 +3349,18 @@ impl GitTermAgent for GitTermAgentService {
 /// A Claude session's timeline as JSON, read from its transcript on this
 /// machine. Blocking.
 #[allow(clippy::result_large_err)]
-fn claude_history_json(
+fn claude_history_with_fresh_starts(
     session_id: &str,
     projects: &Path,
     indexed: Option<PathBuf>,
+    chats: Option<&ClaudeChatRegistry>,
 ) -> Result<String, Status> {
+    let mut older = match chats {
+        Some(chats) => chats
+            .fresh_start_history(session_id)
+            .map_err(Status::data_loss)?,
+        None => Vec::new(),
+    };
     let path = indexed
         .filter(|path| path.is_file())
         .or_else(|| crate::chats::claude_session_path_under(projects, session_id))
@@ -3346,7 +3373,8 @@ fn claude_history_json(
             path.display()
         ))
     })?;
-    serde_json::to_string(&entries).map_err(|err| {
+    older.extend(entries);
+    serde_json::to_string(&older).map_err(|err| {
         Status::internal(format!(
             "could not encode the timeline of {session_id}: {err}"
         ))
@@ -3518,9 +3546,13 @@ fn proto_session_checkout(
 }
 
 /// A relayed event as this stream sends it.
-fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMessage {
+fn chat_event_message(
+    event: &SeqEvent,
+    redelivered: bool,
+    fresh_start: bool,
+) -> ClaudeChatServerMessage {
     ClaudeChatServerMessage {
-        event_json: event.json.to_string(),
+        event_json: event.desktop_json(fresh_start).to_string(),
         seq: event.seq,
         opened: None,
         redelivered,
@@ -3551,13 +3583,14 @@ async fn send_live(
     tx: &ChatTx,
     events: impl IntoIterator<Item = SeqEvent>,
     position: &mut u64,
+    fresh_start: bool,
 ) -> Result<bool, ()> {
     for event in events {
         if event.seq <= *position {
             continue;
         }
         *position = event.seq;
-        tx.send(Ok(chat_event_message(&event, false)))
+        tx.send(Ok(chat_event_message(&event, false, fresh_start)))
             .await
             .map_err(|_| ())?;
         if event.exited {
@@ -3565,6 +3598,12 @@ async fn send_live(
         }
     }
     Ok(false)
+}
+
+#[derive(Default)]
+struct ChatStreamFeatures {
+    external_runs: bool,
+    fresh_start: bool,
 }
 
 /// Relay one stream's attachment to a chat: `opened` (for an `attach`
@@ -3576,7 +3615,7 @@ fn chat_stream(
     attachment: ChatAttachment,
     sequenced: bool,
     registered: Option<(GitTermAgentService, RemoteClaudeChatStart, bool)>,
-    external_runs: bool,
+    features: ChatStreamFeatures,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
     // Read commands independently so a canceled RPC read cannot lose a message.
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3595,12 +3634,7 @@ fn chat_stream(
     });
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(relay_claude_chat(
-        attachment,
-        sequenced,
-        registered,
-        external_runs,
-        input_rx,
-        tx,
+        attachment, sequenced, registered, features, input_rx, tx,
     ));
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
@@ -3609,7 +3643,7 @@ async fn relay_claude_chat(
     mut attachment: ChatAttachment,
     sequenced: bool,
     registered: Option<(GitTermAgentService, RemoteClaudeChatStart, bool)>,
-    external_runs: bool,
+    features: ChatStreamFeatures,
     mut input: tokio::sync::mpsc::UnboundedReceiver<ClaudeChatInput>,
     tx: ChatTx,
 ) {
@@ -3656,7 +3690,11 @@ async fn relay_claude_chat(
         }
     }
     for event in std::mem::take(&mut attachment.redelivered) {
-        if tx.send(Ok(chat_event_message(&event, true))).await.is_err() {
+        if tx
+            .send(Ok(chat_event_message(&event, true, features.fresh_start)))
+            .await
+            .is_err()
+        {
             return gone("client went away during redelivery");
         }
     }
@@ -3673,7 +3711,7 @@ async fn relay_claude_chat(
             };
             position = event.seq;
             if tx
-                .send(Ok(chat_event_message(&event, false)))
+                .send(Ok(chat_event_message(&event, false, features.fresh_start)))
                 .await
                 .is_err()
             {
@@ -3690,14 +3728,21 @@ async fn relay_claude_chat(
             return;
         }
     }
-    match send_live(&tx, std::mem::take(&mut attachment.replay), &mut position).await {
+    match send_live(
+        &tx,
+        std::mem::take(&mut attachment.replay),
+        &mut position,
+        features.fresh_start,
+    )
+    .await
+    {
         Ok(true) => return,
         Ok(false) => {}
         Err(()) => return gone("client went away during replay"),
     }
     position = attachment.position;
 
-    let mut runs = if external_runs {
+    let mut runs = if features.external_runs {
         let (snapshot, live) = attachment.chat.watch_external_runs();
         if matches!(&snapshot, HarnessEvent::ExternalRuns(runs) if !runs.is_empty())
             && send_stream_notice(&tx, &snapshot).await.is_err()
@@ -3708,6 +3753,31 @@ async fn relay_claude_chat(
     } else {
         None
     };
+    let fresh_local = features.fresh_start
+        && registered.as_ref().is_some_and(|(service, _, local)| {
+            *local && service.preview_session.is_none() && !attachment.chat.is_acp()
+        });
+    let mut fresh_updates = fresh_local.then(|| attachment.chat.watch_fresh_start());
+    if fresh_local {
+        let chat = attachment.chat.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || chat.enable_fresh_start()).await {
+            let event = HarnessEvent::Error(format!("Open fresh start controls: {error}"));
+            if send_stream_notice(&tx, &event).await.is_err() {
+                return gone("client went away while opening fresh start controls");
+            }
+        }
+    }
+    if let Some(updates) = fresh_updates.as_mut() {
+        let status = updates.borrow_and_update().clone();
+        if let Some(status) = status {
+            if send_stream_notice(&tx, &HarnessEvent::FreshStartState(status))
+                .await
+                .is_err()
+            {
+                return gone("client went away while showing fresh start controls");
+            }
+        }
+    }
     let mut commands_open = true;
     let mut await_exit = false;
     loop {
@@ -3731,12 +3801,19 @@ async fn relay_claude_chat(
                 let error = match message.message {
                     Some(claude_chat_client_message::Message::CommandJson(json)) => {
                         match serde_json::from_str::<HarnessCommand>(&json) {
+                            Ok(command) if matches!(command, HarnessCommand::CarryFreshStart { .. })
+                                || (!fresh_local && matches!(command, HarnessCommand::FreshStart | HarnessCommand::ResolveFreshStartPrompt { .. })) =>
+                            {
+                                Some("Fresh start controls are only available on a local desktop Claude chat".into())
+                            }
                             Ok(command) => {
                                 if let Some((service, start, local)) = &registered {
                                     match service.authorize_registered_command(start, *local, &command).await {
                                         Ok(()) => {
                                             let stopping = matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab);
-                                            let result = attachment.chat.send(command);
+                                            let chat = attachment.chat.clone();
+                                            let result = tokio::task::spawn_blocking(move || chat.send(command))
+                                                .await.unwrap_or_else(|error| Err(format!("Send Claude command: {error}")));
                                             await_exit |= stopping && result.is_ok();
                                             result.err()
                                         }
@@ -3760,6 +3837,23 @@ async fn relay_claude_chat(
                     if send_stream_notice(&tx, &HarnessEvent::Error(error)).await.is_err() {
                         return gone("client went away");
                     }
+                }
+            }
+            status = async {
+                let Some(updates) = fresh_updates.as_mut() else {
+                    return std::future::pending().await;
+                };
+                updates.changed().await?;
+                Ok::<_, tokio::sync::watch::error::RecvError>(updates.borrow_and_update().clone())
+            } => {
+                match status {
+                    Ok(Some(status)) => {
+                        if send_stream_notice(&tx, &HarnessEvent::FreshStartState(status)).await.is_err() {
+                            return gone("client went away during fresh start update");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => fresh_updates = None,
                 }
             }
             update = async {
@@ -3810,7 +3904,17 @@ async fn relay_claude_chat(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
-                match send_live(&tx, events, &mut position).await {
+                if let Some(updates) = fresh_updates.as_mut().filter(|updates|
+                    events.iter().any(|event| event.exited) && matches!(updates.has_changed(), Ok(true)))
+                {
+                    let status = updates.borrow_and_update().clone();
+                    if let Some(status) = status {
+                        if send_stream_notice(&tx, &HarnessEvent::FreshStartState(status)).await.is_err() {
+                            return gone("client went away while showing fresh start recovery");
+                        }
+                    }
+                }
+                match send_live(&tx, events, &mut position, features.fresh_start).await {
                     Ok(true) => {
                         eprintln!("[agent] claude_chat {chat_id}: claude exited; ending the stream");
                         return;

@@ -129,6 +129,19 @@ pub enum HarnessEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<Value>,
     },
+    FreshStartState(FreshStartView),
+    FreshStartDivider {
+        at: i64,
+        notes: String,
+        session_id: String,
+    },
+    /// Internal Claude host events consumed by the agent-owned chat.
+    ClaudeBackgroundBusy(bool),
+    FreshStartContextWritten {
+        session_id: Option<String>,
+        error: Option<String>,
+        clear_rejected: bool,
+    },
     /// The harness cleared the conversation (Claude's `/clear`); the next
     /// `TurnStarted` carries the new session's id.
     ConversationReset {
@@ -402,6 +415,29 @@ impl From<&str> for UserPrompt {
     }
 }
 
+/// Agent projection for the desktop footer. Held prompt bodies are only shown
+/// when the user needs to resolve a possible delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshStartView {
+    pub available: bool,
+    pub replacement_session: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub disabled_reason: Option<String>,
+    pub notice: Option<String>,
+    pub unconfirmed: Vec<(String, String)>,
+}
+
+impl FreshStartView {
+    pub fn size(&self) -> &'static str {
+        match self.input_tokens {
+            None => "unknown",
+            Some(0..100_000) => "small",
+            Some(100_000..=200_000) => "medium",
+            Some(_) => "large",
+        }
+    }
+}
+
 /// Commands the UI sends into a harness session. Serializable so a remote
 /// chat can carry them to the agent machine (TRU-152).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -429,6 +465,16 @@ pub enum HarnessCommand {
     /// Replace the workspace note used by Claude's next SessionStart hook
     /// when a running chat moves to another workspace.
     SetWorkspaceContext(Option<String>),
+    FreshStart,
+    ResolveFreshStartPrompt {
+        id: String,
+        resend: bool,
+    },
+    /// Agent-to-Claude-host only. With an old session ID, send /clear once.
+    CarryFreshStart {
+        context: String,
+        old_session: Option<String>,
+    },
     Shutdown,
     /// Explicit tab close; the agent records and broadcasts tab removal.
     CloseTab,

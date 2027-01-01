@@ -76,18 +76,25 @@ fn load_claude_entries(
     session_id: &str,
     cwd: &Path,
 ) -> Result<Vec<TimedEntry>, String> {
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return Err(format!(
+            "Saved chat directory is missing: {}",
+            cwd.display()
+        ));
+    }
+    load_claude_entries_from_projects(projects, session_id)
+}
+
+pub(crate) fn load_claude_entries_from_projects(
+    projects: &Path,
+    session_id: &str,
+) -> Result<Vec<TimedEntry>, String> {
     if session_id.is_empty()
         || !session_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("Invalid Claude session identity".into());
-    }
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(format!(
-            "Saved chat directory is missing: {}",
-            cwd.display()
-        ));
     }
     let directories = std::fs::read_dir(projects)
         .map_err(|e| format!("Read Claude projects {}: {e}", projects.display()))?;

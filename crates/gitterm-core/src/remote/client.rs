@@ -1693,6 +1693,10 @@ impl RemoteAgentBackend {
                 super::metadata::CHAT_EXTERNAL_RUNS_HEADER,
                 "1".parse().unwrap(),
             );
+            request.metadata_mut().insert(
+                super::metadata::CHAT_FRESH_START_HEADER,
+                "1".parse().unwrap(),
+            );
         }
         let (operation, response) = if acp {
             ("acp_chat", client.acp_chat(request).await)

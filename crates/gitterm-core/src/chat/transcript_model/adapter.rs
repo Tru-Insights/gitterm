@@ -365,6 +365,11 @@ impl ChatAdapter {
                     authority: facts.authority,
                 })
             }
+            ChatIntent::FreshStart | ChatIntent::ResolveFreshStartPrompt { .. } => {
+                return Err(Receipt::rejected(
+                    "Fresh start requires an agent-owned local Claude chat",
+                ));
+            }
             intent => {
                 let id = intent.request_id().expect("answer intent").to_owned();
                 let kind = self

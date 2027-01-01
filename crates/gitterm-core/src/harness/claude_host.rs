@@ -496,6 +496,10 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
     // clear an interrupt that turn is still answering.
     let mut in_turn = false;
     let mut snapshot_hooks_applied = false;
+    let mut session_start_applied = false;
+    let mut clear_deadline = None;
+    let mut fresh_context: Option<(String, Option<String>)> = None;
+    let mut fresh_hook_result: Option<Result<String, String>> = None;
 
     // Handshake. Its reply becomes `Ready`. Register SessionStart even
     // without a workspace note: this chat can move into a work workspace.
@@ -538,7 +542,12 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         harness_log(&format!("wire log write failed: {e}"));
                     }
                 }
-                for frame in parser.parse_line_with_interrupt(&line, interrupt_requested) {
+                let was_busy = parser.background_busy();
+                let frames = parser.parse_line_with_interrupt(&line, interrupt_requested);
+                if was_busy != parser.background_busy() {
+                    io.emit(HarnessEvent::ClaudeBackgroundBusy(parser.background_busy()));
+                }
+                for frame in frames {
                     match frame {
                         ParsedFrame::Event(ev) => {
                             let ev = match ev {
@@ -579,13 +588,56 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                                 }
                                 other => other,
                             };
+                            if let (HarnessEvent::TurnCompleted { status, .. }, Some((_, old_session))) =
+                                (&ev, fresh_context.as_ref().filter(|(_, old)| old.is_some() || fresh_hook_result.is_some()))
+                            {
+                                let clearing = old_session.is_some();
+                                clear_deadline = None;
+                                let result = fresh_hook_result.take().unwrap_or_else(|| {
+                                    Err("Claude finished /clear without requesting SessionStart context".into())
+                                });
+                                let result = if clearing && *status != crate::chat::types::TurnStatus::Completed {
+                                    Err(format!("Claude did not finish /clear: {status:?}"))
+                                } else {
+                                    result
+                                };
+                                fresh_context = None;
+                                let (session_id, error) = match result {
+                                    Ok(session) => (Some(session), None),
+                                    Err(error) => (None, Some(error)),
+                                };
+                                io.emit(HarnessEvent::FreshStartContextWritten { session_id, error, clear_rejected: false });
+                                if clearing {
+                                    continue;
+                                }
+                            }
                             snapshots.observe(&ev);
                             io.emit(ev);
                         }
-                        ParsedFrame::WorkspaceContext { request_id } => {
-                            if let Err(error) = io.write(control_response_frame(ControlResponseBody::Success {
-                                request_id, response: workspace_context_response(workspace_instructions.as_deref(), system_workspace.as_deref()),
-                            })).await {
+                        ParsedFrame::WorkspaceContext { request_id, session_id, source } => {
+                            let mut response = workspace_context_response(workspace_instructions.as_deref(), system_workspace.as_deref());
+                            let carry = fresh_context.as_ref().filter(|(_, old)| match old {
+                                Some(old) => source.as_deref() == Some("clear") && session_id.as_ref().is_some_and(|id| id != old),
+                                None => source.as_deref() == Some("resume") && session_id.as_ref() == config.resume.as_ref(),
+                            });
+                            if let Some((context, _)) = carry {
+                                let text = response["hookSpecificOutput"]["additionalContext"]
+                                    .as_str().unwrap_or_default();
+                                response = json!({"hookSpecificOutput": {
+                                    "hookEventName": "SessionStart",
+                                    "additionalContext": format!("{text}\n\n{context}"),
+                                }});
+                            }
+                            let result = io.write(control_response_frame(ControlResponseBody::Success {
+                                request_id, response,
+                            })).await;
+                            if carry.is_some() {
+                                fresh_hook_result = Some(match &result {
+                                    Ok(()) => session_id.ok_or_else(|| "SessionStart did not identify the Claude session".into()),
+                                    Err(error) => Err(error.clone()),
+                                });
+                            }
+                            if let Err(error) = result {
                                 io.emit(HarnessEvent::Error(error));
                             }
                         }
@@ -660,8 +712,9 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                                 }
                             ));
                             if let (HostRequest::Initialize { .. }, Ok(body)) = (&request, &result) {
+                                session_start_applied = body["hooks_applied"] == true;
                                 snapshot_hooks_applied = config.snapshot_facts_dir.is_some()
-                                    && body["hooks_applied"] == true;
+                                    && session_start_applied;
                                 if workspace_instructions.is_some() && body["hooks_applied"] != true {
                                     io.emit(HarnessEvent::Error("Workspace context reinjection unavailable: Claude did not register SessionStart hooks".into()));
                                 }
@@ -721,6 +774,14 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                 let mut awaiting_setting = None;
                 let result = match command {
                     HarnessCommand::SendUserMessage(prompt) => {
+                        if fresh_context.as_ref().is_some_and(|(_, old)| old.is_none()) && !session_start_applied {
+                            io.emit(HarnessEvent::FreshStartContextWritten {
+                                session_id: None,
+                                error: Some("Claude could not register the recovery SessionStart hook".into()),
+                                clear_rejected: false,
+                            });
+                            continue;
+                        }
                         harness_log(&format!(
                             "user message ({} chars, {} images, id {:?})",
                             prompt.text.len(),
@@ -795,6 +856,35 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         ))
                         .await
                     }
+                    HarnessCommand::CarryFreshStart { context, old_session } => {
+                        let clearing = old_session.is_some();
+                        if clearing && (!session_start_applied || in_turn || !pending.is_empty() || parser.background_busy()) {
+                            let error = "Claude is not idle with SessionStart hooks registered";
+                            io.emit(HarnessEvent::FreshStartContextWritten {
+                                session_id: None, error: Some(error.into()), clear_rejected: true,
+                            });
+                            continue;
+                        }
+                        fresh_context = Some((context, old_session));
+                        if clearing {
+                            clear_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(75));
+                            let outcome = io.write_delivery(user_message_frame(&"/clear".into())).await;
+                            if let Err(error) = &outcome {
+                                fresh_context = None;
+                                clear_deadline = None;
+                                io.emit(HarnessEvent::FreshStartContextWritten {
+                                    session_id: None, error: Some(format!("Could not write /clear: {}", error.message)),
+                                    clear_rejected: !error.uncertain,
+                                });
+                            }
+                            outcome
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    HarnessCommand::FreshStart | HarnessCommand::ResolveFreshStartPrompt { .. } => {
+                        Err(WriteFailure::from("Fresh start requires the GitTerm agent".to_owned()))
+                    }
                     HarnessCommand::SetWorkspaceContext(context) => {
                         workspace_instructions = context.map(Into::into);
                         Ok(())
@@ -826,6 +916,14 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                     harness_log(&e.message);
                     io.emit(HarnessEvent::Error(e.message));
                 }
+            }
+            _ = tokio::time::sleep_until(clear_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if clear_deadline.is_some() => {
+                clear_deadline = None;
+                io.emit(HarnessEvent::FreshStartContextWritten {
+                    session_id: None, error: Some("Claude did not confirm /clear before the deadline".into()),
+                    clear_rejected: false,
+                });
             }
             _ = tokio::time::sleep_until(shutdown_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if shutdown_deadline.is_some() => {
