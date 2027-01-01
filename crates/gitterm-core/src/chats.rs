@@ -395,7 +395,7 @@ pub fn can_resume_as_chat(entry: &ChatIndexEntry, machine: ChatMachine, is_live:
         }
 }
 
-pub const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "default";
+pub const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "auto";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClaudeLaunchOverrides {
@@ -513,9 +513,30 @@ mod tests {
             serde_json::to_value(AgentBackendConfig::Claude {
                 model: "default".into(),
                 effort: None,
-                permission_mode: Some("default".into()),
+                permission_mode: Some("auto".into()),
             })
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn claude_launch_defaults_to_auto_but_explicit_mode_wins() {
+        use crate::settings::ChatDefaults;
+        let defaults = ChatDefaults::default();
+        assert_eq!(
+            resolve_claude_launch(&defaults, &ClaudeLaunchOverrides::default()).permission_mode,
+            "auto"
+        );
+        assert_eq!(
+            resolve_claude_launch(
+                &defaults,
+                &ClaudeLaunchOverrides {
+                    permission_mode: Some("plan".into()),
+                    ..Default::default()
+                }
+            )
+            .permission_mode,
+            "plan"
         );
     }
 
