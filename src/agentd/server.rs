@@ -1048,12 +1048,32 @@ impl GitTermAgentService {
         self.with_local_host_at(root, token, workspace_root)
     }
 
+    fn claude_chat_documents(workspaces: &[WorkspaceConfig<String>], uid: &str) -> Option<String> {
+        let mut matches = workspaces.iter().flat_map(|workspace| {
+            workspace.tabs.iter().filter_map(move |tab| {
+                (tab.session_uid.as_deref() == Some(uid)).then_some((workspace, tab))
+            })
+        });
+        let (workspace, tab) = matches.next()?;
+        if matches.next().is_some()
+            || !matches!(
+                tab.agent_config,
+                Some(gitterm_core::chat::types::AgentBackendConfig::Claude { .. })
+            )
+        {
+            return None;
+        }
+        gitterm_core::guidelines::saved_chat_documents_note(workspace, tab)
+    }
+
     fn with_local_host_at(
         mut self,
         root: &Path,
         token: String,
         workspace_root: Option<PathBuf>,
     ) -> Result<Self, String> {
+        #[cfg(not(target_os = "macos"))]
+        let notes_root = workspace_root.clone();
         let host = super::local_host::LocalHost::new_with_workspace_root(
             &self.claude_chats,
             root,
@@ -1062,6 +1082,22 @@ impl GitTermAgentService {
             self.preview_session.is_none(),
         )?;
         host.install_browser_terminal_sessions(&self.sessions);
+        if self.preview_session.is_none() {
+            #[cfg(target_os = "macos")]
+            let host = Arc::downgrade(&host);
+            self.claude_chats.install_launch_documents(move |identity| {
+                #[cfg(target_os = "macos")]
+                let snapshot = host.upgrade()?.workspace_catalog()?.snapshot().ok()?;
+                #[cfg(target_os = "macos")]
+                let workspaces = snapshot.phone_rows.as_ref().ok()?;
+                #[cfg(not(target_os = "macos"))]
+                let workspaces = gitterm_core::workspace_document::read_legacy_local_workspaces(
+                    notes_root.as_deref()?,
+                )
+                .ok()?;
+                Self::claude_chat_documents(workspaces.as_ref(), &identity.session_uid)
+            });
+        }
         self.claude_chats.add_watcher(host.clone());
         self.local = Some((host, Arc::new(token)));
         Ok(self)
@@ -6618,9 +6654,19 @@ pub(super) mod tests {
         use gitterm_core::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
 
         let root = tempfile::tempdir().unwrap();
-        write_saved_claude(root.path(), &[], vec![]);
+        let cwd = root.path().to_str().unwrap();
+        let uid = "gpui-123-456";
+        write_saved_claude(
+            root.path(),
+            &[],
+            vec![saved_claude_tab(
+                cwd,
+                "8fec40ae-906b-44f5-a4cd-79998aaa33f1",
+                uid,
+            )],
+        );
         let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
-        let mut start = registered_open(root.path().to_str().unwrap(), "gpui-123-456");
+        let mut start = registered_open(cwd, uid);
         let (commands, mut stream) = open_chat(
             &mut client,
             attach_message("", None, &start.to_string()),
@@ -6675,10 +6721,18 @@ pub(super) mod tests {
         .await
         .unwrap();
         assert_eq!(next_message(&mut stream).await.opened.unwrap().chat_id, id);
-        assert_eq!(
-            spawned.lock().unwrap()[1].2.resume.as_deref(),
-            Some(replacement)
-        );
+        let launches = spawned.lock().unwrap();
+        assert_eq!(launches[1].2.resume.as_deref(), Some(replacement));
+        let notes_line =
+            format!("- This chat's notes: `{cwd}/docs/chats/{uid}.md` (not written yet)");
+        for (_, _, config) in launches.iter() {
+            assert!(config
+                .guidelines_content
+                .as_deref()
+                .unwrap()
+                .contains(&notes_line));
+        }
+        assert!(!root.path().join("docs/chats").exists());
         server.abort();
     }
 
@@ -6768,10 +6822,21 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn claude_chat_open_reserves_uid_and_retries_across_restart() {
+        use gitterm_core::workspace_config::{ChatWorkspaceEdit, WorkspaceTarget, WorkspacesFile};
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().to_str().unwrap();
         let uid = uuid::Uuid::new_v4().to_string();
-        write_saved_claude(root.path(), &[], vec![]);
+        write_saved_claude(
+            root.path(),
+            &[],
+            vec![saved_claude_tab(cwd, "provider-session", &uid)],
+        );
+        let notes_line = |home: &Path, label: &str| {
+            format!(
+                "- {label}: `{}/docs/chats/{uid}.md` (not written yet)",
+                home.display()
+            )
+        };
         let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
         let mut start = registered_open(cwd, &uid);
         let open = |start: &serde_json::Value| attach_message("", None, &start.to_string());
@@ -6815,13 +6880,36 @@ pub(super) mod tests {
             .unwrap();
         wait_for_chat_exit(&registry, &id).await;
         assert_eq!(spawned.lock().unwrap().len(), 1);
+        assert!(spawned.lock().unwrap()[0]
+            .2
+            .guidelines_content
+            .as_deref()
+            .unwrap()
+            .contains(&notes_line(root.path(), "This chat's notes")));
         server.abort();
 
         let catalog = root.path().join("workspaces.json");
-        let mut document: serde_json::Value =
+        let mut document: WorkspacesFile =
             serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
-        document["workspaces"][0]["name"] = "Renamed".into();
-        std::fs::write(catalog, document.to_string()).unwrap();
+        let moved_home = root.path().join("destination");
+        document.workspaces[0].name = "Renamed".into();
+        document.workspaces[0].chats.push("provider-session".into());
+        let mut destination = document.workspaces[0].clone();
+        destination.name = "Destination".into();
+        destination.workspace_uid = Some(uuid::Uuid::new_v4().to_string());
+        destination.home = Some(moved_home.to_string_lossy().into_owned());
+        destination.tabs.clear();
+        destination.chats.clear();
+        let target = WorkspaceTarget::of(&destination);
+        document.workspaces.push(destination);
+        document
+            .chat_workspace(ChatWorkspaceEdit::Add {
+                root: "provider-session".into(),
+                chat: "provider-session".into(),
+                target,
+            })
+            .unwrap();
+        std::fs::write(catalog, serde_json::to_vec(&document).unwrap()).unwrap();
         let _iced = gitterm_core::state_lock::StateLock::acquire(root.path()).unwrap();
         let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
         start["model"] = "changed-by-client".into();
@@ -6838,6 +6926,12 @@ pub(super) mod tests {
             Some("provider-session")
         );
         assert_eq!(saved_chat_records(root.path()), confirmed);
+        let launches = spawned.lock().unwrap();
+        let prompt = launches[0].2.guidelines_content.as_deref().unwrap();
+        assert!(prompt.contains(&notes_line(&moved_home, "This chat's notes")));
+        assert!(prompt.contains(&notes_line(root.path(), "Previous notes for this chat")));
+        assert!(!moved_home.exists());
+        drop(launches);
 
         commands
             .send(ClaudeChatClientMessage {

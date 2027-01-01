@@ -1557,11 +1557,23 @@ impl ChatPane {
         next: &gitterm_core::workspace_config::WorkspaceConfig,
         id: crate::WorkspaceId,
     ) {
+        use gitterm_core::guidelines;
         self.rebind_live_workspace(previous, next);
-        if let Some(runtime) = &self.controller.runtime {
-            let context = gitterm_core::guidelines::config_document_places(next)
+        if let Some(live) = &mut self.live_tab {
+            live.tab.remember_previous_chat_docs(previous);
+        }
+        if self.controller.config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+            && let Some(runtime) = &self.controller.runtime
+        {
+            let context = self
+                .live_tab
                 .as_ref()
-                .map(gitterm_core::guidelines::documents_note);
+                .and_then(|live| guidelines::moved_chat_documents_context(next, &live.tab))
+                .or_else(|| {
+                    guidelines::config_document_places(next)
+                        .as_ref()
+                        .map(guidelines::documents_note)
+                });
             if let Err(error) = runtime
                 .send(gitterm_core::chat::types::HarnessCommand::SetWorkspaceContext(context))
             {

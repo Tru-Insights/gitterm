@@ -394,6 +394,37 @@ impl<C> WorkspaceConfig<C> {
 /// The terminal branch of Iced's workspace_config projection. Both frontends
 /// supply runtime identity, never a GPUI layout id, to the shared inventory.
 impl WorkspaceTabConfig {
+    pub(crate) const PREVIOUS_CHAT_DOCS: &str = "chat_notes_previous_docs";
+
+    pub(crate) fn chat_notes_uid(&self) -> Option<&str> {
+        use crate::chat::types::AgentBackend;
+        if self.tab_kind.as_deref() != Some("agent")
+            || !matches!(
+                self.agent_config.as_ref()?.backend(),
+                AgentBackend::Claude | AgentBackend::Acp(_)
+            )
+            || self.task_id.is_some()
+            || self.task_session_id.is_some()
+        {
+            return None;
+        }
+        self.session_uid
+            .as_deref()
+            .filter(|uid| valid_chat_notes_uid(uid))
+    }
+
+    /// The source of the last move travels with the saved tab, independent of
+    /// provider lifetime. This records the location without touching notes.
+    pub fn remember_previous_chat_docs<C>(&mut self, source: &WorkspaceConfig<C>) {
+        if self.chat_notes_uid().is_some() && local_workspace(source) {
+            let docs = Path::new(source.home_dir()).join("docs");
+            if let Some(docs) = docs.to_str() {
+                self.extra
+                    .insert(Self::PREVIOUS_CHAT_DOCS.into(), docs.into());
+            }
+        }
+    }
+
     pub fn from_terminal(
         dir: &Path,
         repo_dir: &Path,
@@ -416,6 +447,14 @@ impl WorkspaceTabConfig {
             session_uid: Some(target.session_uid.clone()),
         }
     }
+}
+
+/// Only take the filename-safe spellings of host identities. UUID parsing
+/// alone also accepts URNs, whose colons have special meaning on Windows.
+pub(crate) fn valid_chat_notes_uid(uid: &str) -> bool {
+    uid.bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && crate::session::valid_task_host_uid(uid)
 }
 
 /// Narrow desktop mutations: unmounted sessions and unrelated fields stay owned
@@ -1528,7 +1567,8 @@ impl WorkspacesFile {
                     });
                 }
                 let removed = tab;
-                let tab = self.workspaces[source].tabs.remove(removed);
+                let mut tab = self.workspaces[source].tabs.remove(removed);
+                tab.remember_previous_chat_docs(&self.workspaces[source]);
                 let remaining = self.workspaces[source].tabs.len();
                 if let Some(active) = &mut self.workspaces[source].active_tab {
                     *active = active_tab_after_removal(*active, removed, remaining);

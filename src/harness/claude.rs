@@ -333,20 +333,31 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_start_reinjects_workspace_context_after_clear_compact_and_move() {
-        check_session_start_workspace_context(true, false).await;
+        check_session_start_workspace_context(true, false, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_start_reinjects_chat_notes_on_clear_compact_and_move_back() {
+        check_session_start_workspace_context(true, true, true).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn never_moved_workspace_prompt_and_session_start_match_v6() {
         for resume in [false, true] {
-            check_session_start_workspace_context(false, resume).await;
+            check_session_start_workspace_context(false, resume, false).await;
         }
     }
 
     #[cfg(unix)]
-    async fn check_session_start_workspace_context(move_chat: bool, resume: bool) {
+    async fn check_session_start_workspace_context(
+        move_chat: bool,
+        resume: bool,
+        chat_notes: bool,
+    ) {
         use std::os::unix::fs::PermissionsExt;
+        const UID: &str = "10000000-0000-4000-8000-000000000001";
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().join("notes/example-work");
         std::fs::create_dir_all(home.join("docs")).unwrap();
@@ -366,21 +377,34 @@ mod tests {
             &[PathBuf::from("/code/example-api")],
         )
         .unwrap();
-        let launch = crate::guidelines::launch_instructions(
-            Some(crate::guidelines::Guidelines {
-                path: fixture.path().join("guidelines.md"),
-                text: "Static change guidelines.".into(),
-            }),
-            Some(&places),
-            true,
-            fixture.path(),
-        )
+        if chat_notes {
+            std::fs::write(home.join("chat-notes"), UID).unwrap();
+        }
+        let guidelines = Some(crate::guidelines::Guidelines {
+            path: fixture.path().join("guidelines.md"),
+            text: "Static change guidelines.".into(),
+        });
+        let launch = if chat_notes {
+            crate::guidelines::launch_with_documents(
+                guidelines,
+                Some(crate::guidelines::chat_documents_note(&places, UID, None)),
+                true,
+                fixture.path(),
+            )
+        } else {
+            crate::guidelines::launch_instructions(guidelines, Some(&places), true, fixture.path())
+        }
         .unwrap();
         // Frozen from origin/v6 (936976d), with TRU-259/265's intentional
         // wording changes. Never-moved chats retain this launch prompt;
         // callbacks add only the fresh checkpoint read instruction.
-        let expected = include_str!("../../tests/fixtures/claude/workspace-prompt-v6.md")
-            .replace("@HOME@", home.to_str().unwrap());
+        let expected = if chat_notes {
+            include_str!("../../tests/fixtures/claude/workspace-prompt-chat-notes.md")
+        } else {
+            include_str!("../../tests/fixtures/claude/workspace-prompt-v6.md")
+        }
+        .replace("@HOME@", home.to_str().unwrap())
+        .replace("@UID@", UID);
         assert_eq!(launch.text, expected);
         std::fs::write(home.join("expected-system.md"), expected).unwrap();
         if move_chat {
@@ -399,7 +423,9 @@ assert system == Path('expected-system.md').read_bytes()
 assert ('--resume=example-session' in sys.argv) == Path('resuming').exists()
 expected_context = system.decode().split('# Documents for this work (added by GitTerm)\n', 1)[1]
 expected_context = '# Documents for this work (added by GitTerm)\n' + expected_context.split('# Starting Codex in GitTerm', 1)[0].rstrip()
-expected_context += f'\nRe-read the workspace checkpoint `{Path.cwd() / "docs/checkpoint.md"}` now, before continuing: it may have changed since this chat started.'
+notes_uid = Path('chat-notes').read_text() if Path('chat-notes').exists() else None
+if not notes_uid:
+    expected_context += f'\nRe-read the workspace checkpoint `{Path.cwd() / "docs/checkpoint.md"}` now, before continuing: it may have changed since this chat started.'
 def emit(value):
     print(json.dumps(value), flush=True)
 def read():
@@ -421,8 +447,11 @@ for source in ['clear', 'compact']:
     assert 'Workspace: `Example workspace`' in text
     assert '/code/example-api' in text
     assert str(Path.cwd() / 'docs/checkpoint.md') in text
-    assert "resume only this workspace's work; if unsure which work to continue, ask." in text
-    assert text.count('Re-read the workspace checkpoint') == 1
+    if notes_uid:
+        assert f"- This chat's notes: `{Path.cwd() / 'docs/chats' / (notes_uid + '.md')}` (not written yet)." in text
+    else:
+        assert "resume only this workspace's work; if unsure which work to continue, ask." in text
+        assert text.count('Re-read the workspace checkpoint') == 1
     assert 'The start of the workspace checkpoint' not in text
     assert 'INITIAL_CHECKPOINT_CONTENT_TRU259' not in text
     assert 'Starting Codex' not in text
@@ -437,16 +466,28 @@ if Path('move-chat').exists():
         assert str(Path.cwd().parent / 'destination/docs/checkpoint.md') in text
         assert 'Destination checkpoint written after move' not in text
         assert 'docs/checkpoint.md` (exists)' in text
-        assert text.count('Re-read the workspace checkpoint') == 1
-        assert f'Re-read the workspace checkpoint `{Path.cwd().parent / "destination/docs/checkpoint.md"}` now' in text
+        if notes_uid:
+            filename = notes_uid + '.md'
+            assert f"- This chat's notes: `{Path.cwd().parent / 'destination/docs/chats' / filename}` (not written yet)." in text
+            assert f"- Previous notes for this chat: `{Path.cwd() / 'docs/chats' / filename}` (exists)." in text
+        else:
+            assert text.count('Re-read the workspace checkpoint') == 1
+            assert f'Re-read the workspace checkpoint `{Path.cwd().parent / "destination/docs/checkpoint.md"}` now' in text
         assert 'This chat now belongs to the following workspace' in text
         assert 'replaces the workspace section in the system prompt' in text
         assert 'Example workspace' not in text and 'Example work' not in text
         assert system_file.read_bytes() == system
     emit({'type':'result','subtype':'success'})
-    read() # moving back to the launch workspace removes the override
-    emit({'type':'control_request','request_id':'returned-clear','request':{'subtype':'hook_callback','callback_id':'gitterm_workspace_context','input':{'hook_event_name':'SessionStart','source':'clear','session_id':'example-session'}}})
-    assert read()['response']['response']['hookSpecificOutput']['additionalContext'] == expected_context
+    read()
+    for source in ['clear', 'compact']:
+        emit({'type':'control_request','request_id':'returned-' + source,'request':{'subtype':'hook_callback','callback_id':'gitterm_workspace_context','input':{'hook_event_name':'SessionStart','source':source,'session_id':'different-provider-session'}}})
+        text = read()['response']['response']['hookSpecificOutput']['additionalContext']
+        if notes_uid:
+            assert 'replaces the workspace section in the system prompt' in text
+            assert f"- This chat's notes: `{Path.cwd() / 'docs/chats' / (notes_uid + '.md')}` (exists)." in text
+            assert f"- Previous notes for this chat: `{Path.cwd().parent / 'destination/docs/chats' / (notes_uid + '.md')}` (not written yet)." in text
+        else:
+            assert text == expected_context
     emit({'type':'result','subtype':'success'})
 for line in sys.stdin:
     pass
@@ -476,7 +517,7 @@ for line in sys.stdin:
         ));
         let destination = home.parent().unwrap().join("destination");
         std::fs::create_dir_all(destination.join("docs")).unwrap();
-        let places = crate::guidelines::document_places(
+        let destination_places = crate::guidelines::document_places(
             true,
             true,
             &destination,
@@ -493,10 +534,21 @@ for line in sys.stdin:
                 .unwrap()
             {
                 HarnessEvent::TurnCompleted { .. } if move_chat && completed == 0 => {
+                    let context = if chat_notes {
+                        let path = home.join("docs/chats").join(format!("{UID}.md"));
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let note = crate::guidelines::chat_documents_note(
+                            &destination_places,
+                            UID,
+                            Some(&places.docs_dir),
+                        );
+                        std::fs::write(path, "PREVIOUS_CHAT_NOTES").unwrap();
+                        note
+                    } else {
+                        crate::guidelines::documents_note(&destination_places)
+                    };
                     commands
-                        .send(HarnessCommand::SetWorkspaceContext(Some(
-                            crate::guidelines::documents_note(&places),
-                        )))
+                        .send(HarnessCommand::SetWorkspaceContext(Some(context)))
                         .unwrap();
                     std::fs::write(
                         destination.join("docs/checkpoint.md"),
@@ -509,10 +561,17 @@ for line in sys.stdin:
                     completed += 1;
                 }
                 HarnessEvent::TurnCompleted { .. } if move_chat && completed == 1 => {
+                    let context = if chat_notes {
+                        crate::guidelines::chat_documents_note(
+                            &places,
+                            UID,
+                            Some(&destination_places.docs_dir),
+                        )
+                    } else {
+                        launch.text.clone()
+                    };
                     commands
-                        .send(HarnessCommand::SetWorkspaceContext(Some(
-                            launch.text.clone(),
-                        )))
+                        .send(HarnessCommand::SetWorkspaceContext(Some(context)))
                         .unwrap();
                     commands
                         .send(HarnessCommand::SendUserMessage(UserPrompt::from("/clear")))

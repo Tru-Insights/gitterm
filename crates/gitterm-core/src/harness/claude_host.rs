@@ -299,14 +299,16 @@ fn session_hooks(snapshots: bool, workspace_context: bool) -> Value {
     hooks
 }
 
-fn workspace_context_response(
-    instructions: Option<&str>,
-    system_checkpoint: Option<&Path>,
-) -> Value {
+fn workspace_context_response(instructions: Option<&str>, system_workspace: Option<&str>) -> Value {
+    use crate::guidelines::{chat_context_paths, workspace_checkpoint};
     let context = instructions
         .and_then(crate::guidelines::workspace_context)
         .map(|text| {
-            if instructions.and_then(crate::guidelines::workspace_checkpoint) != system_checkpoint {
+            if instructions.and_then(workspace_checkpoint)
+                != system_workspace.and_then(workspace_checkpoint)
+                || instructions.and_then(chat_context_paths)
+                    != system_workspace.and_then(chat_context_paths)
+            {
                 format!(
                     "This chat now belongs to the following workspace. This note, including its \
                      checkpoint, replaces the workspace section in the system prompt.\n\n{text}"
@@ -382,7 +384,9 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
         Some(path) => match std::fs::read_to_string(path) {
             // Kept whole: each SessionStart rebuilds the checkpoint status
             // and fresh-read instruction from disk (TRU-237/TRU-259).
-            Ok(text) => crate::guidelines::workspace_context(&text).map(|_| text),
+            Ok(text) => crate::guidelines::workspace_checkpoint(&text)
+                .is_some()
+                .then(|| std::sync::Arc::<str>::from(text)),
             Err(error) => {
                 return fail(format!(
                     "cannot read chat instructions {}: {error}",
@@ -395,10 +399,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
     };
     // Claude retains this workspace section in its system prompt across
     // /clear; a moved chat's callback must explicitly supersede it.
-    let system_workspace_checkpoint = workspace_instructions
-        .as_deref()
-        .and_then(crate::guidelines::workspace_checkpoint)
-        .map(Path::to_path_buf);
+    let system_workspace = workspace_instructions.clone();
     let args = match flags.args_with_guidelines_file(&config, guidelines_file) {
         Ok(args) => args,
         Err(error) => return fail(error).await,
@@ -583,7 +584,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         }
                         ParsedFrame::WorkspaceContext { request_id } => {
                             if let Err(error) = io.write(control_response_frame(ControlResponseBody::Success {
-                                request_id, response: workspace_context_response(workspace_instructions.as_deref(), system_workspace_checkpoint.as_deref()),
+                                request_id, response: workspace_context_response(workspace_instructions.as_deref(), system_workspace.as_deref()),
                             })).await {
                                 io.emit(HarnessEvent::Error(error));
                             }
@@ -795,7 +796,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         .await
                     }
                     HarnessCommand::SetWorkspaceContext(context) => {
-                        workspace_instructions = context;
+                        workspace_instructions = context.map(Into::into);
                         Ok(())
                     }
                     HarnessCommand::Shutdown | HarnessCommand::CloseTab => {

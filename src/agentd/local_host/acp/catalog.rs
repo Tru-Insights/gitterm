@@ -282,7 +282,7 @@ impl LocalHost {
         &self,
         id: &str,
         expected: &WorkspaceConfig<String>,
-    ) -> Result<Arc<Snapshot>, String> {
+    ) -> Result<(Arc<Snapshot>, Option<String>), String> {
         let snapshot = self
             .acp_catalog_snapshot()
             .map_err(|error| error.message().to_owned())?;
@@ -310,7 +310,8 @@ impl LocalHost {
         if !self.acp_catalog_current(&snapshot) {
             return Err("ACP workspace publication changed; retry open".into());
         }
-        Ok(snapshot)
+        let documents = super::acp_chat_documents(owner.workspace, &record.start.session_uid);
+        Ok((snapshot, documents))
     }
 }
 
