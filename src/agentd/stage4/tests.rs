@@ -53,6 +53,8 @@ fn stage4_proto_additive() {
                 (8, "task_presence"),
                 (9, "durable_changes"),
                 (10, "archive_busy_task_ids"),
+                (11, "queued_limit_labels"),
+                (12, "queued_delegation_limit_labels"),
             ],
             "CatalogSnapshotRequest" => &[(1, "repo_keys")],
             "CatalogDocument" => &[(5, "repo_keys_follow")],
@@ -92,6 +94,15 @@ fn stage4_proto_additive() {
         current
             .field
             .retain(|field| !added_fields.contains(&(field.number(), field.name())));
+        // Each added map field also adds its generated entry message.
+        if message.name() == "WatchTasksEvent" {
+            current.nested_type.retain(|entry| {
+                !matches!(
+                    entry.name(),
+                    "QueuedLimitLabelsEntry" | "QueuedDelegationLimitLabelsEntry"
+                )
+            });
+        }
         assert_eq!(message, &current, "message {} changed", message.name());
     }
     for kind in &before.enum_type {

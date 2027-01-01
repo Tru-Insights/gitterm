@@ -10,9 +10,9 @@ use crate::{
         LaunchedSession, LinkedSession, Promotion, TaskSessionLiveState, TaskSessionOutcome,
     },
     tasks::{
-        ExecutorTarget, HarnessConversationBackend, HarnessConversationRef, HarnessKind,
-        HarnessSelection, ObjectiveDeliveryState, TaskLifecycle, TaskWorktreeState,
-        WorkspaceLocationIdentity,
+        model::folder_recovery_refusal, ExecutorTarget, HarnessConversationBackend,
+        HarnessConversationRef, HarnessKind, HarnessSelection, ObjectiveDeliveryState,
+        TaskLifecycle, TaskWorktreeState, WorkspaceLocationIdentity,
     },
     workers::{provider_for_command, WorkerProvider},
 };
@@ -50,19 +50,6 @@ enum WorkerObjective<'a> {
 }
 
 const RESUME_PROMPT: &str = "The GitTerm agent restarted while you were working. Continue the task from where you stopped and report back as before.";
-
-fn folder_recovery_refusal(
-    title: &str,
-    reason: Option<&crate::tasks::WorkerRecoveryReason>,
-) -> String {
-    let mut message = format!(
-        "GitTerm could not confirm that an earlier worker in this folder has stopped, so it will not start another one there. Task: {title}. Wait for GitTerm to confirm the worker has stopped."
-    );
-    if reason.is_none_or(|reason| reason.owner_release_allowed()) {
-        message.push_str(" If the task details offer Release folder, use it after verifying the folder is safe to reuse.");
-    }
-    message
-}
 
 #[derive(Default)]
 struct WorkerUsage {
@@ -2030,21 +2017,3 @@ fn worker_trust_command(
 #[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod recovery_message_tests {
-    use super::folder_recovery_refusal;
-    use crate::tasks::WorkerRecoveryReason;
-
-    #[test]
-    fn folder_recovery_refusal_names_task_and_release_action() {
-        assert_eq!(
-            folder_recovery_refusal("Update parser", Some(&WorkerRecoveryReason::InspectionUnavailable)),
-            "GitTerm could not confirm that an earlier worker in this folder has stopped, so it will not start another one there. Task: Update parser. Wait for GitTerm to confirm the worker has stopped. If the task details offer Release folder, use it after verifying the folder is safe to reuse."
-        );
-        assert!(
-            !folder_recovery_refusal("Update parser", Some(&WorkerRecoveryReason::LiveWorker))
-                .contains("Release folder")
-        );
-    }
-}

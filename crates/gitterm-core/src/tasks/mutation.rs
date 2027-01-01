@@ -803,18 +803,10 @@ impl TaskAuthority {
         }
         check_destination(checkout, &task.repository, facts)?;
         if let Some(fence) = task.worker_recovery_fences.first() {
-            return Err(format!(
-                "Worker recovery required before using checkout {}: {}",
-                checkout.display(),
-                fence.reason.summary()
-            ));
+            return Err(folder_recovery_refusal(&task.title, Some(&fence.reason)));
         }
-        if let Some(worker) = store.worker_requiring_recovery(task_id) {
-            return Err(format!(
-                "Worker recovery required for delegation {} before using checkout {}",
-                worker.delegation_id,
-                checkout.display()
-            ));
+        if store.worker_requiring_recovery(task_id).is_some() {
+            return Err(folder_recovery_refusal(&task.title, None));
         }
         let blocked = store.open_worker_delegations(task_id);
         if let Some(open) = blocked.iter().find(|d| {

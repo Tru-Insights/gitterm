@@ -9169,14 +9169,12 @@ fn project_roster(
             {
                 stopped_task(id);
             }
-            let session_started = match (&worker.child, state) {
-                (
-                    DelegationChild::TaskSession {
-                        task_session_id: Some(id),
-                        ..
-                    },
-                    WorkerState::Running | WorkerState::Waiting,
-                ) => task
+            // Kept after the worker ends, so its duration leaves out the queue.
+            let session_started = match &worker.child {
+                DelegationChild::TaskSession {
+                    task_session_id: Some(id),
+                    ..
+                } if state != WorkerState::Queued => task
                     .and_then(|task| {
                         task.sessions
                             .iter()
@@ -9688,12 +9686,24 @@ mod tests {
         );
         let running = project_roster(
             &document.tasks,
-            &[worker],
+            std::slice::from_ref(&worker),
             |_| WorkerTab::Working,
             &labels,
             |_| {},
         );
         assert_eq!(elapsed_text(&running[0], 1_767_225_670_000), "10.0s");
+
+        let mut done = worker;
+        done.status = gitterm_core::tasks::DelegationStatus::Completed;
+        done.updated_at = "2026-01-01T00:01:10Z".into();
+        let done = project_roster(
+            &document.tasks,
+            &[done],
+            |_| WorkerTab::Closed,
+            &labels,
+            |_| {},
+        );
+        assert_eq!(elapsed_text(&done[0], 1_767_229_200_000), "10.0s");
     }
 
     #[test]

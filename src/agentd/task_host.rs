@@ -1943,7 +1943,10 @@ impl AgentTaskHost {
             .host
             .launch_queue()
             .iter()
-            .filter_map(|entry| Some((entry.task_id.clone(), entry.limit_label.as_ref()?.clone())))
+            .filter_map(|entry| {
+                let label = entry.limit_label.clone()?;
+                Some((entry.task_id.clone(), label))
+            })
             .collect();
         let queued_delegation_limit_labels = exec.host.delegations().queued_limit_labels();
         let revision = exec.host.store().as_ref().map_or(0, TaskStore::revision);
