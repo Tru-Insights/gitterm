@@ -513,6 +513,7 @@ impl ChatModel {
                     duration_ms: sub.duration_ms,
                     tokens: sub.tokens,
                     recovery_held: false,
+                    queued_limit_label: None,
                     sequence: row.id,
                 })
             })

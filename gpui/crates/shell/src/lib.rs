@@ -881,8 +881,8 @@ impl Shell {
             }));
             subscriptions.push(cx.subscribe(
                 &host,
-                |shell, _, _: &task_host::MirrorWorkersChanged, cx| {
-                    if shell.owner_saved_facts(cx) {
+                |shell, _, event: &task_host::MirrorWorkersChanged, cx| {
+                    if event.queue_labels_only || shell.owner_saved_facts(cx) {
                         shell.sync_rosters(cx);
                     }
                 },
@@ -8569,6 +8569,7 @@ impl Shell {
             &inputs.tasks,
             &inputs.workers,
             &inputs.archive_candidates,
+            &inputs.queued_limit_labels,
             |worker| inputs.tabs[&worker.delegation_id],
         );
         projection.ready = inputs.ready;
@@ -8674,6 +8675,8 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.read(cx));
         let mirror = host.and_then(|host| host.mirror_worker_rows());
+        let limit_labels = host.and_then(|host| host.queued_limit_labels());
+        let delegation_limit_labels = host.and_then(|host| host.queued_delegation_limit_labels());
         let mut mirror_tabs = HashMap::new();
         for row in mirror.into_iter().flatten() {
             let state = if row.needs_input {
@@ -8725,6 +8728,7 @@ impl Shell {
             .map(|(view, workers)| {
                 let mut task_ids = HashSet::new();
                 let mut tabs = HashMap::new();
+                let mut queued_limit_labels = HashMap::new();
                 for worker in &workers {
                     let tab = if let DelegationChild::TaskSession {
                         task_id,
@@ -8734,6 +8738,10 @@ impl Shell {
                     {
                         let key = (task_id.as_str(), task_session_id.as_deref());
                         task_ids.insert(key.0);
+                        if let Some(label) = limit_labels.and_then(|labels| labels.get(key.0)) {
+                            queued_limit_labels
+                                .insert(worker.delegation_id.as_str(), label.as_str());
+                        }
                         if let Some(&tab) = mirror_tabs.get(&key) {
                             tab
                         } else if !saved_worker_tabs.contains(&key) {
@@ -8744,6 +8752,12 @@ impl Shell {
                             WorkerTab::Idle
                         }
                     } else {
+                        if let Some(label) = delegation_limit_labels
+                            .and_then(|labels| labels.get(&worker.delegation_id))
+                        {
+                            queued_limit_labels
+                                .insert(worker.delegation_id.as_str(), label.as_str());
+                        }
                         WorkerTab::Closed
                     };
                     tabs.insert(worker.delegation_id.as_str(), tab);
@@ -8777,6 +8791,7 @@ impl Shell {
                     &tasks,
                     tabs,
                     archive_candidates,
+                    queued_limit_labels,
                 );
                 (view, inputs)
             })
@@ -9018,17 +9033,20 @@ fn roster_entries(
     workers: &[gitterm_core::tasks::Delegation],
     tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
 ) -> Vec<gitterm_gpui_chat::model::roster::RosterEntry> {
-    project_roster(tasks, workers, tab, |_| {})
+    project_roster(tasks, workers, tab, &HashMap::new(), |_| {})
 }
 
 fn project_roster(
     tasks: &[gitterm_core::tasks::TaskRecord],
     workers: &[gitterm_core::tasks::Delegation],
     tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
+    queued_limit_labels: &HashMap<String, String>,
     mut stopped_task: impl FnMut(&str),
 ) -> Vec<gitterm_gpui_chat::model::roster::RosterEntry> {
     use gitterm_core::delegations::WorkerTab;
-    use gitterm_core::tasks::{DelegationChild, DelegationKind, DelegationStatus, TaskLifecycle};
+    use gitterm_core::tasks::{
+        DelegationChild, DelegationKind, DelegationStatus, HarnessKind, TaskLifecycle,
+    };
     use gitterm_gpui_chat::model::roster::{RosterEntry, WorkerState};
     let stamp = |s: &str| {
         gitterm_core::work::summary::parse_stamp(s)
@@ -9151,7 +9169,39 @@ fn project_roster(
             {
                 stopped_task(id);
             }
+            let session_started = match (&worker.child, state) {
+                (
+                    DelegationChild::TaskSession {
+                        task_session_id: Some(id),
+                        ..
+                    },
+                    WorkerState::Running | WorkerState::Waiting,
+                ) => task
+                    .and_then(|task| {
+                        task.sessions
+                            .iter()
+                            .rev()
+                            .find(|s| s.task_session_id == *id)
+                    })
+                    .and_then(|session| stamp(&session.created_at)),
+                _ => None,
+            };
+            let queued_limit_label = (state == WorkerState::Queued)
+                .then(|| queued_limit_labels.get(&worker.delegation_id))
+                .flatten()
+                .filter(|_| match &worker.child {
+                    DelegationChild::TaskSession { preset_name: Some(preset), .. } => task
+                        .filter(|task| !has_newer_worker && task.lifecycle == TaskLifecycle::Queued)
+                        .and_then(|task| task.harness.as_ref())
+                        .is_some_and(|harness| {
+                            matches!(&harness.kind, HarnessKind::TerminalPreset { preset_name } if preset_name == preset)
+                        }),
+                    DelegationChild::TaskSession { preset_name: None, .. } => false,
+                    _ => true,
+                })
+                .cloned();
             Some(RosterEntry {
+                queued_limit_label,
                 id: format!("dlg:{}", worker.delegation_id),
                 name,
                 model,
@@ -9171,15 +9221,17 @@ fn project_roster(
                     })
                     .unwrap_or_default(),
                 state,
-                started_at_ms: stamp(
-                    if !matches!(worker.child, DelegationChild::TaskSession { .. })
-                        && worker.status == DelegationStatus::Running
-                    {
-                        &worker.updated_at
-                    } else {
-                        &worker.created_at
-                    },
-                ),
+                started_at_ms: session_started.or_else(|| {
+                    stamp(
+                        if !matches!(worker.child, DelegationChild::TaskSession { .. })
+                            && worker.status == DelegationStatus::Running
+                        {
+                            &worker.updated_at
+                        } else {
+                            &worker.created_at
+                        },
+                    )
+                }),
                 ended_at_ms: (!live).then(|| stamp(&worker.updated_at)).flatten(),
                 duration_ms: None,
                 tokens: None,
@@ -9592,6 +9644,56 @@ mod tests {
                 .ended_at_ms
                 .is_some()
         );
+    }
+
+    #[test]
+    fn roster_uses_scheduler_label_then_times_the_linked_worker_session() {
+        use gitterm_core::{
+            delegations::WorkerTab,
+            tasks::{HarnessKind, HarnessSelection, TaskLifecycle},
+        };
+        use gitterm_gpui_chat::model::roster::elapsed_text;
+        let source = tempfile::tempdir().unwrap();
+        let mut document = roster_fixture(source.path());
+        let worker = document.delegations.swap_remove(14);
+        let labels = HashMap::from([(
+            worker.delegation_id.clone(),
+            "queued: Codex limit".to_owned(),
+        )]);
+        document.tasks[0].lifecycle = TaskLifecycle::Queued;
+        document.tasks[0].harness = Some(HarnessSelection {
+            kind: HarnessKind::TerminalPreset {
+                preset_name: "Codex".into(),
+            },
+            model: None,
+        });
+        let queued = project_roster(
+            &document.tasks,
+            std::slice::from_ref(&worker),
+            |_| WorkerTab::Closed,
+            &labels,
+            |_| {},
+        );
+        assert_eq!(elapsed_text(&queued[0], 0), "queued: Codex limit");
+
+        document.tasks[0].lifecycle = TaskLifecycle::Running;
+        document.tasks[0].sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "task_session_id": "child",
+                "label": "Codex",
+                "created_at": "2026-01-01T00:01:00Z",
+                "updated_at": "2026-01-01T00:02:00Z"
+            }))
+            .unwrap(),
+        );
+        let running = project_roster(
+            &document.tasks,
+            &[worker],
+            |_| WorkerTab::Working,
+            &labels,
+            |_| {},
+        );
+        assert_eq!(elapsed_text(&running[0], 1_767_225_670_000), "10.0s");
     }
 
     #[test]

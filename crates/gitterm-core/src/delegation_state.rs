@@ -176,6 +176,7 @@ pub struct State {
     callers: HashMap<String, (Caller, Authority)>,
     checks: HashMap<String, RequestId>,
     reserved: HashSet<String>,
+    queued_limit_labels: HashMap<String, String>,
     // Terminal/cancelled attempts stay settled even if their store write failed.
     // A rerun gets a fresh durable delegation ID and new policy admission.
     settled: HashSet<String>,
@@ -185,7 +186,22 @@ pub struct State {
     submitting: HashMap<usize, (RequestId, Vec<String>)>,
 }
 
+fn codex_queue_label(policy: &crate::plan_limits::PolicyEvaluation) -> String {
+    use crate::plan_limits::{queued_limit_text, Provider};
+    let now = chrono::Utc::now().timestamp();
+    queued_limit_text(
+        Provider::Codex,
+        policy.launch_hold_reset(Provider::Codex, now),
+        now,
+        &chrono::Local,
+    )
+}
+
 impl State {
+    pub fn queued_limit_labels(&self) -> &HashMap<String, String> {
+        &self.queued_limit_labels
+    }
+
     pub fn pending_start(&self, id: &str) -> Option<RequestId> {
         self.checks.get(id).copied()
     }
@@ -333,12 +349,18 @@ impl State {
                         eligible.push(d.clone());
                     }
                 }
-                for id in delegations::runs_to_start(
+                self.queued_limit_labels.clear();
+                let mut label = None;
+                for id in delegations::runs_to_start_with_holds(
                     &eligible,
                     &occupied,
                     max_concurrent,
                     policy,
                     running_workers,
+                    |id| {
+                        let text = label.get_or_insert_with(|| codex_queue_label(policy));
+                        self.queued_limit_labels.insert(id.to_owned(), text.clone());
+                    },
                 ) {
                     let d = delegations.iter().find(|d| d.delegation_id == id).unwrap();
                     let new = match delegations::rerun_delegation(d) {
@@ -397,14 +419,19 @@ impl State {
                     }];
                 }
                 let occupied: HashSet<_> = self.reserved.union(running).collect();
-                if occupied.len() > max_concurrent.max(1)
-                    || !policy.allows_start(
+                let slots_full = occupied.len() > max_concurrent.max(1);
+                let plan_held = !slots_full
+                    && !policy.allows_start(
                         crate::plan_limits::Provider::Codex,
                         running_workers > 0 || occupied.iter().any(|other| *other != id),
                         delegation.options.user_model_choice,
-                    )
-                {
+                    );
+                if slots_full || plan_held {
                     self.reserved.remove(id);
+                    if plan_held {
+                        self.queued_limit_labels
+                            .insert(id.clone(), codex_queue_label(policy));
+                    }
                     return vec![Effect::Refresh(id.clone())];
                 }
                 vec![Effect::Start(id.clone())]
@@ -452,6 +479,7 @@ impl State {
                 self.reserved.remove(id);
                 self.checks.remove(id);
                 self.activity.remove(id);
+                self.queued_limit_labels.remove(id);
                 for held in self.held.values_mut() {
                     held.retain(|s| s.delegation_id != *id);
                 }

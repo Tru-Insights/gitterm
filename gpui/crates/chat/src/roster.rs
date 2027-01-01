@@ -86,8 +86,8 @@ pub(crate) fn render(
     cx: &mut gpui::Context<crate::ChatView>,
 ) -> impl gpui::IntoElement {
     use gpui::{
-        AppContext, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
-        rgb,
+        AppContext, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div,
+        prelude::FluentBuilder, px, rgb,
     };
     use gpui_component::button::Button;
     let palette = appearance.palette();
@@ -98,12 +98,15 @@ pub(crate) fn render(
                 && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
         })
         .collect();
-    let visible_ids: std::collections::HashSet<_> =
-        rows.iter().map(|row| row.id.as_str()).collect();
-    clocks.retain(|id, _| visible_ids.contains(id.as_str()));
+    let clock_ids: std::collections::HashSet<_> = rows
+        .iter()
+        .filter(|row| row.state != WorkerState::Queued)
+        .map(|row| row.id.as_str())
+        .collect();
+    clocks.retain(|id, _| clock_ids.contains(id.as_str()));
     for row in input
         .iter()
-        .filter(|entry| visible_ids.contains(entry.id.as_str()))
+        .filter(|entry| clock_ids.contains(entry.id.as_str()))
     {
         if let Some(clock) = clocks.get(&row.id) {
             clock.update(cx, |clock, cx| clock.set(row.clone(), cx));
@@ -248,8 +251,10 @@ pub(crate) fn render(
                                     let id = row.id.clone();
                                     move || format!("roster-meta-{id}")
                                 })
-                                .whitespace_nowrap()
-                                .child(clocks[&row.id].clone()),
+                                .when(row.state == WorkerState::Queued, |meta| {
+                                    meta.min_w_0().whitespace_normal().child(row.elapsed)
+                                })
+                                .children(clocks.get(&row.id).cloned()),
                         )
                         .children(show_dismiss.then(|| {
                             Button::new(gpui::SharedString::from(format!(
@@ -340,6 +345,7 @@ mod clock_tests {
             duration_ms: None,
             tokens: None,
             recovery_held: false,
+            queued_limit_label: None,
             sequence: 0,
         };
         let clock = cx.new(|cx| Clock::new(row.clone(), cx));

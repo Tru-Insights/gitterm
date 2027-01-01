@@ -1477,6 +1477,10 @@ message WatchTasksEvent {
   TaskDurableChanges durable_changes = 9;
   // Retained for older task feeds. The current agent leaves this empty.
   repeated string archive_busy_task_ids = 10;
+  // Full set of current plan-limit labels for queued task IDs.
+  map<string, string> queued_limit_labels = 11;
+  // The equivalent for headless reviews and consults, keyed by delegation ID.
+  map<string, string> queued_delegation_limit_labels = 12;
 }
 message TaskDurableChanges {
   repeated TaskStoreRow tasks = 1;

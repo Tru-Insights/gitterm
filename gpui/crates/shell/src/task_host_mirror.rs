@@ -75,6 +75,8 @@ impl Decision {
                 mcp_ready: false,
                 link_generation: String::new(),
                 workers: vec![],
+                queued_limit_labels: Default::default(),
+                queued_delegation_limit_labels: Default::default(),
                 revision: None,
                 progress: Default::default(),
                 progress_views: Default::default(),
@@ -89,6 +91,8 @@ pub(super) struct Mirror {
     pub mcp_ready: bool,
     pub link_generation: String,
     pub workers: Vec<TaskWorkerRow>,
+    queued_limit_labels: std::collections::HashMap<String, String>,
+    queued_delegation_limit_labels: std::collections::HashMap<String, String>,
     revision: Option<u64>,
     progress: std::collections::HashMap<String, TaskProgressRow>,
     progress_views: std::collections::HashMap<String, std::collections::HashSet<gpui::EntityId>>,
@@ -120,7 +124,10 @@ pub(crate) struct DurableStoreChanged(
     pub(crate) Option<gitterm_core::remote::protocol::v6::TaskDurableChanges>,
 );
 impl gpui::EventEmitter<DurableStoreChanged> for TaskHostOwner {}
-pub(crate) struct MirrorWorkersChanged;
+#[derive(Default)]
+pub(crate) struct MirrorWorkersChanged {
+    pub queue_labels_only: bool,
+}
 impl gpui::EventEmitter<MirrorWorkersChanged> for TaskHostOwner {}
 
 pub(super) fn hello() -> Hello {
@@ -382,7 +389,7 @@ impl TaskHostOwner {
                                     let error = result.and_then(Result::err);
                                     let _ = owner.update(cx, |owner, cx| {
                                         if owner.clear_worker_snapshot() {
-                                            cx.emit(MirrorWorkersChanged);
+                                            cx.emit(MirrorWorkersChanged::default());
                                         }
                                         owner.clear_progress(cx);
                                         if let Some(error) = &error {
@@ -596,7 +603,11 @@ impl TaskHostOwner {
 
     pub(super) fn clear_worker_snapshot(&mut self) -> bool {
         self.mirror.as_mut().is_some_and(|mirror| {
-            let had_workers = !mirror.workers.is_empty();
+            let had_workers = !mirror.workers.is_empty()
+                || !mirror.queued_limit_labels.is_empty()
+                || !mirror.queued_delegation_limit_labels.is_empty();
+            mirror.queued_delegation_limit_labels.clear();
+            mirror.queued_limit_labels.clear();
             mirror.workers.clear();
             mirror.revision = None;
             had_workers
@@ -604,6 +615,20 @@ impl TaskHostOwner {
     }
     pub(crate) fn mirror_worker_rows(&self) -> Option<&[TaskWorkerRow]> {
         self.mirror.as_ref().map(|mirror| mirror.workers.as_slice())
+    }
+
+    pub(crate) fn queued_limit_labels(&self) -> Option<&std::collections::HashMap<String, String>> {
+        self.mirror
+            .as_ref()
+            .map(|mirror| &mirror.queued_limit_labels)
+    }
+
+    pub(crate) fn queued_delegation_limit_labels(
+        &self,
+    ) -> Option<&std::collections::HashMap<String, String>> {
+        self.mirror
+            .as_ref()
+            .map(|mirror| &mirror.queued_delegation_limit_labels)
     }
 
     pub(super) fn worker_snapshot(
@@ -625,9 +650,15 @@ impl TaskHostOwner {
             return;
         }
         let workers_changed = mirror.revision.is_none() || mirror.workers != snapshot.workers;
+        let queue_labels_changed = mirror.queued_limit_labels != snapshot.queued_limit_labels
+            || mirror.queued_delegation_limit_labels != snapshot.queued_delegation_limit_labels;
         mirror.revision = Some(snapshot.revision);
         if workers_changed {
             mirror.workers = snapshot.workers;
+        }
+        if queue_labels_changed {
+            mirror.queued_limit_labels = snapshot.queued_limit_labels;
+            mirror.queued_delegation_limit_labels = snapshot.queued_delegation_limit_labels;
         }
         let mut mcp_ready_changed = false;
         if !snapshot.subsystems.is_empty() {
@@ -646,8 +677,10 @@ impl TaskHostOwner {
         if store_changed {
             cx.emit(DurableStoreChanged(snapshot.durable_changes));
         }
-        if workers_changed {
-            cx.emit(MirrorWorkersChanged);
+        if workers_changed || queue_labels_changed {
+            cx.emit(MirrorWorkersChanged {
+                queue_labels_only: !workers_changed && !store_changed && !mcp_ready_changed,
+            });
         }
         if workers_changed || store_changed || mcp_ready_changed {
             cx.notify();
@@ -730,7 +763,7 @@ impl TaskHostOwner {
             cx.refresh_windows();
         }
         if self.clear_worker_snapshot() {
-            cx.emit(MirrorWorkersChanged);
+            cx.emit(MirrorWorkersChanged::default());
         }
         self.clear_progress(cx);
         if let Some(mirror) = &mut self.mirror {

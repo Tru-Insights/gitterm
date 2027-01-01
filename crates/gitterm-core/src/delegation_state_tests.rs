@@ -460,6 +460,42 @@ fn manual_send_deduplicates_and_does_not_follow_a_rebound_parent() {
 }
 
 #[test]
+fn queued_consult_shows_only_a_policy_hold() {
+    let mut state = State::default();
+    let mut policy = evaluate_policy(&PlanLimitsFile::default(), 1_800_000_000);
+    policy.policy.codex.burst.held = true;
+    let mut records = [record("queued"), record("explicit")];
+    records[1].options.user_model_choice = true;
+    for delegation in &records {
+        stored(&mut state, &delegation.delegation_id);
+    }
+    let callers = HashMap::from([("caller".into(), caller())]);
+    let running = HashSet::new();
+    let effects = state.reduce(Intent::Admit {
+        delegations: &records,
+        running: &running,
+        callers: &callers,
+        max_concurrent: 1,
+        policy: &policy,
+        running_workers: 0,
+    });
+    assert_eq!(starts(&effects), ["explicit"]);
+    assert_eq!(
+        state.queued_limit_labels(),
+        &HashMap::from([("queued".to_owned(), "queued: Codex limit".to_owned())])
+    );
+    state.reduce(Intent::Admit {
+        delegations: &records,
+        running: &running,
+        callers: &callers,
+        max_concurrent: 1,
+        policy: &policy,
+        running_workers: 0,
+    });
+    assert!(state.queued_limit_labels().is_empty());
+}
+
+#[test]
 fn burst_policy_accounts_for_existing_workers_and_same_batch_admissions() {
     let mut policy = evaluate_policy(&PlanLimitsFile::default(), 1_800_000_000);
     policy.policy.codex.burst.busy = true;

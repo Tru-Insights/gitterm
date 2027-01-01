@@ -82,9 +82,6 @@ impl TaskHost {
             filtered = all.iter().filter(|d| allowed(d)).cloned().collect();
             &filtered
         };
-        if delegations.is_empty() {
-            return Vec::new();
-        }
         self.delegations.reduce(Intent::Admit {
             delegations,
             running: capacity.running,

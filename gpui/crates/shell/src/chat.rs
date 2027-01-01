@@ -369,6 +369,7 @@ pub(crate) struct RosterInputs {
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: HashMap<String, gitterm_core::delegations::WorkerTab>,
     pub archive_candidates: HashSet<String>,
+    pub queued_limit_labels: HashMap<String, String>,
 }
 impl RosterInputs {
     pub fn changed(
@@ -377,9 +378,14 @@ impl RosterInputs {
         tasks: &[(usize, &gitterm_core::tasks::TaskRecord)],
         tabs: HashMap<&str, gitterm_core::delegations::WorkerTab>,
         archive_candidates: HashSet<&str>,
+        queued_limit_labels: HashMap<&str, &str>,
     ) -> Option<Self> {
         if previous.is_some_and(|previous| {
             previous.ready
+                && previous.queued_limit_labels.len() == queued_limit_labels.len()
+                && queued_limit_labels.iter().all(|(id, label)| {
+                    previous.queued_limit_labels.get(*id).map(String::as_str) == Some(*label)
+                })
                 && previous.archive_candidates.len() == archive_candidates.len()
                 && archive_candidates
                     .iter()
@@ -402,6 +408,10 @@ impl RosterInputs {
         Some(Self {
             ready: true,
             archive_candidates: archive_candidates.into_iter().map(str::to_owned).collect(),
+            queued_limit_labels: queued_limit_labels
+                .into_iter()
+                .map(|(id, label)| (id.to_owned(), label.to_owned()))
+                .collect(),
             workers: workers.iter().copied().cloned().collect(),
             tasks: tasks.iter().map(|(_, task)| (*task).clone()).collect(),
             tabs: tabs
@@ -433,6 +443,7 @@ impl RosterInputs {
                 .collect(),
             workers: workers.to_vec(),
             archive_candidates: HashSet::new(),
+            queued_limit_labels: HashMap::new(),
             tabs: workers
                 .iter()
                 .map(|worker| (worker.delegation_id.clone(), tab(worker)))
@@ -454,10 +465,11 @@ impl RosterProjection {
         tasks: &[gitterm_core::tasks::TaskRecord],
         workers: &[gitterm_core::tasks::Delegation],
         archive_candidates: &HashSet<String>,
+        queued_limit_labels: &HashMap<String, String>,
         tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
     ) -> Self {
         let mut archive_ids = Vec::new();
-        let rows = crate::project_roster(tasks, workers, &tab, |id| {
+        let rows = crate::project_roster(tasks, workers, &tab, queued_limit_labels, |id| {
             if archive_candidates.contains(id) {
                 archive_ids.push(id.to_owned());
             }

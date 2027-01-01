@@ -1,7 +1,7 @@
 //! Worker launch/publication, queue promotion and birth-checked final closure.
 use super::{workers_state::Launched, *};
 use crate::{
-    plan_limits::Provider,
+    plan_limits::{queued_limit_text, Provider},
     preview::service::{Access, Class},
     settings::DesktopSettings,
     task_commands::{SessionLaunch, TaskMutationFacts, TaskPreset},
@@ -1237,7 +1237,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let limit = context.settings.max_concurrent_local_tasks.max(1);
         let mut usage: Option<WorkerUsage> = None;
         let mut may_fill_slots = self.may_fill_worker_slots(limit);
-        for _ in 0..queued {
+        for remaining in (1..=queued).rev() {
             let slots = if may_fill_slots {
                 usage
                     .get_or_insert_with(|| self.working_worker_usage())
@@ -1247,8 +1247,14 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 // No finality decision can make the upper bound reach the limit.
                 0
             };
-            let entry = match self.host.next_queued_launch(slots, limit) {
-                Promotion::Stop => break,
+            let mut entry = match self.host.next_queued_launch(slots, limit) {
+                Promotion::Stop => {
+                    // These entries did not reach the plan check this pass.
+                    for waiting in self.host.launch_queue_mut().iter_mut().take(remaining) {
+                        waiting.limit_label = None;
+                    }
+                    break;
+                }
                 Promotion::Skip => continue,
                 Promotion::Start(entry) => entry,
             };
@@ -1265,6 +1271,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                         .origin
                         .policy_blocked(&evaluation, provider, parallel, user_choice)
                 };
+                let now = chrono::Utc::now().timestamp();
+                let reset = evaluation.launch_hold_reset(provider, now);
                 let held = match (blocked(false), blocked(true)) {
                     (true, true) => true,
                     (false, false) => false,
@@ -1286,6 +1294,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     }
                 };
                 if held {
+                    entry.limit_label =
+                        Some(queued_limit_text(provider, reset, now, &chrono::Local));
                     // Let other providers take an available slot.
                     self.host.launch_queue_mut().push(entry);
                     continue;

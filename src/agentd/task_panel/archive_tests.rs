@@ -232,6 +232,7 @@ fn archive_stopped_safety_checks_each_busy_source() {
         last_tab: false,
     }];
     let queue = [gitterm_core::task_host::QueuedTaskLaunch {
+        limit_label: None,
         task_id: "fixture-4".into(),
         preset_idx: None,
         origin: gitterm_core::task_commands::TaskLaunchOrigin::User,

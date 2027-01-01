@@ -697,10 +697,13 @@ impl ChatView {
             && (self.composer_state.streaming
                 || !self.timed_cards.is_empty()
                 || (self.roster_open
-                    && self
-                        .roster
-                        .iter()
-                        .any(|row| row.state.is_live() && !self.roster_hidden.contains(&row.id))));
+                    && self.roster.iter().any(|row| {
+                        matches!(
+                            row.state,
+                            roster::WorkerState::Running | roster::WorkerState::Waiting
+                        ) && row.started_at_ms.is_some()
+                            && !self.roster_hidden.contains(&row.id)
+                    })));
         if !live {
             self.activity_tick = None;
         } else if self.activity_tick.is_none() {
