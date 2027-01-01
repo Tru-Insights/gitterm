@@ -102,6 +102,10 @@ impl WorkersState {
     pub fn worker_id(&self, session: &str) -> Option<&str> {
         self.launched.get(session).map(|worker| worker.id.as_str())
     }
+    pub fn live_task_caller(&self, session: &str) -> Option<&session::Target> {
+        let worker = self.launched.get(session)?;
+        (!worker.exited && !worker.closing).then_some(&worker.target)
+    }
     pub fn needs_input(&self, session: &str) -> bool {
         self.launched
             .get(session)

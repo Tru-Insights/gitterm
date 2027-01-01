@@ -542,6 +542,17 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
                 .code(),
             tonic::Code::PermissionDenied
         );
+        let rollouts = root.join(".codex/sessions/2026/01/01");
+        fs::create_dir_all(&rollouts).unwrap();
+        let metadata = json!({"type":"session_meta","payload":{"id":"fixture-acp-session",
+            "cwd": checkout, "originator":"codex_cli_rs","source":"cli"}});
+        let user = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Synthetic Codex question"}]}});
+        fs::write(
+            rollouts.join("rollout-fixture.jsonl"),
+            format!("{metadata}\n{user}\n"),
+        )
+        .unwrap();
         task_owner = crate::agentd::task_host::AgentTaskHost::start_find_fixture(
             &desktop,
             &store,
@@ -549,6 +560,9 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
             &host,
         )
         .unwrap();
+        task_owner
+            .wait_for_fixture_chat("codex:fixture-acp-session")
+            .await;
         let proxy_session = assert_proxy_tools_use_destination(
             &host,
             &task_owner,
@@ -879,6 +893,23 @@ async fn assert_proxy_tools_use_destination(
     assert!(
         limits.get("result").is_some() && limits["result"]["isError"] != true,
         "{limits}"
+    );
+    let (_, listed) = post_task_proxy(host, tool(7, "chat_list", json!({})), session_header).await;
+    assert_eq!(
+        listed["result"]["structuredContent"]["chats"][0]["source"]["chat_id"],
+        "codex:fixture-acp-session",
+        "{listed}"
+    );
+    let (_, read) = post_task_proxy(
+        host,
+        tool(8, "chat_read", json!({"id":"codex:fixture-acp-session"})),
+        session_header,
+    )
+    .await;
+    assert_eq!(
+        read["result"]["structuredContent"]["page"]["messages"][0]["text"],
+        "Synthetic Codex question",
+        "{read}"
     );
     let create = |path: &Path| json!({"title":"fixture","objective":"Synthetic task","workspace_name":"Fixture","repository_path":path});
     let (_, refused) =

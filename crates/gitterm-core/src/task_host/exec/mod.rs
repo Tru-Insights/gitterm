@@ -163,7 +163,7 @@ pub trait CallerFacts: Send + Sync {
     fn authorize_caller<'a>(&'a self, session_uid: &'a str) -> ExecFuture<'a, Caller> {
         Box::pin(async move { self.caller(session_uid) })
     }
-    /// Bind a task MCP request to its exact ACP runtime and catalog workspace.
+    /// Bind a task MCP request to its catalog workspace and ACP generation, if any.
     fn authorize_task_caller<'a>(
         &'a self,
         session_uid: &'a str,

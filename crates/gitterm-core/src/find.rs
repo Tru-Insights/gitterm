@@ -10,6 +10,9 @@ use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+#[cfg(feature = "agent-host")]
+pub mod chat_pages;
+
 /// Bytes read from the end of a transcript for the preview tail.
 const TAIL_READ_BYTES: u64 = 128 * 1024;
 /// Messages shown in the preview tail.

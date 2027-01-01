@@ -58,11 +58,11 @@ impl CommandReply {
     }
 }
 
-/// ACP identity admitted by the agent proxy for this specific request.
+/// Caller identity admitted for this specific task request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCallerAdmission {
     pub session_uid: String,
-    pub runtime_generation: String,
+    pub runtime_generation: Option<String>,
     pub workspace_uid: String,
 }
 

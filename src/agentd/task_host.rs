@@ -455,6 +455,24 @@ impl AgentTaskHost {
         .expect("fixture task request never queued");
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn wait_for_fixture_chat(&self, id: &str) {
+        let (source, _) = self.find_source().unwrap();
+        let mut updates = source.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            updates.wait_for(|snapshot| snapshot.position_by_id(id).is_some()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "fixture Find row {id} never published: {:?}",
+                self.prs().read(|snapshot| snapshot.error.clone())
+            )
+        })
+        .unwrap();
+    }
+
     #[cfg(unix)]
     pub(super) fn start_preview(
         desktop_root: &Path,
@@ -920,6 +938,10 @@ impl AgentTaskHost {
         }
         let driver_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
         #[cfg(target_os = "macos")]
+        let chat_jobs = Arc::new(tokio::sync::Semaphore::new(2));
+        #[cfg(target_os = "macos")]
+        let chat_callers = task_descriptor.callers.clone();
+        #[cfg(target_os = "macos")]
         let update_drain = owner.update_drain.clone();
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
@@ -935,6 +957,17 @@ impl AgentTaskHost {
                 tokio::select! {
                     envelope = input.recv() => {
                         let Some(envelope) = envelope else { break };
+                        #[cfg(target_os = "macos")]
+                        if matches!(envelope.operation, TaskControlOperation::ChatList(_) | TaskControlOperation::ChatRead(_)) {
+                            if let Some(owner) = weak.upgrade() {
+                                super::chat_tools::dispatch(
+                                    envelope, &owner, &executor, &chat_callers, &chat_jobs,
+                                );
+                            } else {
+                                envelope.reply.send(Err("Chat tools are unavailable".into()));
+                            }
+                            continue;
+                        }
                         use gitterm_core::preview::service::{classify_operation, preview_notice, Access};
                         let class = classify_operation(&envelope.operation);
                         if preview && !matches!(envelope.operation, TaskControlOperation::Create(_))
@@ -1249,6 +1282,11 @@ impl AgentTaskHost {
             .unwrap()
             .as_ref()
             .map(|runtime| (runtime.find.clone(), runtime.cancel.clone()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn chat_tools_local(&self) -> Option<Arc<LocalHost>> {
+        self.local.upgrade()
     }
 
     fn prs(&self) -> Arc<gitterm_core::work::pr_watch::LivePrs> {
@@ -2370,6 +2408,26 @@ impl AgentCallerFacts {
         }
         Ok(workspace)
     }
+
+    fn legacy_chat(local: &LocalHost, uid: &str) -> Result<(Caller, Option<String>), String> {
+        let snapshot = local
+            .workspace_catalog()
+            .ok_or("workspace catalog unavailable")?
+            .snapshot()
+            .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
+        let chat = local
+            .agent_chats()
+            .into_iter()
+            .find(|chat| !chat.is_acp && chat.session_uid == uid)
+            .ok_or("The agent chat caller is closed or unknown")?;
+        let rows = snapshot
+            .phone_rows
+            .as_ref()
+            .map_err(|error| format!("{error:?}"))?;
+        let workspace = Self::legacy_workspace(local, &chat, rows)?;
+        let caller = Self::caller_from_chat(chat, None, workspace)?;
+        Ok((caller, workspace.workspace_uid.clone()))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2460,27 +2518,17 @@ impl CallerFacts for AgentCallerFacts {
         #[cfg(target_os = "macos")]
         {
             let local = self.local.upgrade().ok_or("agent shutting down")?;
-            let snapshot = local
-                .workspace_catalog()
-                .ok_or("workspace catalog unavailable")?
-                .snapshot()
-                .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
             if let Some((chat, generation)) = local.live_acp_caller(_uid)? {
+                let snapshot = local
+                    .workspace_catalog()
+                    .ok_or("workspace catalog unavailable")?
+                    .snapshot()
+                    .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
                 let catalog = super::local_host::acp::catalog::Catalog::new(&snapshot)?;
                 let workspace = local.acp_caller_owner(&catalog, &chat, false)?;
                 return Self::caller_from_chat(chat, Some(&generation), workspace);
             }
-            let chat = local
-                .agent_chats()
-                .into_iter()
-                .find(|chat| !chat.is_acp && chat.session_uid == _uid)
-                .ok_or("The agent chat caller is closed or unknown")?;
-            let rows = snapshot
-                .phone_rows
-                .as_ref()
-                .map_err(|error| format!("{error:?}"))?;
-            let workspace = Self::legacy_workspace(&local, &chat, rows)?;
-            Self::caller_from_chat(chat, None, workspace)
+            Self::legacy_chat(&local, _uid).map(|(caller, _)| caller)
         }
         #[cfg(not(target_os = "macos"))]
         Err("workspace catalog unavailable".into())
@@ -2510,14 +2558,24 @@ impl CallerFacts for AgentCallerFacts {
                         let caller = Self::caller_from_chat(chat, Some(&generation), &workspace)?;
                         let admission = gitterm_core::task_mcp::TaskCallerAdmission {
                             session_uid: uid,
-                            runtime_generation: generation,
+                            runtime_generation: Some(generation),
                             workspace_uid: workspace
                                 .workspace_uid
                                 .ok_or("missing ACP workspace identity")?,
                         };
                         Ok((caller, Some(admission)))
                     }
-                    None => Self::new(local).caller(&uid).map(|caller| (caller, None)),
+                    None => {
+                        let (caller, workspace_uid) = Self::legacy_chat(&host, &uid)?;
+                        let admission = workspace_uid.map(|workspace_uid| {
+                            gitterm_core::task_mcp::TaskCallerAdmission {
+                                session_uid: uid,
+                                runtime_generation: None,
+                                workspace_uid,
+                            }
+                        });
+                        Ok((caller, admission))
+                    }
                 }
             })
             .await
