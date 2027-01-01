@@ -230,7 +230,7 @@ fn fresh_local_agent_start_uses_the_queued_desktop_settings(cx: &mut TestAppCont
     let config: serde_json::Value = serde_json::from_str(start_json).unwrap();
     assert_eq!(config.get("model"), Some(&serde_json::Value::Null));
     assert_eq!(config["effort"], "high");
-    assert_eq!(config["permission_mode"], "default");
+    assert_eq!(config["permission_mode"], "auto");
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(f.store.root().join("workspaces.json")).unwrap())
             .unwrap();

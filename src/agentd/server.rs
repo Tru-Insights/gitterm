@@ -6926,12 +6926,14 @@ pub(super) mod tests {
             Some("provider-session")
         );
         assert_eq!(saved_chat_records(root.path()), confirmed);
-        let launches = spawned.lock().unwrap();
-        let prompt = launches[0].2.guidelines_content.as_deref().unwrap();
+        let prompt = spawned.lock().unwrap()[0]
+            .2
+            .guidelines_content
+            .clone()
+            .unwrap();
         assert!(prompt.contains(&notes_line(&moved_home, "This chat's notes")));
         assert!(prompt.contains(&notes_line(root.path(), "Previous notes for this chat")));
         assert!(!moved_home.exists());
-        drop(launches);
 
         commands
             .send(ClaudeChatClientMessage {

@@ -854,7 +854,7 @@ fn remote_fresh_start_uses_the_queued_desktop_settings(cx: &mut gpui::TestAppCon
     let config: serde_json::Value = serde_json::from_str(start_json).unwrap();
     assert_eq!(config["model"], "sonnet");
     assert_eq!(config.get("effort"), Some(&serde_json::Value::Null));
-    assert_eq!(config["permission_mode"], "default");
+    assert_eq!(config["permission_mode"], "auto");
     opened(&stream, 0, false);
     receive_command(&mut stream, cx);
     detach(&pane, stream, &f, cx);
