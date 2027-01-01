@@ -45,6 +45,8 @@ pub mod worker_terminals;
 mod attention_service;
 mod browser_host;
 #[cfg(target_os = "macos")]
+mod chat_tools;
+#[cfg(target_os = "macos")]
 mod find_service;
 #[cfg(all(feature = "find-test-fixture", target_os = "macos"))]
 pub use find_service::fixture::FindFixture;

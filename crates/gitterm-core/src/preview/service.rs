@@ -184,6 +184,8 @@ pub fn classify_operation(operation: &crate::task_mcp::TaskControlOperation) -> 
     use crate::task_mcp::TaskControlOperation as Op;
     match operation {
         Op::PlanLimits => class("plan_limits", Access::Read),
+        Op::ChatList(_) => class("chat_list", Access::Read),
+        Op::ChatRead(_) => class("chat_read", Access::Read),
         // Content goes to the caller's chat; the host keeps it unsaved in preview.
         Op::HtmlRender(_) => class("html_render", Access::Read),
         Op::List(_) => class("task_list", Access::Read),

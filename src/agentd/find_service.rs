@@ -399,14 +399,6 @@ fn exact_page(
     };
     let projects = snapshot.transcript_home.join(".claude/projects");
     let mut remaining: HashSet<_> = query.ids.iter().map(String::as_str).collect();
-    let scoped = query
-        .scoped
-        .then(|| {
-            newest_positions(snapshot, &query.scope, cancelled, |id| {
-                remaining.contains(id)
-            })
-        })
-        .transpose()?;
     for id in &query.ids {
         if cancelled.is_cancelled() {
             return Err(Status::cancelled("Find query cancelled"));
@@ -414,9 +406,10 @@ fn exact_page(
         if !remaining.remove(id.as_str()) {
             continue;
         }
-        let position = match &scoped {
-            Some(positions) => positions.get(id.as_str()).copied(),
-            None => snapshot.position_by_id(id),
+        let position = if query.scoped {
+            scoped_exact_position(snapshot, &query.scope, id, cancelled, |_| true)?
+        } else {
+            snapshot.position_by_id(id)
         };
         if let Some(position) = position {
             response.entries.push(encode_row(snapshot, position)?);
@@ -438,6 +431,32 @@ fn exact_page(
     Ok(response)
 }
 
+pub(super) fn scoped_exact_position(
+    snapshot: &Snapshot,
+    scope: &Scope,
+    id: &str,
+    cancelled: &CancellationToken,
+    include: impl Fn(&gitterm_core::find::publication::Row) -> bool,
+) -> Result<Option<usize>, Status> {
+    let mut newest = None;
+    for &position in snapshot.positions_by_id(id) {
+        if cancelled.is_cancelled() {
+            return Err(Status::cancelled("Find exact lookup cancelled"));
+        }
+        let row = &snapshot.rows[position];
+        if row.in_scope(scope) && include(row) {
+            let entry = &snapshot.entries[position];
+            if newest.is_none_or(|old: usize| {
+                let old = &snapshot.entries[old];
+                entry.mtime > old.mtime || (entry.mtime == old.mtime && entry.path < old.path)
+            }) {
+                newest = Some(position);
+            }
+        }
+    }
+    Ok(newest)
+}
+
 fn encode_row(snapshot: &Snapshot, position: usize) -> Result<pb::FindEntry, Status> {
     let entry = &snapshot.entries[position];
     let row = &snapshot.rows[position];
@@ -455,6 +474,7 @@ fn encode_row(snapshot: &Snapshot, position: usize) -> Result<pb::FindEntry, Sta
         workspace_uid: row.links.workspace_uid.clone(),
         session_uid: row.links.session_uid.clone(),
         task_ids: row.links.task_ids.clone(),
+        owner_workspace_uid: row.links.owner_workspace_uid.clone(),
     })
 }
 

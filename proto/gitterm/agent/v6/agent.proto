@@ -2513,6 +2513,8 @@ message FindEntry {
   optional string workspace_uid = 6;
   optional string session_uid = 7;
   repeated string task_ids = 8;
+  // Explicit workspace owner. workspace_uid can instead be a folder match.
+  optional string owner_workspace_uid = 9;
 }
 
 message FindRecreateDirectoryRequest {

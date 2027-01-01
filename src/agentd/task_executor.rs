@@ -390,10 +390,12 @@ pub(super) async fn dispatch(
                 return;
             }
             Ok(caller) => {
-                if caller
+                let current = caller
                     .as_ref()
-                    .and_then(|(_, admission)| admission.as_ref())
-                    != envelope.admission.as_ref()
+                    .and_then(|(_, admission)| admission.as_ref());
+                if (envelope.admission.is_some()
+                    || current.is_some_and(|admission| admission.runtime_generation.is_some()))
+                    && current != envelope.admission.as_ref()
                 {
                     envelope.reply.send(Err(
                         "Task caller authorization changed while the request was queued".into(),
