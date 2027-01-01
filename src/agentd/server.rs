@@ -4421,6 +4421,15 @@ pub async fn serve_at(
             eprintln!("[agent] remove old terminal instructions: {error}");
         }
     }
+    {
+        let (root, desktop) = (config.store_dir.clone(), desktop_root.clone());
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || terminal_start::adopt_zsh_history(&root, &desktop))
+                .await?
+        {
+            eprintln!("[agent] bring over the terminal history: {error}");
+        }
+    }
     #[cfg(target_os = "macos")]
     let logs = {
         let root = config.store_dir.clone();

@@ -197,6 +197,8 @@ _gitterm_set_title
 [[ -f "{home}/.zshenv" ]] && source "{home}/.zshenv"
 [[ -f "{home}/.zprofile" ]] && source "{home}/.zprofile"
 [[ -f "{home}/.zshrc" ]] && source "{home}/.zshrc"
+# GitTerm ends its terminals without a clean exit, so save each command as it runs.
+[[ -o share_history ]] || setopt inc_append_history
 {codex_zsh_integration}
 if [[ -n "$GITTERM_STARTUP_CMD" ]]; then
     _gitterm_cmd="$GITTERM_STARTUP_CMD"

@@ -55,6 +55,40 @@ pub(super) fn remove_stale_instructions(root: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Bring over, once, the zsh history terminals kept while the desktop app
+/// hosted them, ahead of anything typed since. Call before any terminal starts.
+pub(super) fn adopt_zsh_history(root: &Path, desktop: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let old = desktop.join("zsh/.zsh_history");
+    let folder = root.join("zsh");
+    let current = folder.join(".zsh_history");
+    let adopted = folder.join(".history-adopted");
+    if old == current || adopted.try_exists()? {
+        return Ok(());
+    }
+    let read = |path: &Path| match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    };
+    let mut history = read(&old)?;
+    if history.is_empty() {
+        return Ok(());
+    }
+    if !history.ends_with(b"\n") {
+        history.push(b'\n');
+    }
+    history.extend(read(&current)?);
+    // A new temporary file is readable by its owner only, as zsh's own is.
+    let mut file = tempfile::NamedTempFile::new_in({
+        std::fs::create_dir_all(&folder)?;
+        &folder
+    })?;
+    file.write_all(&history)?;
+    file.persist(&current)?;
+    std::fs::write(adopted, b"")
+}
+
 /// The saved workspace a launch names by UID, or by name when it has no UID.
 /// A name two workspaces share could give a terminal the wrong settings.
 fn launch_workspace<'a>(
@@ -259,6 +293,33 @@ mod tests {
         remove_stale_instructions(root.path()).unwrap();
         assert!(!left.exists());
         assert!(root.path().join("token").exists());
+    }
+
+    #[test]
+    fn the_desktop_zsh_history_is_adopted_once_ahead_of_newer_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent, desktop) = (temp.path().join("agent"), temp.path().join("desktop"));
+        let current = agent.join("zsh/.zsh_history");
+        adopt_zsh_history(&agent, &desktop).unwrap();
+        assert!(!current.exists());
+        std::fs::create_dir_all(desktop.join("zsh")).unwrap();
+        // zsh histories are bytes, not UTF-8.
+        std::fs::write(desktop.join("zsh/.zsh_history"), b"old \x83\xff").unwrap();
+        std::fs::create_dir_all(agent.join("zsh")).unwrap();
+        std::fs::write(&current, b"new\n").unwrap();
+        adopt_zsh_history(&agent, &desktop).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"old \x83\xff\nnew\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&current).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Commands the user has since cleared stay cleared.
+        std::fs::write(&current, b"").unwrap();
+        adopt_zsh_history(&agent, &desktop).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"");
+        assert!(desktop.join("zsh/.zsh_history").exists());
     }
 
     #[test]
