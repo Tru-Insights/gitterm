@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
 pub(in crate::agentd) mod catalog;
+pub(super) mod records;
 use crate::agentd::protocol::v6::AcpAttention;
 #[cfg(target_os = "macos")]
 use crate::iced_retirement::try_iced_lifetime_lease as iced_quiescent;
@@ -913,11 +914,7 @@ impl LocalHost {
         Ok(())
     }
 
-    fn prune_acp_records(
-        &self,
-        records: &mut HashMap<String, Record>,
-        now: u64,
-    ) -> Result<(), String> {
+    fn prune_acp_records(&self, records: &mut Records, now: u64) -> Result<(), String> {
         let expired: Vec<_> = records
             .iter()
             .filter_map(|(id, row)| {
@@ -935,7 +932,9 @@ impl LocalHost {
             .filter_map(|id| records.remove(&id).map(|row| (id, row)))
             .collect();
         if let Err(error) = self.write_acp_records(records) {
-            records.extend(removed);
+            for (id, row) in removed {
+                records.insert(id, row);
+            }
             return Err(error);
         }
         Ok(())
@@ -982,11 +981,7 @@ impl LocalHost {
         self.commit_acp(&mut records, next)
     }
 
-    pub(super) fn commit_acp(
-        &self,
-        records: &mut HashMap<String, Record>,
-        record: Record,
-    ) -> Result<(), String> {
+    pub(super) fn commit_acp(&self, records: &mut Records, record: Record) -> Result<(), String> {
         let id = record.chat_id.clone();
         let previous = records
             .insert(id.clone(), record)

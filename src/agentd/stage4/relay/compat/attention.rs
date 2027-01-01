@@ -144,6 +144,7 @@ fn scope<'a>(id: String, rows: impl Iterator<Item = &'a HostWorkspace>) -> Snaps
         ))]),
         row_positions: Default::default(),
         phone_rows: Ok(Arc::from([])),
+        listed_chat_owners: Default::default(),
         task_workspaces: Err(crate::agentd::workspace_catalog::CatalogError::Inactive),
     };
     snapshot.index_workspace_rows();

@@ -1,5 +1,6 @@
 //! Local app link, persisted launch policy and delivery receipts.
 pub(super) mod acp;
+use acp::records::Records;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -253,7 +254,7 @@ pub struct LocalHost {
     pub proxy: McpProxy,
     app: Arc<AppLink>,
     link: Mutex<LinkState>,
-    records: Mutex<HashMap<String, Record>>,
+    records: Mutex<Records>,
     path: PathBuf,
     acp_path: PathBuf,
     acp_replay: Option<PathBuf>,
@@ -1964,7 +1965,7 @@ impl LocalHost {
         };
         let chat_id = attachment.opened.chat_id.clone();
         use std::collections::hash_map::Entry;
-        let save = match records.entry(chat_id.clone()) {
+        let save = match records.claude_entry(chat_id.clone()) {
             Entry::Vacant(entry) => {
                 // An adopted process may have reported Ready before it had a record.
                 let confirmed = attachment.chat.has_reported_ready();
@@ -1984,6 +1985,11 @@ impl LocalHost {
             }
             Entry::Occupied(mut entry) => {
                 let record = entry.get_mut();
+                if record.acp.is_some() {
+                    return Err(Status::already_exists(
+                        "chat ID belongs to an ACP registration",
+                    ));
+                }
                 if local && !from_workspace && !record.allowed_tools_set {
                     // Claude reads --allowedTools at launch. Save the owner's list for restore.
                     record.start.allowed_tools = start.allowed_tools;
@@ -2737,7 +2743,10 @@ impl ChatEventWatcher for LocalHost {
         after_reset: bool,
     ) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
-        let Some(record) = rows.get_mut(chat_id).filter(|record| record.is_durable()) else {
+        let Some(record) = rows
+            .get_mut(chat_id)
+            .filter(|record| record.acp.is_none() && record.is_durable())
+        else {
             return Ok(());
         };
         super::server::validate_claude_session_id(session_id)
@@ -2802,7 +2811,7 @@ impl ChatEventWatcher for LocalHost {
             }
         };
         let mut rows = self.records.lock().expect("registry poisoned");
-        let Some(record) = rows.get_mut(chat_id) else {
+        let Some(record) = rows.get_mut(chat_id).filter(|record| record.acp.is_none()) else {
             return;
         };
         let mut changed = false;

@@ -64,6 +64,8 @@ tempfile = "3"
 # Finds and quits an installed Iced desktop (src/iced_retirement.rs and the
 # agent's desktop install route).
 [target.'cfg(target_os = "macos")'.dependencies]
+# The agent reads provider-owned chat databases without a system SQLite or CLI.
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 notify = { version = "=8.2.2", default-features = false, features = ["macos_fsevent"] }
 # Use the same HTTP connector and Tokio adapter as tonic for relay health events.
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
