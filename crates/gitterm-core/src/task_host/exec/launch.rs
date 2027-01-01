@@ -51,6 +51,19 @@ enum WorkerObjective<'a> {
 
 const RESUME_PROMPT: &str = "The GitTerm agent restarted while you were working. Continue the task from where you stopped and report back as before.";
 
+fn folder_recovery_refusal(
+    title: &str,
+    reason: Option<&crate::tasks::WorkerRecoveryReason>,
+) -> String {
+    let mut message = format!(
+        "GitTerm could not confirm that an earlier worker in this folder has stopped, so it will not start another one there. Task: {title}. Wait for GitTerm to confirm the worker has stopped."
+    );
+    if reason.is_none_or(|reason| reason.owner_release_allowed()) {
+        message.push_str(" If the task details offer Release folder, use it after verifying the folder is safe to reuse.");
+    }
+    message
+}
+
 #[derive(Default)]
 struct WorkerUsage {
     slot_holders: Vec<String>,
@@ -263,33 +276,28 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return Err("Archived tasks cannot start workers".into());
         }
         if let Some(fence) = task.worker_recovery_fences.first() {
-            return Err(format!(
-                "Worker recovery required before launch: {}",
-                fence.reason.summary()
-            ));
+            return Err(folder_recovery_refusal(&task.title, Some(&fence.reason)));
         }
         if launch.origin == crate::task_host::TaskLaunchOrigin::User {
             if let Some(path) = &task.worktree.path {
-                if let Some(fence) = store
+                if let Some((owner, fence)) = store
                     .tasks()
                     .iter()
                     .filter(|owner| owner.worktree.path.as_ref() == Some(path))
-                    .find_map(|owner| owner.worker_recovery_fences.first())
+                    .find_map(|owner| {
+                        owner
+                            .worker_recovery_fences
+                            .first()
+                            .map(|fence| (owner, fence))
+                    })
                 {
-                    return Err(format!(
-                        "Worker recovery required before using {}: {}",
-                        path.display(),
-                        fence.reason.summary()
-                    ));
+                    return Err(folder_recovery_refusal(&owner.title, Some(&fence.reason)));
                 }
             }
         }
         self.check_worker_drain(&task)?;
-        if let Some(delegation) = store.worker_requiring_recovery(&launch.task_id) {
-            return Err(format!(
-                "Worker recovery required for delegation {} before launching a worker",
-                delegation.delegation_id
-            ));
+        if store.worker_requiring_recovery(&launch.task_id).is_some() {
+            return Err(folder_recovery_refusal(&task.title, None));
         }
         let worktree = task
             .worktree
@@ -685,17 +693,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return Err("Archived tasks cannot resume workers".into());
         }
         if let Some(fence) = task.worker_recovery_fences.first() {
-            return Err(format!(
-                "Worker recovery required before resume: {}",
-                fence.reason.summary()
-            ));
+            return Err(folder_recovery_refusal(&task.title, Some(&fence.reason)));
         }
         self.check_worker_drain(&task)?;
-        if let Some(delegation) = store.worker_requiring_recovery(task_id) {
-            return Err(format!(
-                "Worker recovery required for delegation {} before resuming a worker",
-                delegation.delegation_id
-            ));
+        if store.worker_requiring_recovery(task_id).is_some() {
+            return Err(folder_recovery_refusal(&task.title, None));
         }
         let mut facts = TaskMutationFacts {
             sessions: self
@@ -1519,10 +1521,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     })
         });
         if draining {
-            return Err(format!(
-                "Worker recovery required before reusing the checkout for {}",
-                task.title
-            ));
+            return Err(folder_recovery_refusal(&task.title, None));
         }
         Ok(())
     }
@@ -2021,3 +2020,21 @@ fn worker_trust_command(
 #[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod recovery_message_tests {
+    use super::folder_recovery_refusal;
+    use crate::tasks::WorkerRecoveryReason;
+
+    #[test]
+    fn folder_recovery_refusal_names_task_and_release_action() {
+        assert_eq!(
+            folder_recovery_refusal("Update parser", Some(&WorkerRecoveryReason::InspectionUnavailable)),
+            "GitTerm could not confirm that an earlier worker in this folder has stopped, so it will not start another one there. Task: Update parser. Wait for GitTerm to confirm the worker has stopped. If the task details offer Release folder, use it after verifying the folder is safe to reuse."
+        );
+        assert!(
+            !folder_recovery_refusal("Update parser", Some(&WorkerRecoveryReason::LiveWorker))
+                .contains("Release folder")
+        );
+    }
+}

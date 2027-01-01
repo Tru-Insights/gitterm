@@ -1325,7 +1325,10 @@ async fn restart_reconciles_dead_workers_and_retains_recorded_reports() {
             }))
             .await
             .unwrap_err();
-        assert!(blocked.message().contains("Worker recovery required"));
+        assert!(blocked.message().contains(
+            "GitTerm could not confirm that an earlier worker in this folder has stopped"
+        ));
+        assert!(blocked.message().contains("Release folder"));
 
         let store = TaskStore::load(&path).unwrap();
         let finished = store.delegation(finished).unwrap();
