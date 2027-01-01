@@ -363,11 +363,19 @@ pub(super) fn move_tab(
     let destination_workspace: gitterm_core::workspace_config::WorkspaceConfig<String> =
         serde_json::from_value(rows[destination].clone()).map_err(|_| CatalogError::Target)?;
     validate_moved_tab(rows, tab, tab, &destination_workspace)?;
+    let previous: gitterm_core::workspace_config::WorkspaceConfig<String> =
+        serde_json::from_value(rows[source].clone()).map_err(|_| CatalogError::Target)?;
+    let mut saved_tab: gitterm_core::workspace_config::WorkspaceTabConfig =
+        serde_json::from_value(tab.clone()).map_err(|_| CatalogError::Target)?;
+    saved_tab.remember_previous_chat_docs(&previous);
     let destination_selected = selected_tab(&rows[destination]);
-    let tab = rows[source]["tabs"]
+    let mut tab = rows[source]["tabs"]
         .as_array_mut()
         .expect("validated source tabs")
         .remove(source_index);
+    tab.as_object_mut()
+        .expect("validated moved tab")
+        .extend(saved_tab.extra);
     rows[destination]["tabs"]
         .as_array_mut()
         .expect("validated destination tabs")

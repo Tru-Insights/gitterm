@@ -204,6 +204,8 @@ pub type ChatSpawner = Arc<
         + Sync,
 >;
 
+type ClaudeLaunchDocuments = dyn Fn(&ChatMetadata) -> Option<String> + Send + Sync;
+
 #[cfg(feature = "acp-host")]
 pub type AcpChatSpawner =
     Box<dyn FnOnce(bool) -> (Box<dyn ChatProcess>, mpsc::UnboundedReceiver<RuntimeEvent>) + Send>;
@@ -1875,6 +1877,7 @@ pub struct ClaudeChatRegistry {
     transcript_paths: Mutex<HashMap<String, std::path::PathBuf>>,
     limits: ChatLimits,
     spawner: ChatSpawner,
+    launch_documents: Arc<OnceLock<Box<ClaudeLaunchDocuments>>>,
     clock: ChatClock,
     watcher: Watcher,
 }
@@ -1889,9 +1892,19 @@ impl ClaudeChatRegistry {
             transcript_paths: Default::default(),
             limits,
             spawner,
+            launch_documents: Arc::default(),
             clock,
             watcher: Arc::default(),
         })
+    }
+
+    /// Resolve the owning tab's documents when a lazy Claude process launches,
+    /// including launches from records loaded before the catalog was ready.
+    pub fn install_launch_documents(
+        &self,
+        documents: impl Fn(&ChatMetadata) -> Option<String> + Send + Sync + 'static,
+    ) {
+        assert!(self.launch_documents.set(Box::new(documents)).is_ok());
     }
 
     /// Install before registering any runtimes. The callback runs under the
@@ -2179,8 +2192,23 @@ impl ClaudeChatRegistry {
         let claude_session_id = config.resume.clone();
         let settings = Arc::new(ChatSettings::from_config(&config));
         let (process, events) = if let Some(allowed) = lazy {
+            let spawner = match metadata.as_ref().filter(|identity| identity.persist) {
+                Some(identity) => {
+                    let identity = identity.clone();
+                    let documents = self.launch_documents.clone();
+                    let spawn = self.spawner.clone();
+                    Arc::new(move |mut config: ClaudeSessionConfig| {
+                        if let Some(note) = documents.get().and_then(|resolve| resolve(&identity)) {
+                            let text = config.guidelines_content.get_or_insert_with(String::new);
+                            crate::guidelines::set_workspace_documents(text, &note);
+                        }
+                        spawn(config)
+                    }) as ChatSpawner
+                }
+                None => self.spawner.clone(),
+            };
             LazyProcess::pending(
-                LazyLaunch::Claude(Box::new(config), self.spawner.clone()),
+                LazyLaunch::Claude(Box::new(config), spawner),
                 allowed,
                 durable,
             )

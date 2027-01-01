@@ -620,6 +620,8 @@ impl LocalHost {
         )
         .ok_or_else(|| Status::failed_precondition("saved ACP backend is read-only"))?;
         let uid = record.start.session_uid.clone();
+        #[cfg(not(target_os = "macos"))]
+        let notes_uid = uid.clone();
         let caller = url::form_urlencoded::byte_serialize(uid.as_bytes()).collect::<String>();
         let servers = ["tasks", "browser"].map(|service| AcpMcpServer {
             name: format!("gitterm_{service}"),
@@ -651,20 +653,22 @@ impl LocalHost {
                 }
                 let prepare = move |closed| {
                     #[cfg(target_os = "macos")]
-                    let publication = probe_host
+                    let (publication, documents) = probe_host
                         .upgrade()
                         .ok_or_else(|| PrepareError::Setup("agent shutting down".into()))?
                         .validate_acp_launch(&launch_id, &workspace)
                         .map_err(PrepareError::Setup)?;
+                    #[cfg(not(target_os = "macos"))]
+                    let documents = acp_chat_documents(&workspace, &notes_uid);
                     let guidelines = guidelines::for_launch(
                         &desktop,
                         &config.cwd,
                         workspace.guidelines_off,
                         guidelines::InstructionFile::Unknown,
                     );
-                    config.guidelines = guidelines::launch_instructions(
+                    config.guidelines = guidelines::launch_with_documents(
                         guidelines,
-                        guidelines::config_document_places(&workspace).as_ref(),
+                        documents,
                         tools,
                         &desktop.join("launch-instructions"),
                     );
@@ -1067,6 +1071,19 @@ fn authorized_workspace(root: &Path, uid: &str) -> Result<WorkspaceConfig<String
         ));
     }
     Ok(workspace)
+}
+
+fn acp_chat_documents(workspace: &WorkspaceConfig<String>, uid: &str) -> Option<String> {
+    workspace
+        .tabs
+        .iter()
+        .find(|tab| tab.session_uid.as_deref() == Some(uid))
+        .and_then(|tab| guidelines::saved_chat_documents_note(workspace, tab))
+        .or_else(|| {
+            guidelines::config_document_places(workspace)
+                .as_ref()
+                .map(guidelines::documents_note)
+        })
 }
 
 fn record_from_start(
