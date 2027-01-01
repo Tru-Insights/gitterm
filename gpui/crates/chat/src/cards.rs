@@ -13,15 +13,24 @@ use gpui::{
     Styled, Subscription, Window, div, px, relative, rgb,
 };
 use gpui_component::{
-    Disableable, Sizable,
+    Disableable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement,
 };
 
 struct AnswerDraft {
     selected: Vec<String>,
     other_on: bool,
     other: Entity<InputState>,
+}
+
+#[derive(Clone, Copy)]
+enum QuestionButtonStyle {
+    Primary,
+    Secondary,
+    Selected,
+    Danger,
 }
 
 /// Retained separately from rich row views so virtual row eviction never loses answers.
@@ -285,13 +294,17 @@ impl CardView {
     fn question_button(
         &self,
         id: impl Into<gpui::ElementId>,
-        primary: bool,
-        selected: bool,
+        style: QuestionButtonStyle,
         cx: &gpui::App,
     ) -> Button {
         let palette = self.appearance.palette();
+        let primary = matches!(style, QuestionButtonStyle::Primary);
+        let danger = matches!(style, QuestionButtonStyle::Danger);
+        let selected = matches!(style, QuestionButtonStyle::Selected);
         let bg = if primary {
             rgb(palette.accent).into()
+        } else if danger {
+            rgb(palette.err).into()
         } else if selected {
             gpui::Hsla {
                 a: 0.18,
@@ -300,9 +313,15 @@ impl CardView {
         } else {
             rgb(palette.block).into()
         };
-        let fg = rgb(if primary { palette.base } else { palette.fg });
+        let fg = rgb(if primary || danger {
+            palette.base
+        } else {
+            palette.fg
+        });
         let hover = if primary {
-            rgb(0x97c6ff).into()
+            rgb(palette.accent).into()
+        } else if danger {
+            rgb(palette.err).into()
         } else if selected {
             bg
         } else {
@@ -310,6 +329,8 @@ impl CardView {
         };
         let border = rgb(if primary || selected {
             palette.accent
+        } else if danger {
+            palette.err
         } else {
             palette.strong
         });
@@ -446,8 +467,11 @@ impl CardView {
                         options = options.child(
                             self.question_button(
                                 ("option", index * 1000 + oi),
-                                false,
-                                selected,
+                                if selected {
+                                    QuestionButtonStyle::Selected
+                                } else {
+                                    QuestionButtonStyle::Secondary
+                                },
                                 cx,
                             )
                             .debug_selector(move || format!("question-option-{index}-{oi}"))
@@ -484,12 +508,21 @@ impl CardView {
                         );
                     }
                     options = options.child(
-                        self.question_button(("other", index), false, draft.other_on, cx)
-                            .debug_selector(move || format!("question-other-{index}"))
-                            .accessibility_label("Other…")
-                            .toggled(draft.other_on)
-                            .child(div().text_size(px(appearance.size(13.))).child("Other…"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        self.question_button(
+                            ("other", index),
+                            if draft.other_on {
+                                QuestionButtonStyle::Selected
+                            } else {
+                                QuestionButtonStyle::Secondary
+                            },
+                            cx,
+                        )
+                        .debug_selector(move || format!("question-other-{index}"))
+                        .accessibility_label("Other…")
+                        .toggled(draft.other_on)
+                        .child(div().text_size(px(appearance.size(13.))).child("Other…"))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.choose(index, None, cx);
                                 if this.enabled() && this.drafts[index].other_on {
                                     this.drafts[index]
@@ -498,7 +531,8 @@ impl CardView {
                                         .focus_handle(cx)
                                         .focus(window, cx);
                                 }
-                            })),
+                            },
+                        )),
                     );
                     content = content.child(
                         div()
@@ -543,7 +577,7 @@ impl CardView {
                     .gap(px(6.))
                     .debug_selector(|| "question-actions".into())
                     .child(
-                        self.question_button("submit", true, false, cx)
+                        self.question_button("submit", QuestionButtonStyle::Primary, cx)
                             .debug_selector(|| "question-submit".into())
                             .accessibility_label("Submit")
                             .child(div().text_size(px(appearance.size(13.))).child("Submit"))
@@ -552,7 +586,7 @@ impl CardView {
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     )
                     .child(
-                        self.question_button("dismiss", false, false, cx)
+                        self.question_button("dismiss", QuestionButtonStyle::Secondary, cx)
                             .debug_selector(|| "question-dismiss".into())
                             .accessibility_label("Dismiss")
                             .child(div().text_size(px(appearance.size(13.))).child("Dismiss"))
@@ -589,7 +623,15 @@ impl Render for CardView {
         ) {
             return self.render_question(cx);
         }
-        let mut content = div().flex().flex_col().gap(px(6.));
+        let appearance = self.appearance;
+        let palette = appearance.palette();
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(px(appearance.font_size))
+            .text_color(rgb(palette.fg))
+            .line_height(relative(1.2));
         if self.row.request.as_ref().expect("request").resolved {
             return content
                 .child(if self.row.decision.is_some() {
@@ -599,7 +641,13 @@ impl Render for CardView {
                 })
                 .into_any_element();
         }
-        if let Some(answer) = &self.submitted {
+        let permission = matches!(
+            self.row.request.as_ref().unwrap().kind,
+            RuntimeRequestKind::Permission { .. }
+        );
+        if let Some(answer) = &self.submitted
+            && !permission
+        {
             return content
                 .child(format!(
                     "{} · {}",
@@ -611,7 +659,7 @@ impl Render for CardView {
                 ))
                 .into_any_element();
         }
-        if !self.enabled() {
+        if !self.enabled() && self.submitted.is_none() {
             return content
                 .child(if self.row.decision.is_some() {
                     "Recorded answer above"
@@ -624,7 +672,9 @@ impl Render for CardView {
                 })
                 .into_any_element();
         }
-        if let Some(receipt) = &self.receipt {
+        if let Some(receipt) = &self.receipt
+            && !permission
+        {
             content = content.child(receipt.state.label());
         }
         match &self.row.request.as_ref().unwrap().kind {
@@ -634,63 +684,181 @@ impl Render for CardView {
                 suggestions,
                 decision_reason,
             } => {
-                content = content.child(format!("Allow {tool_name}?"));
+                content = content.child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .mb(px(6.))
+                        .debug_selector(|| "permission-head".into())
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(format!("Allow {tool_name}?")),
+                        )
+                        .children((self.pending_count > 1).then(|| {
+                            div()
+                                .ml_auto()
+                                .text_color(rgb(palette.muted))
+                                .text_size(px(appearance.size(12.)))
+                                .debug_selector(|| "permission-count".into())
+                                .child(format!("1 of {}", self.pending_count))
+                        })),
+                );
                 if let Some(description) = input["description"]
                     .as_str()
                     .filter(|value| !value.is_empty())
                 {
-                    content = content.child(description.to_owned());
+                    content = content.child(
+                        div()
+                            .text_color(rgb(palette.muted))
+                            .text_size(px(appearance.size(12.5)))
+                            .child(description.to_owned()),
+                    );
                 }
                 if let Some(reason) = decision_reason.as_ref().filter(|value| !value.is_empty()) {
-                    content = content.child(reason.clone());
-                }
-                content = content.child(permission_salient(tool_name, input));
-                content = content.child(Button::new("allow").small().label("Allow once").on_click(
-                    cx.listener(|this, _, _, cx| this.permission(PermissionDecision::Allow, cx)),
-                ));
-                for (index, (suggestion, label)) in
-                    offered_options(suggestions).into_iter().enumerate()
-                {
-                    let suggestion = suggestion.clone();
-                    let tooltip = if suggestion["destination"] == "localSettings" {
-                        format!(
-                            "Saves {} to .claude/settings.local.json",
-                            describe_rule(&suggestion)
-                        )
-                    } else {
-                        "Answers with the agent's own option".into()
-                    };
                     content = content.child(
-                        Button::new(("always", index))
-                            .small()
-                            .label(label)
-                            .tooltip(tooltip)
-                            .disabled(self.preview)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.permission(
-                                    PermissionDecision::AllowAlways {
-                                        suggestion: suggestion.clone(),
-                                    },
-                                    cx,
-                                )
-                            })),
+                        div()
+                            .text_color(rgb(palette.muted))
+                            .text_size(px(appearance.size(12.5)))
+                            .child(reason.clone()),
                     );
                 }
                 content = content.child(
                     div()
-                        .id("deny-reason")
-                        .debug_selector(|| "deny-reason".into())
-                        .child(Input::new(&self.deny_reason)),
+                        .debug_selector(|| "permission-command".into())
+                        .max_h(px(200.))
+                        .child(
+                            div()
+                                .max_h(px(200.))
+                                .overflow_y_scrollbar()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .bg(rgb(palette.alt))
+                                .border_1()
+                                .border_color(rgb(palette.strong))
+                                .rounded(px(4.))
+                                .font_family("Menlo")
+                                .text_size(px(appearance.size(12.5)))
+                                .whitespace_normal()
+                                .debug_selector(|| "permission-command-text".into())
+                                .child(permission_salient(tool_name, input)),
+                        ),
                 );
-                if self.preview && !offered_options(suggestions).is_empty() {
-                    content = content.child("not available in preview");
+                if self.submitted.is_some() {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .debug_selector(|| "permission-actions".into())
+                            .child(
+                                div()
+                                    .debug_selector(|| "permission-sending".into())
+                                    .text_color(rgb(palette.muted))
+                                    .text_size(px(appearance.size(12.)))
+                                    .child("Sending answer…"),
+                            ),
+                    );
+                } else {
+                    let mut actions = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .debug_selector(|| "permission-actions".into());
+                    actions = actions.child(
+                        self.question_button("allow", QuestionButtonStyle::Primary, cx)
+                            .debug_selector(|| "permission-allow".into())
+                            .flex_none()
+                            .accessibility_label("Allow once")
+                            .child(
+                                div()
+                                    .text_size(px(appearance.size(13.)))
+                                    .child("Allow once"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.permission(PermissionDecision::Allow, cx)
+                            })),
+                    );
+                    for (index, (suggestion, label)) in
+                        offered_options(suggestions).into_iter().enumerate()
+                    {
+                        let suggestion = suggestion.clone();
+                        let tooltip = if suggestion["destination"] == "localSettings" {
+                            format!(
+                                "Saves {} to .claude/settings.local.json",
+                                describe_rule(&suggestion)
+                            )
+                        } else {
+                            "Answers with the agent's own option".into()
+                        };
+                        actions = actions.child(
+                            self.question_button(
+                                ("always", index),
+                                QuestionButtonStyle::Secondary,
+                                cx,
+                            )
+                            .debug_selector(move || format!("permission-always-{index}"))
+                            .flex_none()
+                            .accessibility_label(label.clone())
+                            .child(div().text_size(px(appearance.size(13.))).child(label))
+                            .tooltip(tooltip)
+                            .disabled(self.preview)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.permission(
+                                        PermissionDecision::AllowAlways {
+                                            suggestion: suggestion.clone(),
+                                        },
+                                        cx,
+                                    )
+                                },
+                            )),
+                        );
+                    }
+                    actions = actions.child(
+                        div()
+                            .id("deny-reason")
+                            .debug_selector(|| "deny-reason".into())
+                            .flex_1()
+                            .min_w(px(160.))
+                            .child(
+                                Input::new(&self.deny_reason)
+                                    .appearance(false)
+                                    .h_auto()
+                                    .w_full()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .bg(rgb(palette.alt))
+                                    .text_color(rgb(palette.fg))
+                                    .text_size(px(appearance.size(13.)))
+                                    .line_height(relative(1.2))
+                                    .border_1()
+                                    .border_color(rgb(palette.strong))
+                                    .rounded(px(6.)),
+                            ),
+                    );
+                    if self.preview && !offered_options(suggestions).is_empty() {
+                        actions = actions.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(palette.muted))
+                                .text_size(px(appearance.size(12.)))
+                                .child("not available in preview"),
+                        );
+                    }
+                    actions = actions.child(
+                        self.question_button("deny", QuestionButtonStyle::Danger, cx)
+                            .debug_selector(|| "permission-deny".into())
+                            .flex_none()
+                            .accessibility_label("Deny")
+                            .child(div().text_size(px(appearance.size(13.))).child("Deny"))
+                            .on_click(cx.listener(|this, _, _, cx| this.deny(cx))),
+                    );
+                    content = content.child(actions);
                 }
-                content = content.child(
-                    Button::new("deny")
-                        .small()
-                        .label("Deny")
-                        .on_click(cx.listener(|this, _, _, cx| this.deny(cx))),
-                );
             }
             RuntimeRequestKind::Question { .. } => unreachable!("rendered separately"),
         }
