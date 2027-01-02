@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
 pub(in crate::agentd) mod catalog;
+pub(super) mod records;
 use crate::agentd::protocol::v6::AcpAttention;
 #[cfg(target_os = "macos")]
 use crate::iced_retirement::try_iced_lifetime_lease as iced_quiescent;
@@ -620,6 +621,8 @@ impl LocalHost {
         )
         .ok_or_else(|| Status::failed_precondition("saved ACP backend is read-only"))?;
         let uid = record.start.session_uid.clone();
+        #[cfg(not(target_os = "macos"))]
+        let notes_uid = uid.clone();
         let caller = url::form_urlencoded::byte_serialize(uid.as_bytes()).collect::<String>();
         let servers = ["tasks", "browser"].map(|service| AcpMcpServer {
             name: format!("gitterm_{service}"),
@@ -651,20 +654,22 @@ impl LocalHost {
                 }
                 let prepare = move |closed| {
                     #[cfg(target_os = "macos")]
-                    let publication = probe_host
+                    let (publication, documents) = probe_host
                         .upgrade()
                         .ok_or_else(|| PrepareError::Setup("agent shutting down".into()))?
                         .validate_acp_launch(&launch_id, &workspace)
                         .map_err(PrepareError::Setup)?;
+                    #[cfg(not(target_os = "macos"))]
+                    let documents = acp_chat_documents(&workspace, &notes_uid);
                     let guidelines = guidelines::for_launch(
                         &desktop,
                         &config.cwd,
                         workspace.guidelines_off,
                         guidelines::InstructionFile::Unknown,
                     );
-                    config.guidelines = guidelines::launch_instructions(
+                    config.guidelines = guidelines::launch_with_documents(
                         guidelines,
-                        guidelines::config_document_places(&workspace).as_ref(),
+                        documents,
                         tools,
                         &desktop.join("launch-instructions"),
                     );
@@ -913,11 +918,7 @@ impl LocalHost {
         Ok(())
     }
 
-    fn prune_acp_records(
-        &self,
-        records: &mut HashMap<String, Record>,
-        now: u64,
-    ) -> Result<(), String> {
+    fn prune_acp_records(&self, records: &mut Records, now: u64) -> Result<(), String> {
         let expired: Vec<_> = records
             .iter()
             .filter_map(|(id, row)| {
@@ -935,7 +936,9 @@ impl LocalHost {
             .filter_map(|id| records.remove(&id).map(|row| (id, row)))
             .collect();
         if let Err(error) = self.write_acp_records(records) {
-            records.extend(removed);
+            for (id, row) in removed {
+                records.insert(id, row);
+            }
             return Err(error);
         }
         Ok(())
@@ -982,11 +985,7 @@ impl LocalHost {
         self.commit_acp(&mut records, next)
     }
 
-    pub(super) fn commit_acp(
-        &self,
-        records: &mut HashMap<String, Record>,
-        record: Record,
-    ) -> Result<(), String> {
+    pub(super) fn commit_acp(&self, records: &mut Records, record: Record) -> Result<(), String> {
         let id = record.chat_id.clone();
         let previous = records
             .insert(id.clone(), record)
@@ -1067,6 +1066,19 @@ fn authorized_workspace(root: &Path, uid: &str) -> Result<WorkspaceConfig<String
         ));
     }
     Ok(workspace)
+}
+
+fn acp_chat_documents(workspace: &WorkspaceConfig<String>, uid: &str) -> Option<String> {
+    workspace
+        .tabs
+        .iter()
+        .find(|tab| tab.session_uid.as_deref() == Some(uid))
+        .and_then(|tab| guidelines::saved_chat_documents_note(workspace, tab))
+        .or_else(|| {
+            guidelines::config_document_places(workspace)
+                .as_ref()
+                .map(guidelines::documents_note)
+        })
 }
 
 fn record_from_start(

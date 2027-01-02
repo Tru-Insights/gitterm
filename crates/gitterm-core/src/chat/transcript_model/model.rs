@@ -26,6 +26,7 @@ pub enum RowKind {
     Error,
     /// Iced's muted `.note`.
     Status,
+    FreshStart,
     /// Iced's yellow `.note.warn`.
     Warning,
     /// A pi block (Iced's `legacyEvent`): its label is the row title.
@@ -407,6 +408,12 @@ pub struct CompletedTurn {
 }
 
 #[derive(Default)]
+struct PositionedCleanup {
+    requests: Vec<usize>,
+    badges: Vec<usize>,
+}
+
+#[derive(Default)]
 pub struct ChatModel {
     pub rows: Vec<Row>,
     pub completed_turns: Vec<CompletedTurn>,
@@ -415,6 +422,7 @@ pub struct ChatModel {
     items: HashMap<(String, String), usize>,
     requests: HashMap<(Vec<String>, String), usize>,
     request_owner: Vec<String>,
+    positioned_cleanup: Option<PositionedCleanup>,
     prompts: HashMap<String, usize>,
     /// Prompts a withdrawal can no longer remove: started, or dropped by an exit.
     settled_prompts: HashSet<String>,
@@ -513,6 +521,7 @@ impl ChatModel {
                     duration_ms: sub.duration_ms,
                     tokens: sub.tokens,
                     recovery_held: false,
+                    queued_limit_label: None,
                     sequence: row.id,
                 })
             })
@@ -768,6 +777,50 @@ impl ChatModel {
         model.split_rows.clear();
         model
     }
+    /// Replay the wire transcript with IDs based on absolute event positions.
+    pub fn from_positioned_history<'a>(
+        events: impl IntoIterator<Item = (u32, &'a gitterm_core::chat::state::AgentEvent)>,
+    ) -> Self {
+        let mut model = Self {
+            replaying: true,
+            positioned_cleanup: Some(PositionedCleanup::default()),
+            ..Self::default()
+        };
+        for (position, event) in events {
+            model.apply_positioned_event(position, event);
+        }
+        model.completions.clear();
+        model.reopened.clear();
+        model.live = false;
+        model.replaying = false;
+        model.insertions.clear();
+        model.split_rows.clear();
+        model
+    }
+
+    pub fn push_positioned_warning(&mut self, position: u32, text: &str) {
+        self.next_id = u64::from(position) << 32;
+        self.push_warning(text);
+    }
+
+    /// Orphan inputs each create a row. A complete input also has a visible
+    /// value that later malformed bytes must not erase on replay.
+    pub fn can_extend_positioned_input(&self, id: &str) -> bool {
+        self.items
+            .get(&(String::new(), id.to_owned()))
+            .and_then(|&index| self.rows[index].tool.as_ref())
+            .is_some_and(|tool| !tool.partial_input.trim_end().ends_with('}'))
+    }
+
+    pub fn apply_positioned_event(
+        &mut self,
+        position: u32,
+        event: &gitterm_core::chat::state::AgentEvent,
+    ) -> Vec<usize> {
+        self.next_id = u64::from(position) << 32;
+        self.apply_agent(event)
+    }
+
     pub fn apply_agent(&mut self, event: &gitterm_core::chat::state::AgentEvent) -> Vec<usize> {
         use gitterm_core::chat::state::AgentEvent;
         let source_time = self.recorded_source_time.take();
@@ -1046,6 +1099,7 @@ impl ChatModel {
             HarnessEvent::TurnCompleted { .. }
                 | HarnessEvent::ProcessExited { .. }
                 | HarnessEvent::ConversationReset { .. }
+                | HarnessEvent::FreshStartDivider { .. }
         ) {
             self.end_requests(ends_turn(event), changed);
         }
@@ -1207,12 +1261,18 @@ impl ChatModel {
                             self.rows[root].tool.as_mut().and_then(|t| t.sub.as_mut())
                         {
                             sub.waiting = true;
+                            if let Some(cleanup) = &mut self.positioned_cleanup {
+                                cleanup.badges.push(root);
+                            }
                             self.reopened.push(self.rows[root].id);
                             changed.push(root);
                         }
                     }
                 }
                 if let Some(row) = badge_row {
+                    if let Some(cleanup) = &mut self.positioned_cleanup {
+                        cleanup.badges.push(row);
+                    }
                     self.rows[row].tool.as_mut().expect("tool row").badge = Some(match kind {
                         RuntimeRequestKind::Question { .. } => "waiting for your answer",
                         RuntimeRequestKind::Permission { .. } => "waiting for approval",
@@ -1263,6 +1323,9 @@ impl ChatModel {
                     waiting_at_turn_end: false,
                     badge_row,
                 });
+                if let Some(cleanup) = &mut self.positioned_cleanup {
+                    cleanup.requests.push(index);
+                }
                 if let Some(old) = self
                     .requests
                     .insert((self.request_owner.clone(), request_id.clone()), index)
@@ -1475,7 +1538,7 @@ impl ChatModel {
                     self.entry(&entry, at, scope, changed);
                 }
             }
-            HarnessEvent::ConversationReset { trigger } => {
+            HarnessEvent::ConversationReset { .. } | HarnessEvent::FreshStartDivider { .. } => {
                 // Keep prior rows as history; new item/request IDs cannot target the old turn.
                 self.streams.clear();
                 self.items.clear();
@@ -1499,13 +1562,25 @@ impl ChatModel {
                 self.sub_tools.clear();
                 self.turn_start.clear();
                 self.turn_row_start.clear();
-                // `trigger` says why; Iced's note is the same for every reset.
-                let _ = trigger;
-                changed.push(self.note(
-                    RowKind::Status,
-                    scope,
-                    "Conversation cleared · Claude starts fresh; the messages above stay in the previous session".into(),
-                ));
+                let row = if let HarnessEvent::FreshStartDivider { at, notes, .. } = event {
+                    let row = self.note(RowKind::FreshStart, scope, notes.clone());
+                    let time = chrono::DateTime::from_timestamp(*at, 0)
+                        .map(|time| {
+                            time.with_timezone(&chrono::Local)
+                                .format("%H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "unknown time".into());
+                    self.rows[row].title = format!("Fresh start at {time}");
+                    row
+                } else {
+                    self.note(
+                        RowKind::Status,
+                        scope,
+                        "Conversation cleared · Claude starts fresh; the messages above stay in the previous session".into(),
+                    )
+                };
+                changed.push(row);
             }
             HarnessEvent::Error(error) => {
                 self.streams.remove(scope);
@@ -1657,26 +1732,50 @@ impl ChatModel {
             | HarnessEvent::CheckoutContext(_)
             | HarnessEvent::ExternalRuns(_) => {}
             // The unchanged Error that follows carries the visible text.
-            HarnessEvent::SettingRejected { .. } | HarnessEvent::ReadOnly { .. } => {}
+            HarnessEvent::SettingRejected { .. }
+            | HarnessEvent::ReadOnly { .. }
+            | HarnessEvent::FreshStartState(_)
+            | HarnessEvent::ClaudeBackgroundBusy(_)
+            | HarnessEvent::FreshStartContextWritten { .. } => {}
         }
     }
     /// A turn ended, its process exited or the conversation reset: the
     /// requests of this owner (and below) can no longer be answered.
     fn end_requests(&mut self, turn_end: bool, changed: &mut Vec<usize>) {
-        for ((owner, _), &index) in &self.requests {
-            if owner.starts_with(&self.request_owner) {
-                let waiting = self.rows[index].decision.is_none();
-                let request = self.rows[index].request.as_mut().unwrap();
-                if turn_end && !request.resolved && waiting {
-                    request.waiting_at_turn_end = true;
+        let end_request = |row: &mut Row| {
+            let waiting = row.decision.is_none();
+            let request = row.request.as_mut().unwrap();
+            if turn_end && !request.resolved && waiting {
+                request.waiting_at_turn_end = true;
+            }
+            request.resolved = true;
+        };
+        if let Some(cleanup) = &mut self.positioned_cleanup {
+            cleanup.requests.retain(|&index| {
+                let row = &mut self.rows[index];
+                let request = row.request.as_ref().unwrap();
+                if request.resolved {
+                    return false;
                 }
-                request.resolved = true;
+                if !request.owner.starts_with(&self.request_owner) {
+                    return true;
+                }
+                end_request(row);
                 changed.push(index);
+                false
+            });
+        } else {
+            for ((owner, _), &index) in &self.requests {
+                if owner.starts_with(&self.request_owner) {
+                    end_request(&mut self.rows[index]);
+                    changed.push(index);
+                }
             }
         }
         // Iced's clearPending; a reset leaves no request answerable either.
         self.clear_badges(changed);
     }
+
     /// Iced's `endTurn(true)`: the top-level turn from row `start` folds, one
     /// segment per prompt in it, and a subagent still running keeps its card
     /// out (`keepsOutOfFold` runs at that moment).
@@ -1823,7 +1922,7 @@ impl ChatModel {
     }
     /// Iced's `clearPending` for tool badges and waiting subagents.
     fn clear_badges(&mut self, changed: &mut Vec<usize>) {
-        for (index, row) in self.rows.iter_mut().enumerate() {
+        let mut clear = |index, row: &mut Row| {
             if let Some(tool) = &mut row.tool {
                 let waited = tool
                     .sub
@@ -1832,6 +1931,15 @@ impl ChatModel {
                 if tool.badge.take().is_some() || waited {
                     changed.push(index);
                 }
+            }
+        };
+        if let Some(cleanup) = &mut self.positioned_cleanup {
+            for index in cleanup.badges.drain(..) {
+                clear(index, &mut self.rows[index]);
+            }
+        } else {
+            for (index, row) in self.rows.iter_mut().enumerate() {
+                clear(index, row);
             }
         }
     }
@@ -2205,6 +2313,75 @@ mod tests {
             entry: Entry::Harness(event),
         }
     }
+    #[test]
+    fn positioned_replay_clears_requests_and_badges_in_a_25000_event_history() {
+        use gitterm_core::chat::state::AgentEvent;
+        let mut events = Vec::with_capacity(25_000);
+        for turn in 0..1_000 {
+            events.push(AgentEvent::user_prompt("Fixture prompt"));
+            events.push(AgentEvent::Harness(HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            }));
+            for tool in 0..5 {
+                let id = format!("tool-{turn}-{tool}");
+                events.extend([
+                    AgentEvent::Harness(HarnessEvent::ItemStarted {
+                        id: id.clone(),
+                        kind: ItemKind::ToolCall {
+                            name: "Read".into(),
+                            input: json!({"file_path":"fixture.txt"}),
+                        },
+                    }),
+                    AgentEvent::Harness(HarnessEvent::RuntimeRequest {
+                        request_id: format!("request-{turn}-{tool}"),
+                        tool_use_id: id,
+                        kind: RuntimeRequestKind::Permission {
+                            tool_name: "Read".into(),
+                            input: json!({}),
+                            suggestions: vec![],
+                            decision_reason: None,
+                        },
+                    }),
+                    AgentEvent::Harness(HarnessEvent::ThinkingDelta("Checking".into())),
+                    AgentEvent::Harness(HarnessEvent::TextDelta("Fixture answer.".into())),
+                ]);
+            }
+            events.extend([
+                AgentEvent::Harness(HarnessEvent::TextDelta(" More.".into())),
+                AgentEvent::Harness(HarnessEvent::TextDelta(" Finished.".into())),
+                AgentEvent::Harness(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    usage: Value::Null,
+                    cost_usd: None,
+                    rate_limit: None,
+                }),
+            ]);
+        }
+        assert_eq!(events.len(), 25_000);
+        let started = std::time::Instant::now();
+        let model = ChatModel::from_positioned_history((0..).zip(&events));
+        eprintln!(
+            "25,000 events in 1,000 turns replayed in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(model.completed_turns.len(), 1_000);
+        assert!(model.pending_rows().is_empty());
+        let mut requests = 0;
+        for row in &model.rows {
+            if let Some(request) = &row.request {
+                requests += 1;
+                assert!(request.resolved && request.waiting_at_turn_end);
+            }
+            if let Some(tool) = &row.tool {
+                assert!(tool.badge.is_none());
+            }
+        }
+        assert_eq!(requests, 5_000);
+        let cleanup = model.positioned_cleanup.unwrap();
+        assert!(cleanup.requests.is_empty() && cleanup.badges.is_empty());
+    }
+
     #[test]
     fn sent_images_survive_projection_lifecycle_and_saved_record_replay() {
         use gitterm_core::chat::{

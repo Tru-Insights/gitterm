@@ -313,7 +313,11 @@ fn idle_index(root: &Path, document: Value) {
             assert_eq!(error, "fixture has no GitHub client");
         }
     };
+    // The index counts its minute from the start of a walk, which lies between
+    // the start and the end of the refresh that ran it.
+    let mut walked = (Instant::now(), Instant::now());
     refresh();
+    walked.1 = Instant::now();
     // FSEvents can deliver transcript writes from before registration. Start
     // measuring only after both the input and the walk count have settled.
     let interval = Duration::from_secs(5);
@@ -329,9 +333,13 @@ fn idle_index(root: &Path, document: Value) {
             Instant::now() < deadline,
             "native index setup never settled"
         );
+        let refreshing = Instant::now();
         refresh();
         let now = Instant::now();
         let current = activity();
+        if current.0 != last.0 {
+            walked = (refreshing, now);
+        }
         if current != last {
             last = current;
             quiet_since = now;
@@ -352,16 +360,16 @@ fn idle_index(root: &Path, document: Value) {
         std::thread::sleep(
             (started + Duration::from_secs(seconds)).saturating_duration_since(Instant::now()),
         );
+        let refreshing = Instant::now();
         refresh();
         let walks = owner.passes_started() - before;
-        if !(45..70).contains(&seconds) {
-            assert_eq!(
-                walks,
-                u64::from(seconds >= 70),
-                "index safety walk at {seconds}s"
-            );
-        } else {
-            assert!(walks <= 1, "extra index walks at {seconds}s");
+        let most = walked.0.elapsed().as_secs() / 60;
+        assert!(
+            walks <= most,
+            "{walks} index walks at {seconds}s, {most} allowed"
+        );
+        if refreshing.duration_since(walked.1) >= Duration::from_secs(60) {
+            assert!(walks >= 1, "no index safety walk at {seconds}s");
         }
         assert!(Arc::ptr_eq(&owner.snapshot().entries, &initial.entries));
         assert!(Arc::ptr_eq(&publication.snapshot(), &published));

@@ -16,6 +16,8 @@
 //! is kept outside the buffer and redelivered on every attach, so a prompt
 //! raised while nobody was watching can still be answered.
 
+mod fresh_start;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,12 +85,22 @@ pub struct SeqEvent {
     /// `ProcessExited`: the last event a chat relays.
     pub exited: bool,
     pub(super) phone_json: Option<Arc<str>>,
+    pub(super) fresh_divider: bool,
     pub(super) settings: Option<Arc<ChatSettings>>,
     pub(super) plan_exit: bool,
     pub checkout: Option<crate::chat::types::CheckoutContext>,
 }
 
 impl SeqEvent {
+    /// A client that did not ask for fresh start controls gets the divider as
+    /// the ordinary conversation reset it already knows.
+    pub fn desktop_json(&self, fresh_start: bool) -> &str {
+        match &self.phone_json {
+            Some(reset) if self.fresh_divider && !fresh_start => reset,
+            _ => &self.json,
+        }
+    }
+
     fn bytes(&self) -> usize {
         self.json.len()
             + self.phone_json.as_ref().map_or(0, |json| json.len())
@@ -203,6 +215,8 @@ pub type ChatSpawner = Arc<
         + Send
         + Sync,
 >;
+
+type ClaudeLaunchDocuments = dyn Fn(&ChatMetadata) -> Option<String> + Send + Sync;
 
 #[cfg(feature = "acp-host")]
 pub type AcpChatSpawner =
@@ -426,6 +440,10 @@ impl LazyProcess {
                     | HarnessCommand::SetModel(_)
                     | HarnessCommand::SetEffort(_)
                     | HarnessCommand::SetPermissionMode(_)
+                    | HarnessCommand::CarryFreshStart {
+                        old_session: None,
+                        ..
+                    }
             )
             && !self.requested.load(Ordering::SeqCst)
         {
@@ -857,6 +875,8 @@ pub struct Chat {
     acp: bool,
     runtime_generation: Option<String>,
     external_runs: Mutex<Option<ExternalRuns>>,
+    fresh_start: Mutex<Option<fresh_start::FreshStart>>,
+    fresh_start_view: tokio::sync::watch::Sender<Option<crate::chat::types::FreshStartView>>,
     #[cfg(feature = "acp-host")]
     journal: OnceLock<acp_journal::Journal>,
 }
@@ -915,6 +935,8 @@ impl Chat {
             acp: false,
             runtime_generation: None,
             external_runs: Mutex::default(),
+            fresh_start: Mutex::default(),
+            fresh_start_view: tokio::sync::watch::Sender::new(None),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
         })
@@ -1032,6 +1054,58 @@ impl Chat {
         self.send_inner(command, None, None)
     }
 
+    pub fn watch_fresh_start(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::chat::types::FreshStartView>> {
+        self.fresh_start_view.subscribe()
+    }
+
+    /// Called only for the authenticated local desktop stream.
+    pub fn enable_fresh_start(&self) {
+        let _gate = self
+            .command_gate
+            .lock()
+            .expect("chat command gate poisoned");
+        if let (Some(fresh), Some(identity)) = (
+            self.fresh_start
+                .lock()
+                .expect("fresh start poisoned")
+                .as_mut(),
+            self.metadata.get(),
+        ) {
+            fresh.enable(self, identity);
+            fresh.drain(self);
+            fresh.publish(self);
+        }
+    }
+
+    fn fresh_start_event(&self, event: &HarnessEvent, internal: bool) {
+        let _gate = self
+            .command_gate
+            .lock()
+            .expect("chat command gate poisoned");
+        let mut fresh = self.fresh_start.lock().expect("fresh start poisoned");
+        let exiting = matches!(event, HarnessEvent::ProcessExited { .. });
+        if !internal && !exiting {
+            let checkout = matches!(event, HarnessEvent::ConversationReset { .. }).then_some(
+                crate::chat::types::CheckoutContext {
+                    checkout: None,
+                    branch: None,
+                    label: None,
+                },
+            );
+            self.ingest_event(event, checkout);
+        }
+        if let Some(fresh) = fresh.as_mut() {
+            fresh.on_event(self, event);
+        }
+        if exiting {
+            self.ingest_event(event, None);
+        }
+        drop(fresh);
+        self.flush_delivery_locked();
+    }
+
     /// Capture the occurrence, not only the reusable wire request id, before
     /// asynchronous phone admission. The command gate rechecks it at execution.
     pub(super) fn phone_request_instance(&self, command: &HarnessCommand) -> Option<u64> {
@@ -1066,7 +1140,7 @@ impl Chat {
 
     fn send_inner(
         &self,
-        command: HarnessCommand,
+        mut command: HarnessCommand,
         phone_request: Option<Option<u64>>,
         mode_policy: Option<PlanModePolicy>,
     ) -> Result<(), String> {
@@ -1107,6 +1181,49 @@ impl Chat {
                 && !state.standing.requests.is_empty()
             {
                 return Err("Answer the pending request before sending".into());
+            }
+        }
+        {
+            let mut fresh = self.fresh_start.lock().expect("fresh start poisoned");
+            if let Some(fresh) = fresh.as_mut() {
+                fresh.recover(self);
+                match &mut command {
+                    HarnessCommand::FreshStart if phone_request.is_none() => {
+                        return fresh.start(
+                            self,
+                            self.metadata.get().ok_or("Chat has no saved identity")?,
+                        );
+                    }
+                    HarnessCommand::ResolveFreshStartPrompt { id, resend }
+                        if phone_request.is_none() =>
+                    {
+                        return fresh.resolve(self, id, *resend);
+                    }
+                    HarnessCommand::SendUserMessage(prompt) => {
+                        let id = prompt
+                            .id
+                            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                        if fresh.holding() {
+                            crate::chat::types::validate_images(&prompt.images)?;
+                            return fresh.hold(self, prompt.clone());
+                        }
+                        fresh.track_prompt(id);
+                    }
+                    HarnessCommand::WithdrawQueuedMessage(id) if fresh.withdraw(self, id)? => {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(
+                command,
+                HarnessCommand::FreshStart
+                    | HarnessCommand::ResolveFreshStartPrompt { .. }
+                    | HarnessCommand::CarryFreshStart { .. }
+            ) {
+                return Err(
+                    "Fresh start requires an agent-owned local Claude chat with notes".into(),
+                );
             }
         }
         if !self.acp
@@ -1199,6 +1316,10 @@ impl Chat {
             _ => {}
         }
         self.lock().last_activity = (self.clock)();
+        let prompt_id = match &command {
+            HarnessCommand::SendUserMessage(prompt) => prompt.id.clone(),
+            _ => None,
+        };
         let result = if command == HarnessCommand::CloseTab {
             self.process.close_tab()
         } else {
@@ -1206,6 +1327,18 @@ impl Chat {
         };
         if result.is_err() {
             self.lock().set_admission(None);
+        }
+        if let (Some(id), Some(fresh)) = (
+            prompt_id,
+            self.fresh_start
+                .lock()
+                .expect("fresh start poisoned")
+                .as_mut(),
+        ) {
+            if result.is_err() {
+                fresh.forget_prompt(&id);
+            }
+            fresh.publish(self);
         }
         result
     }
@@ -1277,6 +1410,15 @@ impl Chat {
             let _ = tx.send(DeliveryOutcome::Rejected(reason.into()));
             return (false, rx);
         }
+        let fresh_holding = {
+            let mut fresh = self.fresh_start.lock().expect("fresh start poisoned");
+            fresh.as_mut().is_some_and(|fresh| {
+                fresh.recover(self);
+                fresh.drain(self);
+                fresh.publish(self);
+                fresh.holding()
+            })
+        };
         let mut state = self.lock();
         if state.exited || state.stopping {
             let _ = tx.send(DeliveryOutcome::Rejected("chat is stopped".into()));
@@ -1287,7 +1429,8 @@ impl Chat {
         } else {
             admission
         };
-        let held = !admission.allows(state.activity())
+        let held = fresh_holding
+            || !admission.allows(state.activity())
             || !state.receipts.is_empty()
             || (self.acp && state.standing.ready.is_none());
         match admission {
@@ -1308,6 +1451,15 @@ impl Chat {
     }
 
     fn flush_delivery_locked(&self) {
+        if self
+            .fresh_start
+            .lock()
+            .expect("fresh start poisoned")
+            .as_ref()
+            .is_some_and(fresh_start::FreshStart::holding)
+        {
+            return;
+        }
         loop {
             let mut state = self.lock();
             if state.exited
@@ -1517,6 +1669,20 @@ impl Chat {
         event: &HarnessEvent,
         checkout: Option<crate::chat::types::CheckoutContext>,
     ) {
+        self.ingest_event(event, checkout);
+        match event {
+            HarnessEvent::TurnCompleted { .. } => self.flush_delivery(),
+            HarnessEvent::Ready { .. } if self.acp => self.flush_delivery(),
+            HarnessEvent::RuntimeRequestResolved { .. } if !self.acp => self.flush_delivery(),
+            _ => {}
+        }
+    }
+
+    fn ingest_event(
+        &self,
+        event: &HarnessEvent,
+        checkout: Option<crate::chat::types::CheckoutContext>,
+    ) {
         let json: Arc<str> = match serde_json::to_string(event) {
             Ok(json) => json.into(),
             Err(err) => {
@@ -1569,6 +1735,7 @@ impl Chat {
             json,
             exited: matches!(event, HarnessEvent::ProcessExited { .. }),
             phone_json: super::phone_http::filtered_event(event),
+            fresh_divider: matches!(event, HarnessEvent::FreshStartDivider { .. }),
             settings,
             checkout,
             plan_exit: !self.acp
@@ -1593,12 +1760,6 @@ impl Chat {
         let watcher = self.watcher.lock().expect("chat watcher poisoned").clone();
         if let Some(watcher) = watcher {
             watcher.observe(&self.chat_id, event);
-        }
-        match event {
-            HarnessEvent::TurnCompleted { .. } => self.flush_delivery(),
-            HarnessEvent::Ready { .. } if self.acp => self.flush_delivery(),
-            HarnessEvent::RuntimeRequestResolved { .. } if !self.acp => self.flush_delivery(),
-            _ => {}
         }
     }
 
@@ -1625,6 +1786,13 @@ impl Chat {
     pub fn has_live_process(&self) -> bool {
         let exited = self.lock().exited;
         !exited && self.process.has_started()
+    }
+
+    /// Names this process run: a restarted chat counts its events from zero again.
+    pub(super) fn run_id(&self) -> u64 {
+        self.created
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64)
     }
 
     pub fn runtime_generation(&self) -> Option<&str> {
@@ -1873,8 +2041,10 @@ pub struct ClaudeChatRegistry {
     activity_observer: OnceLock<ActivityObserver>,
     chats: Mutex<HashMap<String, Arc<Chat>>>,
     transcript_paths: Mutex<HashMap<String, std::path::PathBuf>>,
+    fresh_start_storage: OnceLock<Arc<fresh_start::Storage>>,
     limits: ChatLimits,
     spawner: ChatSpawner,
+    launch_documents: Arc<OnceLock<Box<ClaudeLaunchDocuments>>>,
     clock: ChatClock,
     watcher: Watcher,
 }
@@ -1887,11 +2057,54 @@ impl ClaudeChatRegistry {
             activity_observer: OnceLock::new(),
             chats: Mutex::new(HashMap::new()),
             transcript_paths: Default::default(),
+            fresh_start_storage: OnceLock::new(),
             limits,
             spawner,
+            launch_documents: Arc::default(),
             clock,
             watcher: Arc::default(),
         })
+    }
+
+    /// Resolve the owning tab's documents when a lazy Claude process launches,
+    /// including launches from records loaded before the catalog was ready.
+    pub fn install_fresh_start_storage(
+        &self,
+        root: PathBuf,
+        projects: PathBuf,
+        write: fn(&Path, &[u8]) -> Result<(), String>,
+    ) {
+        self.fresh_start_storage.get_or_init(|| {
+            Arc::new(fresh_start::Storage {
+                root,
+                projects,
+                write,
+            })
+        });
+    }
+
+    pub fn fresh_start_replaces(&self, current: &str, previous: &str) -> Result<bool, String> {
+        match self.fresh_start_storage.get() {
+            Some(storage) => storage.replaces(current, previous),
+            None => Ok(false),
+        }
+    }
+
+    pub fn fresh_start_history(
+        &self,
+        session: &str,
+    ) -> Result<Vec<crate::harness::transcript::TimedEntry>, String> {
+        match self.fresh_start_storage.get() {
+            Some(storage) => storage.older_history(session),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn install_launch_documents(
+        &self,
+        documents: impl Fn(&ChatMetadata) -> Option<String> + Send + Sync + 'static,
+    ) {
+        assert!(self.launch_documents.set(Box::new(documents)).is_ok());
     }
 
     /// Install before registering any runtimes. The callback runs under the
@@ -2179,8 +2392,23 @@ impl ClaudeChatRegistry {
         let claude_session_id = config.resume.clone();
         let settings = Arc::new(ChatSettings::from_config(&config));
         let (process, events) = if let Some(allowed) = lazy {
+            let spawner = match metadata.as_ref().filter(|identity| identity.persist) {
+                Some(identity) => {
+                    let identity = identity.clone();
+                    let documents = self.launch_documents.clone();
+                    let spawn = self.spawner.clone();
+                    Arc::new(move |mut config: ClaudeSessionConfig| {
+                        if let Some(note) = documents.get().and_then(|resolve| resolve(&identity)) {
+                            let text = config.guidelines_content.get_or_insert_with(String::new);
+                            crate::guidelines::set_workspace_documents(text, &note);
+                        }
+                        spawn(config)
+                    }) as ChatSpawner
+                }
+                None => self.spawner.clone(),
+            };
             LazyProcess::pending(
-                LazyLaunch::Claude(Box::new(config), self.spawner.clone()),
+                LazyLaunch::Claude(Box::new(config), spawner),
                 allowed,
                 durable,
             )
@@ -2255,6 +2483,19 @@ impl ClaudeChatRegistry {
         let (durable, read_only) = registration;
         let now = (self.clock)();
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
+        let fresh_start = self
+            .fresh_start_storage
+            .get()
+            .filter(|_| durable && acp_watcher.is_none())
+            .zip(metadata.as_ref())
+            .map(|(storage, identity)| {
+                fresh_start::FreshStart::load(
+                    storage.clone(),
+                    self.launch_documents.clone(),
+                    &chat_id,
+                    identity,
+                )
+            });
         let chat = Arc::new(Chat {
             chat_id: chat_id.clone(),
             cwd,
@@ -2299,6 +2540,8 @@ impl ClaudeChatRegistry {
                 .is_some()
                 .then(|| uuid::Uuid::new_v4().to_string()),
             external_runs: Mutex::default(),
+            fresh_start: Mutex::new(fresh_start),
+            fresh_start_view: tokio::sync::watch::Sender::new(None),
             watcher: acp_watcher.unwrap_or_else(|| self.watcher.clone()),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
@@ -2519,6 +2762,26 @@ async fn pump(
         }
         if matches!(event, HarnessEvent::ConversationReset { .. }) {
             after_reset = true;
+            if chat
+                .fresh_start
+                .lock()
+                .expect("fresh start poisoned")
+                .as_ref()
+                .is_some_and(fresh_start::FreshStart::clearing)
+            {
+                continue;
+            }
+        }
+        if after_reset
+            && matches!(event, HarnessEvent::TurnStarted { .. })
+            && chat
+                .fresh_start
+                .lock()
+                .expect("fresh start poisoned")
+                .as_ref()
+                .is_some_and(fresh_start::FreshStart::clearing)
+        {
+            continue;
         }
         let reset_turn = after_reset && matches!(event, HarnessEvent::TurnStarted { .. });
         let identity = match &event {
@@ -2549,6 +2812,42 @@ async fn pump(
                 confirmed = Some(identity.clone());
                 after_reset &= !reset_turn;
             }
+        }
+        let fresh_event = fresh_start::FreshStart::pending_event(&event)
+            && chat
+                .fresh_start
+                .lock()
+                .expect("fresh start poisoned")
+                .is_some();
+        let internal = matches!(
+            event,
+            HarnessEvent::FreshStartContextWritten { .. } | HarnessEvent::ClaudeBackgroundBusy(_)
+        );
+        if fresh_event {
+            let worker = chat.clone();
+            let fresh = event.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                worker.fresh_start_event(&fresh, internal);
+            })
+            .await
+            {
+                chat.ingest(&HarnessEvent::Error(format!(
+                    "Fresh start event failed: {error}"
+                )));
+            }
+            if exited {
+                break;
+            }
+            if matches!(event, HarnessEvent::FreshStartContextWritten { .. }) {
+                // The fresh-start handler commits the new durable ID at the same
+                // boundary as the recorded context, before any held prompt.
+                confirmed = chat.lock().claude_session_id.clone();
+                after_reset = false;
+            }
+            continue;
+        }
+        if internal {
+            continue;
         }
         if !chat.acp
             && matches!(
@@ -2601,7 +2900,25 @@ async fn pump(
             "[agent] claude_chat {}: its event channel closed without an exit; ending it",
             chat.chat_id
         );
-        chat.ingest(&HarnessEvent::ProcessExited { code: None });
+        let event = HarnessEvent::ProcessExited { code: None };
+        if chat
+            .fresh_start
+            .lock()
+            .expect("fresh start poisoned")
+            .is_some()
+        {
+            let worker = chat.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || worker.fresh_start_event(&event, false)).await
+            {
+                chat.ingest(&HarnessEvent::Error(format!(
+                    "Report Claude exit during fresh start: {error}"
+                )));
+                chat.ingest(&HarnessEvent::ProcessExited { code: None });
+            }
+        } else {
+            chat.ingest(&event);
+        }
     }
     eprintln!(
         "[agent] claude_chat {}: claude exited; chat removed",
@@ -2643,6 +2960,15 @@ impl TestEvents {
 pub(super) fn test_event_channel() -> (TestEvents, mpsc::UnboundedReceiver<RuntimeEvent>) {
     let (tx, rx) = mpsc::unbounded_channel();
     (TestEvents(tx), rx)
+}
+
+#[cfg(test)]
+pub(super) fn test_acp_chat() -> Arc<Chat> {
+    let mut chat = Chat::external("fixture-acp".into(), "/fixture".into(), None);
+    Arc::get_mut(&mut chat).unwrap().acp = true;
+    chat.ingest(&HarnessEvent::TextDelta("First buffered event".into()));
+    chat.ingest(&HarnessEvent::TextDelta("Last buffered event".into()));
+    chat
 }
 
 #[cfg(test)]
@@ -2763,6 +3089,7 @@ mod tests {
             json: json.into(),
             exited: false,
             phone_json: None,
+            fresh_divider: false,
             settings: None,
             plan_exit: false,
             checkout: None,
@@ -2901,6 +3228,353 @@ mod tests {
             }
             out
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_start_writes_the_context_before_sending_clear_and_keeps_prompt_order() {
+        use crate::chat::types::{TurnStatus, UserPrompt};
+
+        struct Confirm;
+        impl ChatEventWatcher for Confirm {
+            fn observe(&self, _: &str, _: &HarnessEvent) {}
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let projects = fixture.path().join("projects");
+        let project = projects.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let original = concat!(
+            "{\"type\":\"user\",\"message\":{\"content\":\"Question\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Answer\"}]}}\n",
+        );
+        let old = project.join("old.jsonl");
+        std::fs::write(&old, original).unwrap();
+        let note = fixture.path().join("notes.md");
+        let workspace = fixture.path().join("checkpoint.md");
+        let note_text = fixture.path().join("notes.md");
+        let h = Harness::new(ChatLimits::default());
+        h.registry.install_fresh_start_storage(
+            fixture.path().into(),
+            projects,
+            crate::atomic_file::write_atomically,
+        );
+        h.registry.install_launch_documents(move |_| Some(format!(
+            "# Documents for this work (added by GitTerm)\n\n- Workspace checkpoint: `{}` (missing).\n- This chat's notes: `{}` (not written yet).\n",
+            workspace.display(), note_text.display(),
+        )));
+        h.registry.set_watcher(Arc::new(Confirm));
+        let mut launch = config(Some("old"));
+        launch.cwd = fixture.path().canonicalize().unwrap();
+        h.registry
+            .restore_registered(
+                "fixture-chat".into(),
+                launch,
+                ChatMetadata {
+                    workspace: "fixture".into(),
+                    session_uid: "fixture-tab".into(),
+                    persist: true,
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        let chat = h.registry.get("fixture-chat").unwrap();
+        chat.request_launch();
+        let ready = HarnessEvent::Ready {
+            session_id: Some("old".into()),
+            permission_mode: None,
+            models: vec![],
+            modes: vec![],
+            commands: vec![],
+        };
+        h.emit(0, ready);
+        wait_until(|| chat.has_reported_ready()).await;
+        chat.enable_fresh_start();
+        chat.send(HarnessCommand::FreshStart).unwrap();
+        assert!(matches!(h.commands(0).as_slice(),
+            [HarnessCommand::SendUserMessage(prompt)] if prompt.text.contains("exactly what each approval covered")));
+        for text in ["one", "two"] {
+            chat.send(HarnessCommand::SendUserMessage(UserPrompt::from(text)))
+                .unwrap();
+        }
+        assert!(h.commands(0).is_empty());
+        let notes = "title: Fixture\nstatus: open\nnext: Example\nupdated: Now\n## Asked for\nSomething\n## Decisions and limits\nNone\n## Done\nNotes\n## Running\nNone\n## Next step\nContinue\n## Where to look\nHere\n";
+        std::fs::write(&note, notes).unwrap();
+        let completed = HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Value::Null,
+            cost_usd: None,
+            rate_limit: None,
+        };
+        h.emit(0, completed.clone());
+        let path = fixture.path().join("fresh-start-fixture-chat.json");
+        wait_until(|| {
+            chat.fresh_start
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .clearing()
+        })
+        .await;
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let commands = h.commands(0);
+        let [HarnessCommand::CarryFreshStart {
+            context,
+            old_session,
+        }] = commands.as_slice()
+        else {
+            panic!("expected exactly one clear");
+        };
+        assert_eq!(old_session.as_deref(), Some("old"));
+        assert_eq!(record["context"], context.as_str());
+        assert!(context.contains(notes));
+        assert!(context.contains("User:\nQuestion\n\nAssistant:\nAnswer"));
+        assert_eq!(record["pending"][0]["text"], "one");
+        assert_eq!(record["pending"][1]["text"], "two");
+        std::fs::write(project.join("new.jsonl"), serde_json::json!({
+            "type":"attachment","attachment":{
+                "type":"hook_additional_context", "hookEvent":"SessionStart", "content":[context],
+            },
+        }).to_string()).unwrap();
+        h.emit(
+            0,
+            HarnessEvent::ConversationReset {
+                trigger: Some("clear".into()),
+            },
+        );
+        h.emit(
+            0,
+            HarnessEvent::FreshStartContextWritten {
+                session_id: Some("new".into()),
+                error: None,
+                clear_rejected: false,
+            },
+        );
+        wait_until(|| {
+            let _gate = chat.command_gate.lock().unwrap();
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            record["in_flight"]["text"] == "one"
+        })
+        .await;
+        let commands = h.commands(0);
+        let [HarnessCommand::SendUserMessage(first)] = commands.as_slice() else {
+            panic!("expected the first held prompt");
+        };
+        assert_eq!(first.text, "one");
+        h.emit(
+            0,
+            HarnessEvent::MessageLifecycle {
+                id: first.id.clone().unwrap(),
+                state: crate::chat::types::MessageState::Completed,
+            },
+        );
+        h.emit(0, completed);
+        wait_until(|| {
+            let _gate = chat.command_gate.lock().unwrap();
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            record["in_flight"]["text"] == "two"
+        })
+        .await;
+        assert!(
+            matches!(h.commands(0).as_slice(), [HarnessCommand::SendUserMessage(prompt)] if prompt.text == "two")
+        );
+        assert_eq!(std::fs::read_to_string(old).unwrap(), original);
+        assert_eq!(
+            chat.info().unwrap().claude_session_id.as_deref(),
+            Some("new")
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_start_recovers_by_saved_id_without_repeating_clear() {
+        for (checkpoint, saved) in [(false, "old"), (true, "old"), (true, "new")] {
+            let fixture = tempfile::tempdir().unwrap();
+            let projects = fixture.path().join("projects");
+            let project = projects.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let marker = "fixture carry";
+            std::fs::write(project.join("new.jsonl"), serde_json::json!({
+                "type":"attachment","attachment":{
+                    "type":"hook_additional_context", "hookEvent":"SessionStart", "content":[marker],
+                },
+            }).to_string()).unwrap();
+            let h = Harness::new(ChatLimits::default());
+            h.registry.install_fresh_start_storage(
+                fixture.path().into(),
+                projects,
+                crate::atomic_file::write_atomically,
+            );
+            let path = fixture.path().join("fresh-start-fixture-chat.json");
+            let original = serde_json::json!({
+                "chat_id":"fixture-chat", "session_uid":"fixture-tab", "old_session":"old",
+                "notes":fixture.path().join("notes.md"), "marker":marker,
+                "context":checkpoint.then_some(marker), "context_delivered":false,
+                "pending":[
+                    {"text":"first","id":"first","images":[]},
+                    {"text":"second","id":"second","images":[]},
+                ],
+                "in_flight":{"text":"possibly sent","id":"uncertain","images":[]},
+                "unconfirmed":[],
+            });
+            std::fs::write(&path, original.to_string()).unwrap();
+            let mut launch = config(Some(saved));
+            launch.cwd = fixture.path().canonicalize().unwrap();
+            h.registry
+                .restore_registered(
+                    "fixture-chat".into(),
+                    launch,
+                    ChatMetadata {
+                        workspace: "fixture".into(),
+                        session_uid: "fixture-tab".into(),
+                        persist: true,
+                    },
+                    true,
+                    None,
+                )
+                .unwrap();
+            let chat = h.registry.get("fixture-chat").unwrap();
+            chat.enable_fresh_start();
+            assert_eq!(
+                h.commands(0),
+                vec![HarnessCommand::SendUserMessage(
+                    crate::chat::types::UserPrompt {
+                        text: "first".into(),
+                        id: Some("first".into()),
+                        images: vec![]
+                    },
+                )]
+            );
+            h.emit(
+                0,
+                HarnessEvent::MessageLifecycle {
+                    id: "first".into(),
+                    state: crate::chat::types::MessageState::Completed,
+                },
+            );
+            h.emit(
+                0,
+                HarnessEvent::TurnCompleted {
+                    status: crate::chat::types::TurnStatus::Completed,
+                    usage: Value::Null,
+                    cost_usd: None,
+                    rate_limit: None,
+                },
+            );
+            wait_until(|| {
+                let _gate = chat.command_gate.lock().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                let record: Value = serde_json::from_slice(&bytes).unwrap();
+                record["in_flight"]["id"] == "second"
+            })
+            .await;
+            assert_eq!(
+                h.commands(0),
+                vec![HarnessCommand::SendUserMessage(
+                    crate::chat::types::UserPrompt {
+                        text: "second".into(),
+                        id: Some("second".into()),
+                        images: vec![]
+                    },
+                )]
+            );
+            let bytes = std::fs::read(&path).unwrap();
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["unconfirmed"][0]["text"], "possibly sent");
+            assert_eq!(record["context_delivered"], saved == "new");
+        }
+    }
+
+    fn paused_fixture(journal: &str) -> (tempfile::TempDir, Harness, Arc<Chat>) {
+        let fixture = tempfile::tempdir().unwrap();
+        let h = Harness::new(ChatLimits::default());
+        h.registry.install_fresh_start_storage(
+            fixture.path().into(),
+            fixture.path().join("projects"),
+            crate::atomic_file::write_atomically,
+        );
+        std::fs::write(
+            fixture.path().join("fresh-start-fixture-chat.json"),
+            journal,
+        )
+        .unwrap();
+        let mut launch = config(Some("old"));
+        launch.cwd = fixture.path().canonicalize().unwrap();
+        h.registry
+            .restore_registered(
+                "fixture-chat".into(),
+                launch,
+                ChatMetadata {
+                    workspace: "fixture".into(),
+                    session_uid: "fixture-tab".into(),
+                    persist: true,
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        let chat = h.registry.get("fixture-chat").unwrap();
+        (fixture, h, chat)
+    }
+
+    #[tokio::test]
+    async fn fresh_start_with_an_unreadable_record_does_not_block_the_chat() {
+        let (fixture, h, chat) = paused_fixture("not json");
+        chat.enable_fresh_start();
+        assert!(chat.send(HarnessCommand::FreshStart).is_err());
+        chat.send(HarnessCommand::SendUserMessage("hello".into()))
+            .unwrap();
+        assert!(matches!(h.commands(0).as_slice(),
+            [HarnessCommand::SendUserMessage(prompt)] if prompt.text == "hello"));
+        let path = fixture.path().join("fresh-start-fixture-chat.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
+    }
+
+    #[tokio::test]
+    async fn paused_fresh_start_retries_in_order_with_the_next_message() {
+        let record = serde_json::json!({
+            "chat_id":"fixture-chat", "session_uid":"fixture-tab", "old_session":"old",
+            "notes":"notes.md", "marker":"marker", "context":null, "context_delivered":false,
+            "pending":[{"text":"first","id":"first","images":[]}],
+            "in_flight":null, "unconfirmed":[],
+        });
+        // The missing projects folder makes the first delivery fail.
+        let (fixture, h, chat) = paused_fixture(&record.to_string());
+        chat.enable_fresh_start();
+        let view = chat.watch_fresh_start().borrow().clone().unwrap();
+        assert!(view.notice.unwrap().contains("tried again"));
+        std::fs::create_dir(fixture.path().join("projects")).unwrap();
+        chat.send(HarnessCommand::SendUserMessage("second".into()))
+            .unwrap();
+        assert!(matches!(h.commands(0).as_slice(),
+            [HarnessCommand::SendUserMessage(prompt)] if prompt.text == "first"));
+        let path = fixture.path().join("fresh-start-fixture-chat.json");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["pending"][0]["text"], "second");
+        chat.send(HarnessCommand::CloseTab).unwrap();
+        assert!(path.exists(), "closing keeps undelivered messages");
+    }
+
+    #[test]
+    fn clients_without_fresh_start_get_an_ordinary_reset() {
+        let chat = Chat::external("fixture".into(), "/fixture".into(), None);
+        let mut live = chat.attach(None, true).unwrap();
+        chat.ingest(&HarnessEvent::FreshStartDivider {
+            at: 1,
+            notes: "notes.md".into(),
+            session_id: "new".into(),
+        });
+        let event = live.live.try_recv().unwrap();
+        let reset = HarnessEvent::ConversationReset {
+            trigger: Some("clear".into()),
+        };
+        let decode = |json: &str| serde_json::from_str::<HarnessEvent>(json).unwrap();
+        assert_eq!(decode(event.desktop_json(false)), reset);
+        assert_eq!(decode(event.phone_json.as_deref().unwrap()), reset);
+        assert!(matches!(
+            decode(event.desktop_json(true)),
+            HarnessEvent::FreshStartDivider { .. }
+        ));
     }
 
     fn config(resume: Option<&str>) -> ClaudeSessionConfig {

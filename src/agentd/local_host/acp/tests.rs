@@ -308,6 +308,7 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         let mut destination = origin.clone();
         destination["workspace_uid"] = json!(DESTINATION);
         destination["name"] = json!("Destination");
+        destination["home"] = json!(root.join("destination-home"));
         origin["repos"] = json!([origin_only]);
         origin["chats"] = json!(["fixture-acp-session"]);
         origin["tabs"] = json!([{
@@ -320,6 +321,7 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         let mut later = destination.clone();
         later["workspace_uid"] = json!(LATER);
         later["name"] = json!("Later Destination");
+        later["home"] = json!(root.join("later-home"));
         let mut forbidden = destination.clone();
         forbidden["workspace_uid"] = json!(FORBIDDEN);
         forbidden["name"] = json!("Forbidden");
@@ -392,6 +394,8 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
     assert!(host.records.lock().unwrap().is_empty());
     assert!(!checkout.join("launches").exists());
     fs::remove_file(&error).unwrap();
+    #[cfg(target_os = "macos")]
+    fs::write(checkout.join("record-system-prompt"), "").unwrap();
 
     let OpenAcp::Live(mut attachment) = host
         .open_durable_acp(desktop.clone(), saved.clone(), Some(0), None)
@@ -542,6 +546,17 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
                 .code(),
             tonic::Code::PermissionDenied
         );
+        let rollouts = root.join(".codex/sessions/2026/01/01");
+        fs::create_dir_all(&rollouts).unwrap();
+        let metadata = json!({"type":"session_meta","payload":{"id":"fixture-acp-session",
+            "cwd": checkout, "originator":"codex_cli_rs","source":"cli"}});
+        let user = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Synthetic Codex question"}]}});
+        fs::write(
+            rollouts.join("rollout-fixture.jsonl"),
+            format!("{metadata}\n{user}\n"),
+        )
+        .unwrap();
         task_owner = crate::agentd::task_host::AgentTaskHost::start_find_fixture(
             &desktop,
             &store,
@@ -549,6 +564,9 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
             &host,
         )
         .unwrap();
+        task_owner
+            .wait_for_fixture_chat("codex:fixture-acp-session")
+            .await;
         let proxy_session = assert_proxy_tools_use_destination(
             &host,
             &task_owner,
@@ -710,6 +728,26 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
             host.live_acp_caller(SESSION).unwrap().unwrap().1,
             replaced_generation
         );
+        let prompts = fs::read_to_string(checkout.join("system-prompts")).unwrap();
+        let prompts: Vec<String> = prompts
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(prompts.len(), 2);
+        let line = |home: &Path, label| {
+            format!(
+                "- {label}: `{}/docs/chats/{SESSION}.md` (not written yet)",
+                home.display()
+            )
+        };
+        assert!(prompts[0].contains(&line(&checkout, "This chat's notes")));
+        assert!(prompts[1].contains(&line(&root.join("later-home"), "This chat's notes")));
+        assert!(prompts[1].contains(&line(
+            &root.join("destination-home"),
+            "Previous notes for this chat"
+        )));
+        assert!(!root.join("destination-home/docs").exists());
+        assert!(!root.join("later-home/docs").exists());
         drop(blocked_executor);
         assert_queued_proxy_tool_denied(queued_replacement).await;
         task_owner.shutdown().await.unwrap();
@@ -879,6 +917,23 @@ async fn assert_proxy_tools_use_destination(
     assert!(
         limits.get("result").is_some() && limits["result"]["isError"] != true,
         "{limits}"
+    );
+    let (_, listed) = post_task_proxy(host, tool(7, "chat_list", json!({})), session_header).await;
+    assert_eq!(
+        listed["result"]["structuredContent"]["chats"][0]["source"]["chat_id"],
+        "codex:fixture-acp-session",
+        "{listed}"
+    );
+    let (_, read) = post_task_proxy(
+        host,
+        tool(8, "chat_read", json!({"id":"codex:fixture-acp-session"})),
+        session_header,
+    )
+    .await;
+    assert_eq!(
+        read["result"]["structuredContent"]["page"]["messages"][0]["text"],
+        "Synthetic Codex question",
+        "{read}"
     );
     let create = |path: &Path| json!({"title":"fixture","objective":"Synthetic task","workspace_name":"Fixture","repository_path":path});
     let (_, refused) =

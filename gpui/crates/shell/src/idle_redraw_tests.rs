@@ -258,6 +258,7 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
                 duration_ms: None,
                 tokens: None,
                 recovery_held: false,
+                queued_limit_label: None,
                 sequence: 0,
             })
             .collect();

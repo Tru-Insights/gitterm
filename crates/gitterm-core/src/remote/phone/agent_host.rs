@@ -335,8 +335,9 @@ impl PhoneStart<'_> {
         workspace: &WorkspaceConfig<String>,
         allow_auto: bool,
     ) -> Result<RemoteClaudeChatStart, Status> {
-        let resolved = settings::resolve_start(&host_chat_defaults(self.root), &self.selection)
-            .map_err(Status::invalid_argument)?;
+        let resolved =
+            settings::resolve_start(&host_chat_defaults(self.root), &self.selection, allow_auto)
+                .map_err(Status::invalid_argument)?;
         settings::admit_start_mode(phone, &resolved.permission_mode, allow_auto)?;
         let cwd = workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
         let guidelines = crate::guidelines::for_launch(
@@ -672,6 +673,48 @@ fn locate_transcript(home: &Path, session: &str) -> Result<Option<PathBuf>, Stri
     Ok(newest.map(|(_, path)| path))
 }
 
+impl AgentPhoneHost {
+    fn history_path(&self, id: &str) -> Result<Option<PathBuf>, String> {
+        let catalog = self.catalog()?;
+        let runtime = catalog.running.iter().find(|chat| {
+            !chat.is_acp && (chat.chat_id == id || chat.phone_claude_session_id() == Some(id))
+        });
+        let session = runtime
+            .and_then(ChatInfo::phone_claude_session_id)
+            .unwrap_or(id);
+        if runtime.is_some() {
+            let owner = crate::find::shared_local_index(&self.transcript_home);
+            // A published index path takes precedence over an older registry
+            // entry, including duplicate IDs whose newest transcript changed.
+            let path = owner
+                .claude_session_path(session)
+                .or_else(|| self.chats.transcript_path(session));
+            let path = match path {
+                Some(path) if path.is_file() => Some(path),
+                _ => locate_transcript(&self.transcript_home, session)?,
+            };
+            if let Some(path) = path {
+                self.chats.record_transcript_path(session, path.clone());
+                return Ok(Some(path));
+            }
+            if self.chats.transcript_path(session).is_some() {
+                return Err(format!(
+                    "the transcript of running session {session} is gone"
+                ));
+            }
+            return Ok(None);
+        }
+        let snapshot = self.index()?;
+        // Match the app's bounded recent authority, while keeping running
+        // sessions readable even when they are older than the recent window.
+        let entry = Self::recent(&snapshot, &catalog).find(|entry| entry.id == session);
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        Ok(Some(entry.path.clone()))
+    }
+}
+
 impl PhoneHost for AgentPhoneHost {
     fn recordings_dir(&self) -> Option<PathBuf> {
         (self.recordings)()
@@ -726,38 +769,22 @@ impl PhoneHost for AgentPhoneHost {
     }
 
     fn history(&self, id: &str) -> Result<Option<Vec<Value>>, String> {
-        let catalog = self.catalog()?;
-        let runtime = catalog.running.iter().find(|chat| {
-            !chat.is_acp && (chat.chat_id == id || chat.phone_claude_session_id() == Some(id))
-        });
-        let session = runtime
-            .and_then(ChatInfo::phone_claude_session_id)
-            .unwrap_or(id);
-        if runtime.is_some() {
-            let owner = crate::find::shared_local_index(&self.transcript_home);
-            // A published index path takes precedence over an older registry
-            // entry, including duplicate IDs whose newest transcript changed.
-            let path = owner
-                .claude_session_path(session)
-                .or_else(|| self.chats.transcript_path(session));
-            let path = match path {
-                Some(path) if path.is_file() => Some(path),
-                _ => locate_transcript(&self.transcript_home, session)?,
-            };
-            if let Some(path) = path {
-                self.chats.record_transcript_path(session, path.clone());
-                return phone_http::history_events_from_path(&path).map(Some);
-            }
-            return Ok(None);
-        }
-        let snapshot = self.index()?;
-        // Match the app's bounded recent authority, while keeping running
-        // sessions readable even when they are older than the recent window.
-        let entry = Self::recent(&snapshot, &catalog).find(|entry| entry.id == session);
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        phone_http::history_events_from_path(&entry.path).map(Some)
+        self.history_path(id)?
+            .as_deref()
+            .map(phone_http::history_events_from_path)
+            .transpose()
+    }
+
+    fn history_page(
+        &self,
+        id: &str,
+        before: Option<&str>,
+    ) -> Result<Option<phone_http::HistoryPage>, phone_http::HistoryPageError> {
+        self.history_path(id)
+            .map_err(phone_http::HistoryPageError::Read)?
+            .as_deref()
+            .map(|path| phone_http::history_page_from_path(path, id, before))
+            .transpose()
     }
 
     fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
@@ -789,13 +816,15 @@ impl PhoneHost for AgentPhoneHost {
             const FULL: &[&str] = &[
                 settings::START_CAPABILITY,
                 settings::SETTINGS_CAPABILITY,
+                settings::READY_CAPABILITY,
+                settings::PAGES_CAPABILITY,
                 CONTINUE_CAPABILITY,
             ];
             FULL
         } else if self.settings.is_some() {
             settings::CAPABILITIES
         } else {
-            &[]
+            &[settings::READY_CAPABILITY, settings::PAGES_CAPABILITY]
         }
     }
 
@@ -957,7 +986,7 @@ pub(super) mod tests {
             "name": "fixture", "dir": desktop.path(), "abbrev": "F", "color": "blue", "tabs": []
         }))
         .unwrap();
-        let start = PhoneStart {
+        let mut start = PhoneStart {
             workspace: "fixture",
             pairing: "paired",
             session_uid: uuid::Uuid::new_v4().to_string(),
@@ -968,14 +997,30 @@ pub(super) mod tests {
             auto_mode: &|| false,
         };
         let defaults = crate::settings::ChatDefaults::default().new_chat_selection();
-        assert_eq!(
-            start
-                .resolve(&phone, &workspace, false)
-                .unwrap()
-                .model
-                .as_deref(),
-            Some(defaults.model.as_str())
-        );
+        // Nobody chose a mode: the phone may not use Auto, so the chat asks.
+        let asking = start.resolve(&phone, &workspace, false).unwrap();
+        assert_eq!(asking.permission_mode, "default");
+        let chat_defaults = crate::settings::ChatDefaults::default();
+        for (allow_auto, mode) in [(false, "default"), (true, "auto")] {
+            assert_eq!(
+                settings::launch_options(&chat_defaults, &phone, allow_auto)["defaults"]
+                    ["permission_mode"],
+                mode
+            );
+        }
+        start.selection = StartSelection::Inherit(crate::chats::ClaudeLaunchOverrides {
+            permission_mode: Some("auto".into()),
+            ..Default::default()
+        });
+        let denied = start.resolve(&phone, &workspace, false).unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert!(denied
+            .message()
+            .contains("Auto mode is disabled on the host Mac"));
+        start.selection = StartSelection::Inherit(Default::default());
+        let resolved = start.resolve(&phone, &workspace, true).unwrap();
+        assert_eq!(resolved.model.as_deref(), Some(defaults.model.as_str()));
+        assert_eq!(resolved.permission_mode, "auto");
         let mut settings = crate::settings::DesktopSettings::default();
         settings.chat.default_model = "haiku".into();
         crate::host_view::publish(
@@ -988,7 +1033,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             start
-                .resolve(&phone, &workspace, false)
+                .resolve(&phone, &workspace, true)
                 .unwrap()
                 .model
                 .as_deref(),

@@ -117,6 +117,7 @@ impl AttentionHub {
             HarnessEvent::Ready { .. }
                 | HarnessEvent::TurnStarted { .. }
                 | HarnessEvent::ConversationReset { .. }
+                | HarnessEvent::FreshStartDivider { .. }
                 | HarnessEvent::RuntimeRequest { .. }
                 | HarnessEvent::RuntimeRequestResolved { .. }
                 | HarnessEvent::TurnCompleted { .. }
@@ -172,7 +173,7 @@ impl AttentionHub {
             chat.title = title.into();
         }
         match event {
-            HarnessEvent::ConversationReset { .. } => {
+            HarnessEvent::ConversationReset { .. } | HarnessEvent::FreshStartDivider { .. } => {
                 chat.running = false;
                 chat.pending.clear();
                 chat.set_reason(None, now);

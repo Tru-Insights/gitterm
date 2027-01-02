@@ -184,6 +184,7 @@ fn native_chat_phone_hello_and_optional_payload_compatibility() {
         .map(|(i, event)| {
             let seq = SeqEvent {
                 phone_json: None,
+                fresh_divider: false,
                 settings: None,
                 plan_exit: false,
                 checkout: None,

@@ -25,6 +25,12 @@ pub(in crate::agentd) struct Owner<'a> {
     tab: Option<&'a Value>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::agentd) struct HistoryClaim {
+    pub workspace_uid: String,
+    pub session_uid: Option<String>,
+}
+
 fn add<'a, K: std::hash::Hash + Eq>(index: &mut Index<'a, K>, key: Option<K>, entry: Entry<'a>) {
     if let Some(key) = key {
         index
@@ -108,6 +114,83 @@ impl<'a> Catalog<'a> {
             .get(uid)
             .copied()
             .ok_or_else(|| "ACP workspace is not local".into())
+    }
+
+    /// Unlike a launch, history also recognizes a saved provider tab or a
+    /// closed registration. A conflicted claim must never become folder scope.
+    pub(in crate::agentd) fn history_claim(
+        &self,
+        local: &LocalHost,
+        agent: AcpAgent,
+        id: &str,
+    ) -> Result<Option<HistoryClaim>, &'static str> {
+        let tab = match self.providers.get(&(id, agent)) {
+            None => None,
+            Some(Some((row, tab))) => Some(HistoryClaim {
+                workspace_uid: row["workspace_uid"]
+                    .as_str()
+                    .ok_or("Missing ACP workspace identity")?
+                    .to_owned(),
+                session_uid: tab["session_uid"].as_str().map(str::to_owned),
+            }),
+            Some(None) => return Err("Conflicting saved ACP tabs"),
+        };
+        let records = local
+            .records
+            .try_lock()
+            .map_err(|_| "ACP registrations are busy")?;
+        let mut open = None;
+        let mut closed = None;
+        let mut closed_conflict = false;
+        for (index, record) in records.provider(agent, id).enumerate() {
+            if index == 16 {
+                return Err("Too many ACP registrations for this history");
+            }
+            let acp = record.acp.as_ref().expect("indexed ACP registration");
+            if acp.is_closed() {
+                if closed.is_some_and(|uid| uid != acp.workspace_uid.as_str()) {
+                    closed_conflict = true;
+                }
+                closed = Some(acp.workspace_uid.as_str());
+            } else if open.replace(record).is_some() {
+                return Err("Conflicting ACP registrations");
+            }
+        }
+        let claim = if let Some(record) = open {
+            let owner = self
+                .owner(record)
+                .map_err(|_| "Unresolved ACP registration")?;
+            Some(HistoryClaim {
+                workspace_uid: owner
+                    .workspace
+                    .workspace_uid
+                    .clone()
+                    .ok_or("Missing ACP owner")?,
+                session_uid: Some(record.start.session_uid.clone()),
+            })
+        } else if let Some(workspace_uid) = closed {
+            if closed_conflict {
+                return Err("Conflicting closed ACP registrations");
+            }
+            Some(HistoryClaim {
+                workspace_uid: workspace_uid.to_owned(),
+                session_uid: None,
+            })
+        } else {
+            None
+        };
+        drop(records);
+        if let (Some(tab), Some(claim)) = (&tab, &claim) {
+            if tab.workspace_uid != claim.workspace_uid {
+                return Err("Saved ACP tab and registration disagree about the workspace");
+            }
+        }
+        let claim = tab.or(claim);
+        if let Some(claim) = &claim {
+            self.workspace(&claim.workspace_uid)
+                .map_err(|_| "ACP owner workspace is unavailable")?;
+        }
+        Ok(claim)
     }
 
     pub(in crate::agentd::local_host) fn owner(
@@ -282,7 +365,7 @@ impl LocalHost {
         &self,
         id: &str,
         expected: &WorkspaceConfig<String>,
-    ) -> Result<Arc<Snapshot>, String> {
+    ) -> Result<(Arc<Snapshot>, Option<String>), String> {
         let snapshot = self
             .acp_catalog_snapshot()
             .map_err(|error| error.message().to_owned())?;
@@ -310,7 +393,8 @@ impl LocalHost {
         if !self.acp_catalog_current(&snapshot) {
             return Err("ACP workspace publication changed; retry open".into());
         }
-        Ok(snapshot)
+        let documents = super::acp_chat_documents(owner.workspace, &record.start.session_uid);
+        Ok((snapshot, documents))
     }
 }
 

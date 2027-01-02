@@ -1068,7 +1068,10 @@ impl Session {
             HarnessCommand::SetPermissionMode(mode) => self.change(Setting::Mode, Some(mode)).await,
             HarnessCommand::SetModel(model) => self.change(Setting::Model, Some(model)).await,
             HarnessCommand::SetEffort(effort) => self.change(Setting::Effort, effort).await,
-            HarnessCommand::SetWorkspaceContext(_) => {
+            HarnessCommand::SetWorkspaceContext(_)
+            | HarnessCommand::CarryFreshStart { .. }
+            | HarnessCommand::FreshStart
+            | HarnessCommand::ResolveFreshStartPrompt { .. } => {
                 Err("Workspace SessionStart context is only supported by Claude".into())
             }
             HarnessCommand::Shutdown | HarnessCommand::CloseTab => {

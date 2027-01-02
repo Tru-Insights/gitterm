@@ -67,6 +67,8 @@ pub enum ParsedFrame {
     /// The registered SessionStart callback, including clear and compact.
     WorkspaceContext {
         request_id: String,
+        session_id: Option<String>,
+        source: Option<String>,
     },
     /// Any other CLI-initiated control request; the session answers it the
     /// way the SDK does when no callback is configured.
@@ -130,9 +132,16 @@ pub struct ClaudeFrameParser {
     /// `result` carries it out on its `TurnCompleted` (TRU-211).
     rate_limit: Option<RateLimitReading>,
     turn: ClaudeTurn,
+    background: HashSet<String>,
+    final_input_tokens: Option<u64>,
 }
 
 impl ClaudeFrameParser {
+    #[cfg(any(feature = "claude-native-host", test))]
+    pub(super) fn background_busy(&self) -> bool {
+        !self.background.is_empty()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -169,6 +178,19 @@ impl ClaudeFrameParser {
                 });
             }
             return Vec::new();
+        }
+        if let Some(id) = str_at("/task_id").or_else(|| str_at("/tool_use_id")) {
+            match (str_at("/type"), str_at("/subtype")) {
+                (Some("system"), Some("task_started")) => {
+                    self.background.insert(id.to_owned());
+                }
+                (Some("system"), Some("task_notification"))
+                    if matches!(str_at("/status"), Some("completed" | "failed" | "stopped")) =>
+                {
+                    self.background.remove(id);
+                }
+                _ => {}
+            }
         }
         // Subagent traffic (Agent tool) carries the parent's tool_use id.
         // It is wrapped in `SubagentEvent`s so the chat nests it under the
@@ -266,6 +288,9 @@ impl ClaudeFrameParser {
             "assistant" => {
                 // Slash-command replies are synthetic and have no deltas.
                 let synthetic = str_at("/message/model") == Some("<synthetic>");
+                if let Some(tokens) = input_tokens(&v["message"]["usage"]).filter(|_| !synthetic) {
+                    self.final_input_tokens = Some(tokens);
+                }
                 if synthetic {
                     self.turn.start_message();
                 }
@@ -284,11 +309,19 @@ impl ClaudeFrameParser {
             }
             "user" => parse_tool_results(&v),
             "result" => {
-                let event = std::mem::take(&mut self.turn).result_event(
+                let mut event = std::mem::take(&mut self.turn).result_event(
                     &v,
                     self.rate_limit.take(),
                     interrupt_requested,
                 );
+                if let (Some(tokens), HarnessEvent::TurnCompleted { usage, .. }) =
+                    (self.final_input_tokens.take(), &mut event)
+                {
+                    if !usage.is_object() {
+                        *usage = json!({});
+                    }
+                    usage["gitterm_final_input_tokens"] = json!(tokens);
+                }
                 vec![ParsedFrame::Event(event)]
             }
             // Queue state of a user message sent with a `uuid` (CLI
@@ -363,6 +396,7 @@ impl ClaudeFrameParser {
         let ev = |e| vec![ParsedFrame::Event(e)];
         match event.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_start" => {
+                self.final_input_tokens = input_tokens(&event["message"]["usage"]);
                 self.tool_blocks.clear();
                 self.turn.start_message();
                 Vec::new()
@@ -890,6 +924,15 @@ fn short_api_error(text: &str) -> String {
         .collect()
 }
 
+fn input_tokens(usage: &Value) -> Option<u64> {
+    let input = usage["input_tokens"].as_u64()?;
+    Some(
+        input
+            .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))
+            .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)),
+    )
+}
+
 fn parse_control_request(v: &Value) -> Vec<ParsedFrame> {
     let Some(request_id) = v["request_id"].as_str() else {
         return vec![ParsedFrame::Event(HarnessEvent::Error(format!(
@@ -903,6 +946,10 @@ fn parse_control_request(v: &Value) -> Vec<ParsedFrame> {
         {
             return vec![ParsedFrame::WorkspaceContext {
                 request_id: request_id.into(),
+                session_id: v["request"]["input"]["session_id"]
+                    .as_str()
+                    .map(str::to_owned),
+                source: v["request"]["input"]["source"].as_str().map(str::to_owned),
             }];
         }
         let hook = match (
@@ -2019,6 +2066,24 @@ mod tests {
             .filter(|e| matches!(e, HarnessEvent::TurnStarted { .. }))
             .count();
         assert_eq!(turns, 2);
+    }
+
+    #[test]
+    fn fresh_start_final_request_input_usage_and_background_tasks() {
+        let mut parser = ClaudeFrameParser::new();
+        parser.parse_line(r#"{"type":"system","subtype":"task_started","task_id":"bash","task_type":"local_bash"}"#);
+        assert!(parser.background_busy());
+        parser.parse_line(r#"{"type":"system","subtype":"task_notification","task_id":"bash","status":"completed"}"#);
+        assert!(!parser.background_busy());
+        parser.parse_line(r#"{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":200000,"cache_creation_input_tokens":200}}}}"#);
+        parser.parse_line(r#"{"type":"assistant","message":{"model":"claude-fixture","usage":{"input_tokens":1,"cache_read_input_tokens":99980,"cache_creation_input_tokens":20},"content":[]}}"#);
+        let frames = parser.parse_line(r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":300000}}"#);
+        let [ParsedFrame::Event(HarnessEvent::TurnCompleted { usage, .. })] = frames.as_slice()
+        else {
+            panic!("expected turn completion");
+        };
+        assert_eq!(usage["gitterm_final_input_tokens"], 100001);
+        assert_eq!(usage["input_tokens"], 300000);
     }
 
     #[test]

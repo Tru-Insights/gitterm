@@ -1,5 +1,6 @@
 //! Local app link, persisted launch policy and delivery receipts.
 pub(super) mod acp;
+use acp::records::Records;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -248,10 +249,12 @@ type AcpTestProbe = fn(&Path) -> Result<bool, String>;
 
 pub struct LocalHost {
     chats: Weak<ClaudeChatRegistry>,
+    #[cfg(target_os = "macos")]
+    pub(super) machine: String,
     pub proxy: McpProxy,
     app: Arc<AppLink>,
     link: Mutex<LinkState>,
-    records: Mutex<HashMap<String, Record>>,
+    records: Mutex<Records>,
     path: PathBuf,
     acp_path: PathBuf,
     acp_replay: Option<PathBuf>,
@@ -332,6 +335,17 @@ impl LocalHost {
         workspace_root: Option<PathBuf>,
         repair_tools: bool,
     ) -> Result<Arc<Self>, String> {
+        if let Some(config) = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+            .filter(|_| repair_tools)
+        {
+            chats.install_fresh_start_storage(
+                root.to_owned(),
+                config.join("projects"),
+                atomic_write,
+            );
+        }
         let path = root.join("chats.json");
         let acp_path = root.join("acp-chats.json");
         let records = read_records(&path)?;
@@ -430,9 +444,13 @@ impl LocalHost {
             loaded.insert(delivery.id.clone(), delivery);
         }
         let app = Arc::new(AppLink::default());
+        #[cfg(target_os = "macos")]
+        let chat_machine = machine.clone();
         let proxy = McpProxy::start(machine, app.clone())?;
         let host = Arc::new(Self {
             chats: Arc::downgrade(chats),
+            #[cfg(target_os = "macos")]
+            machine: chat_machine,
             proxy,
             app,
             link: Mutex::new(LinkState {
@@ -989,6 +1007,13 @@ impl LocalHost {
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn live_chat_info(&self) -> Vec<super::claude_chats::ChatInfo> {
+        self.chats
+            .upgrade()
+            .map_or_else(Vec::new, |chats| chats.list_with_acp())
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn acp_caller_owner<'a>(
         &self,
         catalog: &acp::catalog::Catalog<'a>,
@@ -1296,17 +1321,24 @@ impl LocalHost {
                     super::server::canonical_dir(&record.start.cwd, "registered cwd")?
                         == Path::new(&start.cwd)
                 };
-                if !record.start.persist
-                    || !same_workspace
-                    || !same_checkout
-                    || start
-                        .resume
-                        .as_ref()
-                        .is_some_and(|resume| record.start.resume.as_ref() != Some(resume))
+                let mismatch =
+                    || Status::already_exists("session_uid already belongs to another Claude chat");
+                if !record.start.persist || !same_workspace || !same_checkout {
+                    return Err(mismatch());
+                }
+                if let Some(requested) = start
+                    .resume
+                    .as_deref()
+                    .filter(|resume| record.start.resume.as_deref() != Some(*resume))
                 {
-                    return Err(Status::already_exists(
-                        "session_uid already belongs to another Claude chat",
-                    ));
+                    let current = record.start.resume.as_deref().ok_or_else(mismatch)?;
+                    if !local
+                        || !chats
+                            .fresh_start_replaces(current, requested)
+                            .map_err(Status::data_loss)?
+                    {
+                        return Err(mismatch());
+                    }
                 }
                 let id = record.chat_id.clone();
                 if !record.is_durable() {
@@ -1951,7 +1983,7 @@ impl LocalHost {
         };
         let chat_id = attachment.opened.chat_id.clone();
         use std::collections::hash_map::Entry;
-        let save = match records.entry(chat_id.clone()) {
+        let save = match records.claude_entry(chat_id.clone()) {
             Entry::Vacant(entry) => {
                 // An adopted process may have reported Ready before it had a record.
                 let confirmed = attachment.chat.has_reported_ready();
@@ -1971,6 +2003,11 @@ impl LocalHost {
             }
             Entry::Occupied(mut entry) => {
                 let record = entry.get_mut();
+                if record.acp.is_some() {
+                    return Err(Status::already_exists(
+                        "chat ID belongs to an ACP registration",
+                    ));
+                }
                 if local && !from_workspace && !record.allowed_tools_set {
                     // Claude reads --allowedTools at launch. Save the owner's list for restore.
                     record.start.allowed_tools = start.allowed_tools;
@@ -2724,7 +2761,10 @@ impl ChatEventWatcher for LocalHost {
         after_reset: bool,
     ) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
-        let Some(record) = rows.get_mut(chat_id).filter(|record| record.is_durable()) else {
+        let Some(record) = rows
+            .get_mut(chat_id)
+            .filter(|record| record.acp.is_none() && record.is_durable())
+        else {
             return Ok(());
         };
         super::server::validate_claude_session_id(session_id)
@@ -2789,7 +2829,7 @@ impl ChatEventWatcher for LocalHost {
             }
         };
         let mut rows = self.records.lock().expect("registry poisoned");
-        let Some(record) = rows.get_mut(chat_id) else {
+        let Some(record) = rows.get_mut(chat_id).filter(|record| record.acp.is_none()) else {
             return;
         };
         let mut changed = false;
@@ -4077,6 +4117,189 @@ mod tests {
             .await
             .unwrap();
         cdp.abort();
+        owner.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_chat_tools_scope_shared_folders_by_owner() {
+        use rmcp::{
+            model::CallToolRequestParams,
+            transport::streamable_http_client::{
+                StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+            },
+            ServiceExt,
+        };
+
+        // The Find controller disables native watches process-wide after a timeout.
+        // Give this agent fixture its own controller, as with the worker rehearsal.
+        const CHILD: &str = "GITTERM_V6_CHAT_TOOLS_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agentd::local_host::tests::claude_chat_tools_scope_shared_folders_by_owner",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "Claude chat tool fixture failed: {status}"
+            );
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let desktop = root.join("desktop");
+        let agent = root.join("agent");
+        let home = root.join("home");
+        let shared = root.join("shared");
+        let sibling = root.join("shared-sibling");
+        let outside = root.join("outside");
+        let bulk = root.join("bulk");
+        for dir in [&desktop, &agent, &home, &shared, &sibling, &outside, &bulk] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, &agent, "fixture-mac".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let mut caller = start(&shared);
+        caller.workspace_uid = Some("10000000-0000-4000-8000-000000000010".into());
+        caller.resume = Some("owned-here".into());
+        let hidden_ids: Vec<_> = (0..201).map(|index| format!("bulk-{index}")).collect();
+        let workspace = json!({"workspaces":[
+            {"name":"fixture","abbrev":"A","dir":shared,"color":"blue","workspace_uid":caller.workspace_uid,
+             "chats":["owned-here"],"tabs":[{"dir":shared,"session_uid":caller.session_uid,"chat_session_id":"owned-here"}]},
+            {"name":"Other Fixture","abbrev":"B","dir":outside,"repos":[shared],"color":"blue",
+             "workspace_uid":"10000000-0000-4000-8000-000000000011","chats":["owned-there"],"tabs":[]},
+            {"name":"Bulk Fixture","abbrev":"C","dir":bulk,"color":"blue",
+             "workspace_uid":"10000000-0000-4000-8000-000000000012","chats":hidden_ids,"tabs":[]}
+        ],"active_workspace":0});
+        std::fs::write(desktop.join("workspaces.json"), workspace.to_string()).unwrap();
+        host.install_catalog_fixture(&desktop, &agent);
+        let projects = home.join(".claude/projects/fixture");
+        std::fs::create_dir_all(&projects).unwrap();
+        for (id, cwd) in [
+            ("owned-here", &shared),
+            ("owned-there", &shared),
+            ("unowned-here", &shared),
+            ("unowned-outside", &outside),
+            ("unowned-sibling", &sibling),
+        ] {
+            let user = json!({"type":"user","cwd":cwd,"message":{"content":"Synthetic question"}});
+            let assistant = json!({"type":"assistant","timestamp":"2026-01-01T00:00:00Z",
+                "message":{"model":"fixture-model","content":[{"type":"text","text":"Synthetic reply"}]}});
+            std::fs::write(
+                projects.join(format!("{id}.jsonl")),
+                format!("{user}\n{assistant}\n"),
+            )
+            .unwrap();
+        }
+        let rollouts = home.join(".codex/sessions/2026/01/01");
+        std::fs::create_dir_all(&rollouts).unwrap();
+        let hidden = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Synthetic hidden chat"}]}});
+        for id in &hidden_ids {
+            let metadata =
+                json!({"type":"session_meta","payload":{"id":id,"cwd":outside,"source":"cli"}});
+            std::fs::write(
+                rollouts.join(format!("rollout-{id}.jsonl")),
+                format!("{metadata}\n{hidden}\n"),
+            )
+            .unwrap();
+        }
+        let owner = crate::agentd::task_host::AgentTaskHost::start_find_fixture(
+            &desktop, &agent, home, &host,
+        )
+        .unwrap();
+        let _attachment = host.start(caller.clone(), None, true).unwrap();
+        owner.wait_for_fixture_chat("claude:unowned-sibling").await;
+        let endpoint = format!(
+            "{}/tasks/mcp?caller={}",
+            host.proxy.endpoint, caller.session_uid
+        );
+        let mcp = ()
+            .serve(StreamableHttpClientTransport::from_config(
+                StreamableHttpClientTransportConfig::with_uri(endpoint)
+                    .auth_header(host.proxy.token.clone()),
+            ))
+            .await
+            .unwrap();
+        let call = |name: &'static str, args: serde_json::Value| {
+            mcp.call_tool(
+                CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone()),
+            )
+        };
+        let list = call("chat_list", json!({}))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let rows = list["chats"].as_array().unwrap();
+        let ids: HashSet<_> = rows
+            .iter()
+            .map(|chat| chat["source"]["chat_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            HashSet::from(["claude:owned-here", "claude:unowned-here"])
+        );
+        assert!(
+            rows.iter()
+                .all(|chat| chat["model"] == "fixture-model"
+                    && chat["source"]["mac"] == "fixture-mac")
+        );
+        for id in ["owned-there", "unowned-outside", "unowned-sibling"] {
+            let result = call("chat_read", json!({"id":format!("claude:{id}")}))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{id}");
+        }
+        let read = call("chat_read", json!({"id":"claude:owned-here","page_size":1}))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(read["page"]["messages"][0]["text"], "Synthetic reply");
+        let page_two = call(
+            "chat_read",
+            json!({"id":"claude:owned-here","cursor":read["page"]["next_cursor"]}),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+        assert_eq!(
+            page_two["page"]["messages"][0]["text"],
+            "Synthetic question"
+        );
+        let switched = call(
+            "chat_read",
+            json!({"id":"claude:owned-there","workspace":"Other Fixture"}),
+        )
+        .await
+        .unwrap();
+        assert!(switched.structured_content.is_some(), "{switched:?}");
+        let capped = call("chat_list", json!({"workspace":"Other Fixture"}))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(capped["scan_capped"], false);
+        assert_eq!(capped["result_capped"], false);
+        assert!(capped["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| { chat["source"]["chat_id"] == "claude:owned-there" }));
+        let inexact = call("chat_list", json!({"workspace":"other fixture"}))
+            .await
+            .unwrap();
+        assert_eq!(inexact.is_error, Some(true));
+        mcp.cancel().await.unwrap();
         owner.shutdown().await.unwrap();
     }
 

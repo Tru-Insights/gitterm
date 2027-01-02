@@ -42,7 +42,10 @@ use warp::Filter;
 
 use super::claude_chats::{Chat, ChatActivity, ChatAttachment, Gap, SeqEvent};
 use super::phones::{PairError, PhoneInfo, PhoneRegistry, Throttle};
-use super::settings::{self, CAPABILITIES_HEADER, SETTINGS_CAPABILITY, START_CAPABILITY};
+use super::settings::{
+    self, CAPABILITIES_HEADER, PAGES_CAPABILITY, READY_CAPABILITY, SETTINGS_CAPABILITY,
+    START_CAPABILITY,
+};
 use crate::chat::types::{HarnessCommand, RuntimeDecision, UserPrompt};
 
 /// Where the phone server listens and keeps its paired phones.
@@ -425,6 +428,7 @@ fn routes_with_remote(
         .and(warp::path!("api" / "history"))
         .and(warp::query::<HistoryQuery>())
         .and(auth)
+        .and(capabilities)
         .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_history);
@@ -1110,6 +1114,7 @@ fn repo_name_for(cwd: &std::path::Path) -> String {
 #[derive(Deserialize)]
 struct HistoryQuery {
     session: String,
+    before: Option<String>,
 }
 
 /// A Claude session id names a transcript file: plain characters only.
@@ -1227,6 +1232,7 @@ async fn handle_recording(
 async fn handle_history(
     query: HistoryQuery,
     authorization: Option<String>,
+    capabilities: Option<String>,
     remote: Option<SocketAddr>,
     state: PhoneState,
 ) -> Result<Response<Body>, Infallible> {
@@ -1240,6 +1246,39 @@ async fn handle_history(
     }
     let session = query.session.clone();
     let host = state.host.clone();
+    let paged = host.capabilities().contains(&PAGES_CAPABILITY)
+        && requested_capabilities(capabilities.as_deref()).any(|id| id == PAGES_CAPABILITY);
+    if query.before.is_some() && !paged {
+        return Ok(ApiError::BadRequest("history paging is unavailable".into()).into_response());
+    }
+    if paged {
+        let result = tokio::task::spawn_blocking(move || {
+            match host.history_page(&session, query.before.as_deref()) {
+                Ok(Some(page)) => {
+                    let mut value = json!(page);
+                    value["session_id"] = json!(session);
+                    Ok(json_response(StatusCode::OK, &value))
+                }
+                Ok(None) if query.before.is_some() => Err(HistoryPageError::Changed),
+                Ok(None) => Ok(ApiError::NotFound(format!(
+                    "no transcript for Claude session {session}"
+                ))
+                .into_response()),
+                Err(error) => Err(error),
+            }
+        })
+        .await;
+        return Ok(match result {
+            Ok(Ok(response)) => response,
+            Ok(Err(HistoryPageError::Changed)) => {
+                json_response(StatusCode::CONFLICT, &json!({"error":"history_changed"}))
+            }
+            Ok(Err(HistoryPageError::Read(error))) => ApiError::Internal(error).into_response(),
+            Err(error) => {
+                ApiError::Internal(format!("history task failed: {error}")).into_response()
+            }
+        });
+    }
     let loaded = tokio::task::spawn_blocking(move || host.history(&session)).await;
     match loaded {
         Ok(Ok(Some(events))) => Ok(json_response(
@@ -1294,6 +1333,122 @@ pub(super) fn history_events_from_path(path: &std::path::Path) -> Result<Vec<Val
     let entries = crate::chat::history::load_claude_history(path)
         .map_err(|err| format!("could not read transcript {}: {err}", path.display()))?;
     Ok(crate::chat::history::history_payloads(entries))
+}
+
+/// The absolute wire-event offset lets the phone keep row identity across prepends.
+#[derive(Default, serde::Serialize)]
+pub struct HistoryPage {
+    events: Vec<Value>,
+    start: usize,
+    before: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum HistoryPageError {
+    Read(String),
+    Changed,
+}
+
+pub(super) fn history_page_from_path(
+    path: &std::path::Path,
+    session: &str,
+    before: Option<&str>,
+) -> Result<HistoryPage, HistoryPageError> {
+    use crate::chat::history::{history_payloads, parse_claude_transcript_with_boundaries};
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        if before.is_some() && error.kind() == std::io::ErrorKind::NotFound {
+            HistoryPageError::Changed
+        } else {
+            HistoryPageError::Read(format!(
+                "could not read transcript {}: {error}",
+                path.display()
+            ))
+        }
+    })?;
+    let mut boundaries = vec![0];
+    let entries = parse_claude_transcript_with_boundaries(&text, |at| {
+        if at > *boundaries.last().unwrap() {
+            boundaries.push(at);
+        }
+    });
+    // Convert complete turns so expansion (such as subagent timestamps) counts
+    // toward both the cursor offset and the page size.
+    let mut turns = Vec::with_capacity(boundaries.len());
+    let mut entries = entries.into_iter();
+    let mut events = Vec::new();
+    for (index, &start) in boundaries.iter().enumerate() {
+        turns.push(events.len());
+        let end = boundaries
+            .get(index + 1)
+            .copied()
+            .unwrap_or(start + entries.len());
+        events.extend(history_payloads(
+            entries.by_ref().take(end - start).collect(),
+        ));
+    }
+    let (end, source) = match before {
+        None => (events.len(), text.as_bytes()),
+        Some(cursor) => {
+            let mut fields = cursor.split('.');
+            let at = fields
+                .next()
+                .and_then(|index| index.parse::<usize>().ok())
+                .filter(|at| *at > 0 && *at < events.len() && turns.binary_search(at).is_ok())
+                .ok_or(HistoryPageError::Changed)?;
+            let source = fields
+                .next()
+                .and_then(|length| length.parse::<usize>().ok())
+                .and_then(|length| text.as_bytes().get(..length))
+                .ok_or(HistoryPageError::Changed)?;
+            if history_cursor(session, &events[at], at, source) != cursor {
+                return Err(HistoryPageError::Changed);
+            }
+            (at, source)
+        }
+    };
+
+    const MAX_EVENTS: usize = 400;
+    const MAX_BYTES: usize = 1_000_000;
+    let mut start = end;
+    let mut bytes = 2; // JSON array brackets
+    for turn in turns.into_iter().rev().filter(|turn| *turn < end) {
+        let total = bytes
+            + events[turn..start]
+                .iter()
+                .map(|event| event.to_string().len() + 1)
+                .sum::<usize>();
+        if start != end && (end - turn > MAX_EVENTS || total > MAX_BYTES) {
+            break;
+        }
+        start = turn;
+        bytes = total;
+    }
+    let before = (start > 0).then(|| history_cursor(session, &events[start], start, source));
+    events.truncate(end);
+    Ok(HistoryPage {
+        events: events.split_off(start),
+        start,
+        before,
+    })
+}
+
+fn history_cursor(session: &str, event: &Value, boundary: usize, source: &[u8]) -> String {
+    use ring::digest::{Context, SHA256};
+    use std::fmt::Write;
+    let mut digest = Context::new(&SHA256);
+    digest.update(session.as_bytes());
+    digest.update(b"\n");
+    digest.update(event.to_string().as_bytes());
+    digest.update(b"\n");
+    // The source prefix also detects replacements after the boundary.
+    // Hash the original bytes so appended records and synthetic EOF events
+    // cannot invalidate cursors into the earlier turns.
+    digest.update(source);
+    let mut cursor = format!("{boundary}.{}.", source.len());
+    for byte in digest.finish().as_ref() {
+        write!(cursor, "{byte:02x}").expect("writing to a String");
+    }
+    cursor
 }
 
 /// A socket's first message.
@@ -1494,6 +1649,11 @@ async fn relay(
             .capabilities
             .iter()
             .any(|capability| capability == SETTINGS_CAPABILITY);
+    let ready_enabled = state.host.capabilities().contains(&READY_CAPABILITY)
+        && hello.capabilities.iter().any(|id| id == READY_CAPABILITY);
+    let pages_enabled = !attachment.chat.is_acp()
+        && state.host.capabilities().contains(&PAGES_CAPABILITY)
+        && hello.capabilities.iter().any(|id| id == PAGES_CAPABILITY);
     let mut frame = json!({
         "type": "opened",
         "protocol": 1,
@@ -1503,6 +1663,17 @@ async fn relay(
         "gap": opened.gap,
         "scope": phone.scope.label(),
     });
+    let mut capabilities = Vec::new();
+    if ready_enabled {
+        capabilities.push(READY_CAPABILITY);
+        frame["runtime"] = json!(attachment.chat.run_id());
+    }
+    if pages_enabled {
+        capabilities.push(PAGES_CAPABILITY);
+    }
+    if !capabilities.is_empty() {
+        frame["capabilities"] = json!(capabilities);
+    }
     if settings_enabled {
         if let Some(snapshot) = attachment.settings.as_ref() {
             frame["settings"] = settings_frame(state, phone, snapshot.clone()).await?;
@@ -1512,43 +1683,79 @@ async fn relay(
 
     // A page with nothing to continue from (a first view, or a gap) gets
     // the history; live events follow it.
-    if hello.after_seq.is_none() || opened.gap {
+    if (hello.after_seq.is_none() || opened.gap) && pages_enabled {
+        let host = state.host.clone();
+        let session = opened.claude_session_id.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let page = match session {
+                Some(session) => host.history_page(&session, None)?.unwrap_or_default(),
+                None => HistoryPage::default(),
+            };
+            let mut frame = json!(page);
+            frame["type"] = json!("history");
+            Ok::<_, HistoryPageError>(frame.to_string())
+        })
+        .await;
+        if !state.host.chat_available(&attachment.chat) {
+            return Ok(Ended::NotRunning);
+        }
+        match loaded {
+            Ok(Ok(frame)) => send(sink, Message::text(frame)).await.map_err(gone)?,
+            error => {
+                send_json(
+                    sink,
+                    json!({"type":"error", "message":"Could not load chat history"}),
+                )
+                .await
+                .map_err(gone)?;
+                return Err(format!("paged history unavailable: {error:?}"));
+            }
+        }
+    } else if hello.after_seq.is_none() || opened.gap {
         let history_host = state.host.clone();
         let events = if attachment.chat.is_acp() {
             let buffered = std::mem::take(&mut attachment.replay);
             tokio::task::spawn_blocking(move || acp_phone_history(buffered))
                 .await
-                .map_err(|error| format!("project ACP phone history: {error}"))??
+                .map_err(|error| format!("project ACP phone history: {error}"))
+                .and_then(|result| result)
         } else if let Some(history) = attachment.history.take() {
-            history
+            Ok(history)
         } else {
             match opened.claude_session_id.clone() {
                 Some(session) => {
-                    match tokio::task::spawn_blocking(move || history_host.history(&session)).await
-                    {
-                        Ok(Ok(events)) => events.unwrap_or_default(),
-                        Ok(Err(err)) => {
-                            eprintln!(
-                                "[phone] {}: chat {}: history unavailable: {err}",
-                                phone.id, opened.chat_id
-                            );
-                            Vec::new()
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[phone] {}: chat {}: history task failed: {err}",
-                                phone.id, opened.chat_id
-                            );
-                            Vec::new()
-                        }
-                    }
+                    tokio::task::spawn_blocking(move || history_host.history(&session))
+                        .await
+                        .map_err(|error| format!("history task failed: {error}"))
+                        .and_then(|result| result)
+                        .map(Option::unwrap_or_default)
                 }
-                None => Vec::new(),
+                None => Ok(Vec::new()),
             }
         };
         if !state.host.chat_available(&attachment.chat) {
             return Ok(Ended::NotRunning);
         }
+        let events = match events {
+            Ok(events) => events,
+            Err(error) if ready_enabled => {
+                send_json(
+                    sink,
+                    json!({"type":"error", "message":"Could not load chat history"}),
+                )
+                .await
+                .map_err(gone)?;
+                return Err(error);
+            }
+            Err(error) if attachment.chat.is_acp() => return Err(error),
+            Err(error) => {
+                eprintln!(
+                    "[phone] {}: chat {}: history unavailable: {error}",
+                    phone.id, opened.chat_id
+                );
+                Vec::new()
+            }
+        };
         send_json(sink, json!({"type": "history", "events": events}))
             .await
             .map_err(gone)?;
@@ -1559,6 +1766,11 @@ async fn relay(
             return Ok(Ended::NotRunning);
         }
         send(sink, Message::text(event_frame(&event, true)))
+            .await
+            .map_err(gone)?;
+    }
+    if ready_enabled {
+        send_json(sink, json!({"type":"ready"}))
             .await
             .map_err(gone)?;
     }
@@ -1828,7 +2040,14 @@ fn is_set_mode(update: &Value) -> bool {
 }
 
 pub(super) fn filtered_event(event: &crate::chat::types::HarnessEvent) -> Option<Arc<str>> {
-    let filtered = without_mode_suggestions(event)?;
+    use crate::chat::types::HarnessEvent;
+    // `None` sends the original. A phone does not know the divider.
+    let filtered = match event {
+        HarnessEvent::FreshStartDivider { .. } => HarnessEvent::ConversationReset {
+            trigger: Some("clear".into()),
+        },
+        event => without_mode_suggestions(event)?,
+    };
     Some(
         serde_json::to_string(&filtered)
             .expect("permission event serializes")
@@ -3806,6 +4025,355 @@ mod tests {
         assert_eq!(recv_json(&mut client).await["events"][0]["text"], "frozen");
     }
 
+    fn transcript_line(kind: &str, content: Value) -> String {
+        format!("{}\n", json!({"type":kind, "message":{"content":content}}))
+    }
+
+    fn generated_turn(prompt: &str, text: &str, replies: usize) -> String {
+        let mut turn = transcript_line("user", json!(prompt));
+        for _ in 0..replies {
+            turn.push_str(&transcript_line(
+                "assistant",
+                json!([{"type":"text","text":text}]),
+            ));
+        }
+        turn
+    }
+
+    #[test]
+    fn claude_pages_keep_whole_turns_and_accept_an_empty_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture.jsonl");
+        let newest = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            history_page_from_path(&path, "fixture", None).unwrap()
+        };
+        let empty = newest("");
+        assert_eq!(json!(empty), json!({"events":[],"start":0,"before":null}));
+        let open = newest(&generated_turn("Only open turn", "running", 1));
+        assert!(open.before.is_none());
+        assert_eq!(open.events[0]["text"], "Only open turn");
+
+        let prior = generated_turn("Earlier", "old", 1);
+        let mut large = generated_turn("Large turn", "tool work", 399);
+        large.push_str(&format!(
+            "{}\n",
+            json!({
+                "type":"attachment", "attachment":{
+                    "type":"queued_command", "commandMode":"prompt", "prompt":"Queued prompt"
+                }
+            })
+        ));
+        large.push_str(&transcript_line(
+            "user",
+            json!(
+            "GitTerm delivery (not typed by the user):\nWorker done.\nGitTerm delegation: worker-1"
+        ),
+        ));
+        large.push_str(&transcript_line(
+            "assistant",
+            json!([{"type":"text","text":"after delivery"}]),
+        ));
+        let page = newest(&(prior + &large));
+        assert_eq!(page.events[0]["text"], "Large turn");
+        assert!(page
+            .events
+            .iter()
+            .any(|event| event["text"] == "Queued prompt"));
+        assert!(page
+            .events
+            .iter()
+            .any(|event| event.get("delivery").is_some()));
+        assert!(page.events.len() > 400 && page.before.is_some());
+        let earlier = history_page_from_path(&path, "fixture", page.before.as_deref()).unwrap();
+        assert_eq!(earlier.events[0]["text"], "Earlier");
+        assert!(earlier.before.is_none());
+
+        let huge = "x".repeat(1_010_000);
+        let by_bytes = newest(
+            &(generated_turn("Small turn", "short", 1)
+                + &generated_turn("Oversized by bytes", &huge, 1)),
+        );
+        assert_eq!(by_bytes.events[0]["text"], "Oversized by bytes");
+        assert!(by_bytes.before.is_some() && json!(by_bytes).to_string().len() > 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn negotiated_claude_pages_keep_legacy_shapes_and_validate_a_growing_transcript() {
+        struct PageHost {
+            chats: Arc<ClaudeChatRegistry>,
+            path: PathBuf,
+        }
+        impl super::super::PhoneHost for PageHost {
+            fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+                Ok((vec![], vec![]))
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<Value>>, String> {
+                history_events_from_path(&self.path).map(Some)
+            }
+            fn history_page(
+                &self,
+                session: &str,
+                before: Option<&str>,
+            ) -> Result<Option<HistoryPage>, HistoryPageError> {
+                history_page_from_path(&self.path, session, before).map(Some)
+            }
+            fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
+                let mut attachment = self.chats.attach(id, after)?;
+                attachment.opened.claude_session_id = Some("fixture-session".into());
+                Some(attachment)
+            }
+            fn capabilities(&self) -> &[&str] {
+                &[PAGES_CAPABILITY, READY_CAPABILITY]
+            }
+        }
+
+        let mut fx = fixture();
+        let path = fx._dir.path().join("fixture.jsonl");
+        let transcript: String = (0..2_500)
+            .map(|turn| generated_turn(&format!("Prompt {turn}"), &"x".repeat(3_000), 2))
+            .collect();
+        std::fs::write(&path, &transcript).unwrap();
+        fx.state.host = Arc::new(PageHost {
+            chats: fx.chats.clone(),
+            path: path.clone(),
+        });
+        let (token, _) = paired_token(&fx.phones, PhoneScope::View);
+        let filters = routes(fx.state.clone());
+        let mut legacy = warp::test::ws()
+            .path("/api/ws")
+            .handshake(filters.clone())
+            .await
+            .unwrap();
+        legacy
+            .send_text(json!({"type":"hello","token":token,"chat_id":fx.chat_id}).to_string())
+            .await;
+        assert!(recv_json(&mut legacy).await.get("capabilities").is_none());
+        let legacy_history = recv_json(&mut legacy).await;
+        assert_eq!(legacy_history["events"].as_array().unwrap().len(), 10_000);
+        assert!(legacy_history.get("before").is_none());
+        drop(legacy);
+
+        let mut phone = warp::test::ws()
+            .path("/api/ws")
+            .handshake(filters.clone())
+            .await
+            .unwrap();
+        phone
+            .send_text(
+                json!({"type":"hello","token":token,"chat_id":fx.chat_id,
+            "capabilities":[READY_CAPABILITY,PAGES_CAPABILITY]})
+                .to_string(),
+            )
+            .await;
+        let opened = recv_json(&mut phone).await;
+        assert_eq!(
+            opened["capabilities"],
+            json!([READY_CAPABILITY, PAGES_CAPABILITY])
+        );
+        let page = recv_json(&mut phone).await;
+        assert_eq!(page["type"], "history");
+        assert!(page.to_string().len() < 1_500_000);
+        let events = page["events"].as_array().unwrap();
+        assert!(events.len() <= 400);
+        assert!(events.len() < 10_000);
+        assert_eq!(events.len() % 4, 0);
+        assert_eq!(events[0]["type"], "user_prompt");
+        assert_eq!(recv_json(&mut phone).await["type"], "ready");
+
+        let http = |session: &str, cursor: Option<&str>, paged: bool| {
+            let path = match cursor {
+                Some(cursor) => format!("/api/history?session={session}&before={cursor}"),
+                None => format!("/api/history?session={session}"),
+            };
+            let request = warp::test::request()
+                .path(&path)
+                .header("authorization", format!("Bearer {token}"));
+            if paged {
+                request.header(CAPABILITIES_HEADER, PAGES_CAPABILITY)
+            } else {
+                request
+            }
+        };
+        let http_legacy = http("fixture-session", None, false).reply(&filters).await;
+        let body: Value = serde_json::from_slice(http_legacy.body()).unwrap();
+        assert_eq!(
+            body,
+            json!({"session_id":"fixture-session","events":legacy_history["events"]})
+        );
+        let cursor = page["before"].as_str().unwrap();
+        let before_growth = http("fixture-session", Some(cursor), true)
+            .reply(&filters)
+            .await;
+        assert_eq!(before_growth.status(), StatusCode::OK);
+        // Continue what was an open turn at EOF, then start a new one.
+        let grown = transcript.clone()
+            + &transcript_line("assistant", json!([{"type":"text","text":"continued"}]))
+            + &generated_turn("New prompt", "new answer", 1);
+        std::fs::write(&path, grown).unwrap();
+        let after_growth = http("fixture-session", Some(cursor), true)
+            .reply(&filters)
+            .await;
+        assert_eq!(before_growth.body(), after_growth.body());
+        assert_eq!(
+            http("other-session", Some(cursor), true)
+                .reply(&filters)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        std::fs::write(&path, transcript.replacen("Prompt 2499", "Edited 2499", 1)).unwrap();
+        let changed = http("fixture-session", Some(cursor), true)
+            .reply(&filters)
+            .await;
+        assert_eq!(changed.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(changed.body()).unwrap(),
+            json!({"error":"history_changed"})
+        );
+        let fresh = http("fixture-session", None, true).reply(&filters).await;
+        let fresh: Value = serde_json::from_slice(fresh.body()).unwrap();
+        assert_ne!(fresh["before"], page["before"]);
+    }
+
+    #[tokio::test]
+    async fn acp_socket_keeps_full_buffer_when_phone_offers_pages() {
+        struct AcpHost(Arc<Chat>);
+        impl super::super::PhoneHost for AcpHost {
+            fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+                Ok((vec![], vec![]))
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<Value>>, String> {
+                panic!("ACP uses its buffered events")
+            }
+            fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
+                assert_eq!(id, self.0.chat_id());
+                self.0.attach_acp_phone(after)
+            }
+            fn capabilities(&self) -> &[&str] {
+                &[PAGES_CAPABILITY, READY_CAPABILITY]
+            }
+        }
+        let mut fx = fixture();
+        let acp = super::super::claude_chats::test_acp_chat();
+        let id = acp.chat_id().to_owned();
+        fx.state.host = Arc::new(AcpHost(acp));
+        let (token, _) = paired_token(&fx.phones, PhoneScope::View);
+        let mut phone = warp::test::ws()
+            .path("/api/ws")
+            .handshake(routes(fx.state.clone()))
+            .await
+            .unwrap();
+        phone
+            .send_text(
+                json!({"type":"hello","token":token,"chat_id":id,
+            "capabilities":[READY_CAPABILITY,PAGES_CAPABILITY]})
+                .to_string(),
+            )
+            .await;
+        let opened = recv_json(&mut phone).await;
+        assert_eq!(opened["capabilities"], json!([READY_CAPABILITY]));
+        let history = recv_json(&mut phone).await;
+        assert!(history.get("before").is_none());
+        assert_eq!(history["events"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            history["events"][0]["event"]["data"],
+            "First buffered event"
+        );
+        assert_eq!(history["events"][1]["event"]["data"], "Last buffered event");
+        assert_eq!(recv_json(&mut phone).await["type"], "ready");
+    }
+
+    #[tokio::test]
+    async fn chat_ready_negotiates_legacy_frames_and_reports_history_failure() {
+        struct ReadyHost {
+            chats: Arc<ClaudeChatRegistry>,
+            fail: bool,
+        }
+        impl super::super::PhoneHost for ReadyHost {
+            fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+                Ok((vec![], vec![]))
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<Value>>, String> {
+                if self.fail {
+                    Err("fixture read failure".into())
+                } else {
+                    Ok(Some(vec![json!({"type":"user_prompt","text":"fixture"})]))
+                }
+            }
+            fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
+                let mut attachment = self.chats.attach(id, after)?;
+                attachment.opened.claude_session_id = Some("fixture-session".into());
+                Some(attachment)
+            }
+            fn capabilities(&self) -> &[&str] {
+                &[READY_CAPABILITY]
+            }
+        }
+
+        for fail in [false, true] {
+            let mut fx = fixture();
+            fx.state.host = Arc::new(ReadyHost {
+                chats: fx.chats.clone(),
+                fail,
+            });
+            let turn = HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            };
+            fx.events.send(turn.clone()).unwrap();
+            let standing = fx._desktop.live.recv().await.unwrap();
+            let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+            for negotiated in [false, true] {
+                let filters = routes(fx.state.clone());
+                let mut client = warp::test::ws()
+                    .path("/api/ws")
+                    .handshake(filters)
+                    .await
+                    .unwrap();
+                let mut hello = json!({"type":"hello","token":token,"chat_id":fx.chat_id});
+                let mut opened = json!({"type":"opened","protocol":1,"chat_id":fx.chat_id,
+                    "claude_session_id":"fixture-session","head_seq":fx._desktop.chat.head_seq(),"gap":false,"scope":"act"});
+                if negotiated {
+                    hello["capabilities"] = json!([READY_CAPABILITY]);
+                    opened["capabilities"] = json!([READY_CAPABILITY]);
+                    opened["runtime"] = json!(fx._desktop.chat.run_id());
+                }
+                client.send_text(hello.to_string()).await;
+                assert_eq!(recv_json(&mut client).await, opened);
+                if fail && negotiated {
+                    assert_eq!(
+                        recv_json(&mut client).await,
+                        json!({"type":"error","message":"Could not load chat history"})
+                    );
+                    continue;
+                }
+                let events = if fail {
+                    vec![]
+                } else {
+                    vec![json!({"type":"user_prompt","text":"fixture"})]
+                };
+                assert_eq!(
+                    recv_json(&mut client).await,
+                    json!({"type":"history","events":events})
+                );
+                assert_eq!(
+                    recv_json(&mut client).await,
+                    json!({"type":"event","seq":standing.seq,
+                    "redelivered":true,"event":{"kind":"harness","event":turn}})
+                );
+                if negotiated {
+                    assert_eq!(recv_json(&mut client).await, json!({"type":"ready"}));
+                }
+                fx.events
+                    .send(HarnessEvent::TextDelta("live".into()))
+                    .unwrap();
+                assert_eq!(next_event(&mut client).await["data"], "live");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn handoff_closes_keep_alive_and_refuses_the_old_registry() {
         let fx = fixture();
@@ -4015,6 +4583,7 @@ mod tests {
                 json: r#"{"type":"text_delta","data":"hi"}"#.into(),
                 exited: false,
                 phone_json: None,
+                fresh_divider: false,
                 settings: None,
                 plan_exit: false,
                 checkout: None,

@@ -76,18 +76,25 @@ fn load_claude_entries(
     session_id: &str,
     cwd: &Path,
 ) -> Result<Vec<TimedEntry>, String> {
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return Err(format!(
+            "Saved chat directory is missing: {}",
+            cwd.display()
+        ));
+    }
+    load_claude_entries_from_projects(projects, session_id)
+}
+
+pub(crate) fn load_claude_entries_from_projects(
+    projects: &Path,
+    session_id: &str,
+) -> Result<Vec<TimedEntry>, String> {
     if session_id.is_empty()
         || !session_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("Invalid Claude session identity".into());
-    }
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(format!(
-            "Saved chat directory is missing: {}",
-            cwd.display()
-        ));
     }
     let directories = std::fs::read_dir(projects)
         .map_err(|e| format!("Read Claude projects {}: {e}", projects.display()))?;
@@ -118,12 +125,22 @@ pub fn parse_claude_transcript(text: &str) -> Vec<TranscriptEntry> {
 /// `parse_claude_transcript`, keeping each entry's line time. A synthetic
 /// turn end has no timestamp: the next prompt's time includes idle time.
 pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
+    parse_claude_transcript_with_boundaries(text, |_| {})
+}
+
+/// The first entry of each top-level turn, before converting entries to wire events.
+pub(crate) fn parse_claude_transcript_with_boundaries(
+    text: &str,
+    mut boundary: impl FnMut(usize),
+) -> Vec<TimedEntry> {
     let mut out = Vec::new();
     // An ordinary turn closes at the next user prompt or EOF once there
     // was assistant activity. An interrupt can also end a prompt that
     // never received a response.
     let mut turn_open = false;
     let mut prompt_pending = false;
+    // Track paging boundaries separately from synthetic TurnCompleted entries.
+    let mut assistant_running = false;
     let mut turn = ClaudeTurn::default();
     let mut last_message_id = None;
     // Agent calls seen, and the background ones still awaiting their
@@ -192,13 +209,18 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
                         _ => None,
                     };
                     match &entry {
-                        TranscriptEntry::UserPrompt(_) => {
+                        TranscriptEntry::UserPrompt(text) => {
+                            let starts_turn = !assistant_running || !is_delivery_message(text);
                             if turn_open {
                                 out.push(TimedEntry {
                                     at: None,
                                     entry: TranscriptEntry::Harness(turn_completed(&turn)),
                                 });
                                 turn_open = false;
+                            }
+                            if starts_turn {
+                                boundary(out.len());
+                                assistant_running = false;
                             }
                             turn = ClaudeTurn::default();
                             last_message_id = None;
@@ -213,6 +235,7 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
                             }
                             turn_open = false;
                             prompt_pending = false;
+                            assistant_running = false;
                             turn = ClaudeTurn::default();
                             last_message_id = None;
                             continue;
@@ -230,13 +253,29 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
                     }
                 }
             }
+            // Written when a turn ends, also by versions that record no stop reason.
+            Some("system") if v["subtype"] == "turn_duration" => assistant_running = false,
             Some("assistant") => {
                 let message_id = v["message"]["id"].as_str();
-                if message_id.is_none() || message_id != last_message_id.as_deref() {
+                let new_message = message_id.is_none() || message_id != last_message_id.as_deref();
+                match v["message"]["stop_reason"].as_str() {
+                    Some(
+                        "end_turn"
+                        | "stop_sequence"
+                        | "max_tokens"
+                        | "refusal"
+                        | "model_context_window_exceeded",
+                    ) => assistant_running = false,
+                    Some(_) => assistant_running = true,
+                    None if new_message => assistant_running = true,
+                    None => {}
+                }
+                if new_message {
                     turn.start_message();
                     last_message_id = message_id.map(str::to_owned);
                 }
                 if turn.observe_assistant(&v) {
+                    assistant_running = false;
                     turn_open = true;
                     continue;
                 }
@@ -715,11 +754,17 @@ pub fn history_anchor_positions(
     positions
 }
 
-/// Task MCP replies are JSON, either flattened text or the MCP content envelope.
+/// Task MCP replies are JSON, either flattened text or the MCP content envelope,
+/// which Codex nests as `{"error": null, "result": …}`.
 /// Only the result's own id counts: quoted briefs and nested task records can
 /// mention unrelated delegations.
 fn delegation_result_id(output: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(output).ok()?;
+    let mut value: Value = serde_json::from_str(output).ok()?;
+    if value.get("error").is_some_and(Value::is_null) {
+        if let Some(result) = value.get_mut("result") {
+            value = result.take();
+        }
+    }
     if value.get("isError").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -749,10 +794,21 @@ fn delegation_result_id(output: &str) -> Option<String> {
         })
 }
 
-/// A Claude tool name for one of `REQUEST_TOOLS` on GitTerm's task server
-/// (MCP tools reach Claude as `mcp__<server>__<tool>`).
+/// How Claude, Codex, Antigravity and OpenCode name a tool of GitTerm's task
+/// server.
+const TASK_TOOL_PREFIXES: [&str; 4] = [
+    "mcp__gitterm_tasks__",
+    "gitterm_tasks: ",
+    "mcp_gitterm-tasks_",
+    "gitterm_tasks_",
+];
+
+/// Whether a provider's tool name is one of `REQUEST_TOOLS` on GitTerm's task
+/// server.
 fn is_request_tool(name: &str) -> bool {
-    name.strip_prefix("mcp__gitterm_tasks__")
+    TASK_TOOL_PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
         .is_some_and(|tool| REQUEST_TOOLS.contains(&tool))
 }
 
@@ -1370,6 +1426,70 @@ mod tests {
         assert!(!entries.iter().any(
             |e| matches!(e, TranscriptEntry::UserPrompt(t) if t.contains("task-notification"))
         ));
+    }
+
+    #[test]
+    fn idle_deliveries_start_pages_but_running_deliveries_and_attachments_do_not() {
+        for stop_reason in ["end_turn", "max_tokens", "stop_sequence", "refusal"] {
+            let idle = format!("{DELIVERY_SOURCE_LINE}\nIdle delivery");
+            let active = format!("{DELIVERY_SOURCE_LINE}\nRunning delivery");
+            let lines = [
+                user_text("start"),
+                line(
+                    json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+                        {"type":"tool_use","name":"Read","id":"read","input":{}}
+                    ]}}),
+                ),
+                user_text(&active),
+                line(
+                    json!({"type":"assistant","message":{"stop_reason":stop_reason,"content":[
+                        {"type":"text","text":"finished"}
+                    ]}}),
+                ),
+                line(json!({"type":"attachment","attachment":{
+                    "type":"queued_command","commandMode":"prompt","prompt":"Queued"
+                }})),
+                user_text(&idle),
+                user_text("next"),
+            ]
+            .join("\n");
+            let mut boundaries = Vec::new();
+            let entries =
+                parse_claude_transcript_with_boundaries(&lines, |index| boundaries.push(index));
+            let prompts: Vec<_> = boundaries
+                .into_iter()
+                .map(|index| match &entries[index].entry {
+                    TranscriptEntry::UserPrompt(text) => text.as_str(),
+                    entry => panic!("unexpected boundary: {entry:?}"),
+                })
+                .collect();
+            assert_eq!(prompts, ["start", &idle, "next"]);
+            assert_eq!(
+                history_payloads(entries),
+                history_payloads(parse_claude_transcript_timed(&lines))
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_without_a_stop_reason_ends_at_its_duration_record() {
+        let delivery = format!("{DELIVERY_SOURCE_LINE}\nIdle delivery");
+        let boundaries = |ended: bool| {
+            let mut lines = vec![
+                user_text("start"),
+                line(json!({"type":"assistant","message":{"content":[
+                    {"type":"text","text":"finished"}
+                ]}})),
+            ];
+            if ended {
+                lines.push(line(json!({"type":"system","subtype":"turn_duration"})));
+            }
+            lines.push(user_text(&delivery));
+            let mut count = 0;
+            parse_claude_transcript_with_boundaries(&lines.join("\n"), |_| count += 1);
+            count
+        };
+        assert_eq!((boundaries(true), boundaries(false)), (2, 1));
     }
 
     #[test]

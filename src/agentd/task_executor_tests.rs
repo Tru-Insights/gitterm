@@ -114,7 +114,12 @@ async fn rehearse(root: &Path, question: bool, check_health: bool) {
             "fixture",
         ],
     );
-    let workspace = json!({"workspaces":[{"name":"fixture","abbrev":"fx","dir":repo,"repos":[repo],"color":"blue","tabs":[]}],"active_workspace":0});
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let workspace = json!({"workspaces":[
+        {"name":"fixture","abbrev":"fx","dir":repo,"repos":[repo],"color":"blue","tabs":[]},
+        {"name":"Other Fixture","abbrev":"of","dir":other,"color":"blue","tabs":[]}
+    ],"active_workspace":0});
     std::fs::write(desktop.join("workspaces.json"), workspace.to_string()).unwrap();
     // Drive delivery explicitly after both results finish, independent of the
     // background tick's phase relative to the worker and consult exits.
@@ -161,6 +166,27 @@ async fn rehearse(root: &Path, question: bool, check_health: bool) {
     let (sessions, local) = service.rehearsal_owners();
     #[cfg(target_os = "macos")]
     local.install_catalog_fixture(&desktop, &agent);
+    #[cfg(target_os = "macos")]
+    let owner = {
+        let home = root.join("home");
+        let projects = home.join(".claude/projects/fixture");
+        std::fs::create_dir_all(&projects).unwrap();
+        let line = json!({"type":"user","cwd":repo,"message":{"content":"Synthetic worker history fixture"}});
+        std::fs::write(projects.join("fixture-parent.jsonl"), format!("{line}\n")).unwrap();
+        let owner = AgentTaskHost::start_with_roots(
+            &desktop,
+            &agent,
+            (&desktop, &desktop),
+            sessions.clone(),
+            &local,
+            None,
+            Some(home),
+        )
+        .unwrap();
+        owner.wait_for_fixture_chat("claude:fixture-parent").await;
+        owner
+    };
+    #[cfg(not(target_os = "macos"))]
     let owner = AgentTaskHost::start(&desktop, &agent, sessions.clone(), &local).unwrap();
     let verify = || async {
         if check_health {
@@ -825,7 +851,7 @@ def save(name,value):
     path=os.path.join(root,name)
     with open(path+'.tmp','w') as out: json.dump(value,out)
     os.rename(path+'.tmp',path)
-def mcp(url,token,name,args):
+def mcp(url,token,name,args,expected_error=None):
     headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json, text/event-stream'}
     def post(body):
         response=urllib.request.urlopen(urllib.request.Request(url,json.dumps(body).encode(),headers),timeout=15)
@@ -840,6 +866,9 @@ def mcp(url,token,name,args):
     reply=post({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':name,'arguments':args}})
     assert 'error' not in reply,reply
     value=reply['result']
+    if expected_error:
+        assert value.get('isError') and expected_error in value['content'][0]['text'],value
+        return
     assert not value.get('isError'),value
     if value.get('structuredContent'): return value['structuredContent']
     return json.loads(value['content'][0]['text'])
@@ -859,6 +888,14 @@ if os.path.basename(sys.argv[0])=='codex':
         import re
         task=re.search(r'Continue GitTerm task ([a-f0-9-]+)',brief)[1]
         mcp(url,os.environ['GITTERM_V6_TASK_MCP_TOKEN'],'task_update_handoff',{'task_id':task,'session_id':uid,'status':'progress','summary':'worker started fixture','decisions':[],'next_steps':[],'blockers':[]})
+        if sys.platform=='darwin':
+            token=os.environ['GITTERM_V6_TASK_MCP_TOKEN']
+            chats=mcp(url,token,'chat_list',{})['chats']
+            assert [chat['source']['chat_id'] for chat in chats]==['claude:fixture-parent'],chats
+            page=mcp(url,token,'chat_read',{'id':'claude:fixture-parent'})['page']
+            assert page['messages'][0]['text']=='Synthetic worker history fixture',page
+            for tool,args in [('chat_list',{}),('chat_read',{'id':'claude:fixture-parent'})]:
+                mcp(url,token,tool,dict(args,workspace='Other Fixture'),'Workers may only read their own workspace')
         browser=os.environ['GITTERM_V6_BROWSER_MCP_URL']
         assert urllib.parse.parse_qs(urllib.parse.urlparse(browser).query)['caller'][0]==uid
         status=mcp(browser,os.environ['GITTERM_V6_BROWSER_MCP_TOKEN'],'browser_status',{})

@@ -638,17 +638,48 @@ pub fn format_observed<Tz: TimeZone>(observed_at: i64, now: i64, tz: &Tz) -> Str
 where
     Tz::Offset: std::fmt::Display,
 {
-    let (Some(at), Some(today)) = (
-        tz.timestamp_opt(observed_at, 0).single(),
-        tz.timestamp_opt(now, 0).single(),
-    ) else {
-        return format!("@{observed_at}");
-    };
-    if at.date_naive() == today.date_naive() {
-        at.format("%H:%M").to_string()
+    format_on_local_day(observed_at, now, tz, "%H:%M", "%a %H:%M")
+        .unwrap_or_else(|| format!("@{observed_at}"))
+}
+
+fn format_on_local_day<Tz: TimeZone>(
+    timestamp: i64,
+    now: i64,
+    tz: &Tz,
+    today_format: &str,
+    other_day_format: &str,
+) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let at = tz.timestamp_opt(timestamp, 0).single()?;
+    let today = tz.timestamp_opt(now, 0).single()?;
+    let format = if at.date_naive() == today.date_naive() {
+        today_format
     } else {
-        at.format("%a %H:%M").to_string()
+        other_day_format
+    };
+    Some(at.format(format).to_string())
+}
+
+/// A label for a worker already held by the launch policy.
+pub fn queued_limit_text<Tz: TimeZone>(
+    provider: Provider,
+    reset: Option<i64>,
+    now: i64,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let mut text = format!("queued: {} limit", provider.label());
+    if let Some(reset) =
+        reset.and_then(|at| format_on_local_day(at, now, tz, "%-I:%M %p", "%a %-I:%M %p"))
+    {
+        use std::fmt::Write;
+        let _ = write!(text, " until {reset}");
     }
+    text
 }
 
 fn local_time<Tz: TimeZone>(at: i64, tz: &Tz) -> String
@@ -836,6 +867,12 @@ pub struct ProviderReport {
     /// readings, so this is what stops a launch on a reading first seen
     /// stale (TRU-232).
     pub stale_exhausted: bool,
+    #[cfg(feature = "runtime")]
+    #[serde(skip)]
+    stale_exhausted_reset: Option<i64>,
+    #[cfg(feature = "runtime")]
+    #[serde(skip)]
+    weekly_alert_reset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -864,6 +901,31 @@ pub struct PolicyEvaluation {
 }
 
 impl PolicyEvaluation {
+    /// Reset of the window(s) holding a launch that policy already declined.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn launch_hold_reset(&self, provider: Provider, now: i64) -> Option<i64> {
+        let (policy, report) = match provider {
+            Provider::Claude => (&self.policy.claude, &self.report.claude),
+            Provider::Codex => (&self.policy.codex, &self.report.codex),
+        };
+        let weekly = policy
+            .weekly
+            .as_ref()
+            .filter(|w| w.state == WeeklyState::AlmostOut);
+        let hard_resets = weekly
+            .map(|w| w.resets_at.max(report.weekly_alert_reset))
+            .into_iter()
+            .chain(policy.burst.held.then_some(policy.burst.resets_at))
+            .chain(
+                report
+                    .stale_exhausted
+                    .then_some(report.stale_exhausted_reset),
+            );
+        latest_known_reset(hard_resets)
+            .unwrap_or(policy.burst.resets_at)
+            .filter(|&at| at > now)
+    }
+
     /// Enforce at launch time as a queued request's reading may have changed.
     pub fn allows_start(
         &self,
@@ -1104,11 +1166,12 @@ fn provider_evaluation(
         .find(|w| w.label == "7d")
         .expect("weekly placeholder");
     let alerts = reading.map(|r| r.active_alerts(now)).unwrap_or_default();
-    let weekly_alert = fresh
-        && alerts.iter().any(|a| {
-            !alert_is_burst(a)
-                && matches!(a.kind, AlertKind::LimitReached { .. } | AlertKind::Overage)
-        });
+    let weekly_alerts = alerts.iter().filter(|a| {
+        fresh
+            && !alert_is_burst(a)
+            && matches!(a.kind, AlertKind::LimitReached { .. } | AlertKind::Overage)
+    });
+    let weekly_alert = weekly_alerts.clone().next().is_some();
     let mut notices = Vec::new();
     let mut warning = None;
     let old_held = previous
@@ -1302,7 +1365,9 @@ fn provider_evaluation(
             window.resets_in = policy.burst.resets_at.map(|at| (at - now).max(0));
         }
     }
-    let stale_exhausted = !fresh && reading.is_some_and(|r| stale_reading_exhausted(r, now));
+    let stale_exhaustion = reading
+        .filter(|_| !fresh)
+        .and_then(|r| stale_exhaustion(r, now));
     let report = ProviderReport {
         plan_type: reading.and_then(|r| r.plan_type.clone()),
         credits: reading.and_then(|r| r.credits.clone()),
@@ -1310,7 +1375,11 @@ fn provider_evaluation(
         stale: !fresh,
         windows,
         busy: policy.burst.busy,
-        stale_exhausted,
+        stale_exhausted: stale_exhaustion.is_some(),
+        #[cfg(feature = "runtime")]
+        stale_exhausted_reset: stale_exhaustion.flatten(),
+        #[cfg(feature = "runtime")]
+        weekly_alert_reset: weekly_alerts.filter_map(|alert| alert.until).max(),
     };
     (policy, report, notices, warning)
 }
@@ -1318,26 +1387,33 @@ fn provider_evaluation(
 /// Whether `reading` said a window was used up, or a limit was reached,
 /// that has not reset by `now`. A window with no reset time is taken to
 /// have reset once its whole length has passed since the reading.
-fn stale_reading_exhausted(reading: &PlanLimits, now: i64) -> bool {
+fn stale_exhaustion(reading: &PlanLimits, now: i64) -> Option<Option<i64>> {
     let window_open = |window: &LimitWindow, length: i64| match window.resets_at {
         Some(at) => at > now,
         None => reading.observed_at + length > now,
     };
-    let used_up = reading.windows.iter().any(|window| {
+    let used_up = reading.windows.iter().filter_map(|window| {
         let (limit, length) = match window.label.as_str() {
             "5h" => (BURST_LIMIT_PERCENT, BURST_SECS),
             "7d" => (ALMOST_OUT_PERCENT, WEEK_SECS),
-            _ => return false,
+            _ => return None,
         };
-        window.used_percent.is_some_and(|used| used >= limit) && window_open(window, length)
+        (window.used_percent.is_some_and(|used| used >= limit) && window_open(window, length))
+            .then_some(window.resets_at)
     });
-    used_up
-        || reading.active_alerts(now).iter().any(|alert| {
-            matches!(
-                alert.kind,
-                AlertKind::LimitReached { .. } | AlertKind::Overage
-            ) && alert.until.is_some_and(|until| until > now)
-        })
+    let alerts = reading.active_alerts(now);
+    let alert_resets = alerts.iter().filter_map(|alert| {
+        (matches!(
+            alert.kind,
+            AlertKind::LimitReached { .. } | AlertKind::Overage
+        ) && alert.until.is_some_and(|until| until > now))
+        .then_some(alert.until)
+    });
+    latest_known_reset(used_up.chain(alert_resets))
+}
+
+fn latest_known_reset(resets: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
+    resets.reduce(|latest, reset| latest.zip(reset).map(|(latest, reset)| latest.max(reset)))
 }
 
 fn held(policy: &ProviderPolicy) -> bool {

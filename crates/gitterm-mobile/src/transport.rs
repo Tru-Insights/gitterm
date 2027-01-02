@@ -1,11 +1,18 @@
+use crate::projection::HistoryPage;
 use crate::*;
 use hyper::{
     body::{to_bytes, HttpBody},
     Body, Request,
 };
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::{
+    pin::Pin,
+    sync::atomic::AtomicU64,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::rustls;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Error as WebSocketError};
 use url::Url;
 
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -26,7 +33,66 @@ impl Drop for AbortOnDrop {
     }
 }
 
-pub(crate) type Socket = tokio_tungstenite::WebSocketStream<Stream>;
+/// A socket's transport that counts received bytes, so a large frame that is
+/// still arriving is not mistaken for a silent connection.
+pub(crate) struct Counted {
+    io: Stream,
+    pub received: Arc<AtomicU64>,
+}
+impl AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.io).poll_read(cx, buf);
+        let read = buf.filled().len() - before;
+        self.received.fetch_add(read as u64, Ordering::Relaxed);
+        result
+    }
+}
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+const CHAT_SOCKET_LIMIT: usize = 64 * 1024 * 1024;
+
+pub(crate) const CHAT_READY: &str = "chat_ready_v1";
+pub(crate) const CHAT_PAGES: &str = "chat_pages_v1";
+
+pub(crate) fn socket_disconnected() -> MobileError {
+    MobileError::Connection {
+        message: "chat socket disconnected".into(),
+    }
+}
+
+pub(crate) fn socket_error(error: WebSocketError) -> MobileError {
+    if matches!(
+        error,
+        WebSocketError::Capacity(
+            tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong { .. }
+        )
+    ) {
+        protocol("Chat data exceeds the 64 MiB WebSocket limit")
+    } else {
+        socket_disconnected()
+    }
+}
+
+pub(crate) type Socket = tokio_tungstenite::WebSocketStream<Counted>;
 pub(crate) struct Transport {
     base: Url,
     token: String,
@@ -143,6 +209,35 @@ impl Transport {
         body: Option<Value>,
         capabilities: PhoneCapabilities,
     ) -> Result<Value> {
+        self.request_with_offer(method, url, body, capabilities.ids())
+            .await
+    }
+
+    pub async fn history(&self, session: &str, before: Option<&str>) -> Result<HistoryPage> {
+        let mut url = self.url("api/history")?;
+        url.query_pairs_mut().append_pair("session", session);
+        if let Some(before) = before {
+            url.query_pairs_mut().append_pair("before", before);
+        }
+        let frame = self
+            .request_with_offer("GET", url, None, vec![CHAT_PAGES])
+            .await?;
+        if frame["session_id"] != session {
+            return Err(protocol("server returned history for another session"));
+        }
+        let required = before.is_some();
+        tokio::task::spawn_blocking(move || HistoryPage::decode(&frame, required))
+            .await
+            .map_err(|_| protocol("history decode failed"))?
+    }
+
+    async fn request_with_offer(
+        &self,
+        method: &str,
+        url: Url,
+        body: Option<Value>,
+        offered: Vec<&str>,
+    ) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let (mut sender, connection_task) =
                 hyper::client::conn::handshake(self.stream().await?)
@@ -161,7 +256,6 @@ impl Transport {
                         &url[url::Position::BeforeHost..url::Position::AfterPort],
                     )
                     .header("content-type", "application/json");
-                let offered = capabilities.ids();
                 if !offered.is_empty() {
                     request = request.header("x-gitterm-phone-capabilities", offered.join(", "));
                 }
@@ -453,6 +547,7 @@ impl Transport {
         id: &str,
         after_seq: Option<u64>,
         capabilities: PhoneCapabilities,
+        reached: &mut bool,
     ) -> Result<(Socket, Value)> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let mut url = self.url("api/ws")?;
@@ -462,16 +557,29 @@ impl Transport {
                 "ws"
             })
             .map_err(|_| protocol("invalid WebSocket URL"))?;
-            let (mut socket, _) =
-                tokio_tungstenite::client_async(url.as_str(), self.stream().await?)
-                    .await
-                    .map_err(connection)?;
+            let config = WebSocketConfig {
+                max_frame_size: Some(CHAT_SOCKET_LIMIT),
+                max_message_size: Some(CHAT_SOCKET_LIMIT),
+                ..WebSocketConfig::default()
+            };
+            let io = self.stream().await?;
+            *reached = true;
+            let (mut socket, _) = tokio_tungstenite::client_async_with_config(
+                url.as_str(),
+                Counted {
+                    io,
+                    received: Arc::default(),
+                },
+                Some(config),
+            )
+            .await
+            .map_err(connection)?;
             let mut hello =
                 json!({"type":"hello", "token":self.token, "chat_id":id, "after_seq":after_seq});
-            let offered = capabilities.ids();
-            if !offered.is_empty() {
-                hello["capabilities"] = json!(offered);
-            }
+            // Agents confirm these optional offers in `opened.capabilities`.
+            let mut offered = capabilities.ids();
+            offered.extend([CHAT_READY, CHAT_PAGES]);
+            hello["capabilities"] = json!(offered);
             socket
                 .send(tokio_tungstenite::tungstenite::Message::Text(
                     hello.to_string(),
@@ -482,7 +590,10 @@ impl Transport {
                 .next()
                 .await
                 .ok_or_else(|| connection("missing opened frame"))?
-                .map_err(connection)?;
+                .map_err(socket_error)?;
+            if frame.is_close() {
+                return Err(socket_disconnected());
+            }
             let value: Value = serde_json::from_str(frame.to_text().map_err(connection)?)
                 .map_err(|_| protocol("invalid opened JSON"))?;
             if value["type"] != "opened" {

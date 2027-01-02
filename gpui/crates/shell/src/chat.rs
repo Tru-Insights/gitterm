@@ -369,6 +369,7 @@ pub(crate) struct RosterInputs {
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: HashMap<String, gitterm_core::delegations::WorkerTab>,
     pub archive_candidates: HashSet<String>,
+    pub queued_limit_labels: HashMap<String, String>,
 }
 impl RosterInputs {
     pub fn changed(
@@ -377,9 +378,14 @@ impl RosterInputs {
         tasks: &[(usize, &gitterm_core::tasks::TaskRecord)],
         tabs: HashMap<&str, gitterm_core::delegations::WorkerTab>,
         archive_candidates: HashSet<&str>,
+        queued_limit_labels: HashMap<&str, &str>,
     ) -> Option<Self> {
         if previous.is_some_and(|previous| {
             previous.ready
+                && previous.queued_limit_labels.len() == queued_limit_labels.len()
+                && queued_limit_labels.iter().all(|(id, label)| {
+                    previous.queued_limit_labels.get(*id).map(String::as_str) == Some(*label)
+                })
                 && previous.archive_candidates.len() == archive_candidates.len()
                 && archive_candidates
                     .iter()
@@ -402,6 +408,10 @@ impl RosterInputs {
         Some(Self {
             ready: true,
             archive_candidates: archive_candidates.into_iter().map(str::to_owned).collect(),
+            queued_limit_labels: queued_limit_labels
+                .into_iter()
+                .map(|(id, label)| (id.to_owned(), label.to_owned()))
+                .collect(),
             workers: workers.iter().copied().cloned().collect(),
             tasks: tasks.iter().map(|(_, task)| (*task).clone()).collect(),
             tabs: tabs
@@ -433,6 +443,7 @@ impl RosterInputs {
                 .collect(),
             workers: workers.to_vec(),
             archive_candidates: HashSet::new(),
+            queued_limit_labels: HashMap::new(),
             tabs: workers
                 .iter()
                 .map(|worker| (worker.delegation_id.clone(), tab(worker)))
@@ -454,10 +465,11 @@ impl RosterProjection {
         tasks: &[gitterm_core::tasks::TaskRecord],
         workers: &[gitterm_core::tasks::Delegation],
         archive_candidates: &HashSet<String>,
+        queued_limit_labels: &HashMap<String, String>,
         tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
     ) -> Self {
         let mut archive_ids = Vec::new();
-        let rows = crate::project_roster(tasks, workers, &tab, |id| {
+        let rows = crate::project_roster(tasks, workers, &tab, queued_limit_labels, |id| {
             if archive_candidates.contains(id) {
                 archive_ids.push(id.to_owned());
             }
@@ -574,6 +586,7 @@ pub(crate) struct ChatPane {
     failed_agent_open: Option<String>,
     awaiting_resume: bool,
     history_loading: bool,
+    pending_fresh_start: Option<gitterm_core::chat::types::FreshStartView>,
     saved_history_retry: Option<SavedHistoryRetry>,
     saved_local_open: Option<SavedLocalOpen>,
     deferred_history: Option<gitterm_core::chat::types::AgentBackendConfig>,
@@ -858,6 +871,7 @@ impl ChatPane {
             failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
+            pending_fresh_start: None,
             saved_history_retry: None,
             saved_local_open: None,
             deferred_history: None,
@@ -1264,6 +1278,28 @@ impl ChatPane {
                 return Receipt::rejected(error);
             }
         }
+        let fresh_command = match &intent {
+            ChatIntent::FreshStart => Some(gitterm_core::chat::types::HarnessCommand::FreshStart),
+            ChatIntent::ResolveFreshStartPrompt { id, resend } => Some(
+                gitterm_core::chat::types::HarnessCommand::ResolveFreshStartPrompt {
+                    id: id.clone(),
+                    resend: *resend,
+                },
+            ),
+            _ => None,
+        };
+        if let Some(command) = fresh_command {
+            if !self.is_agent_local() {
+                return Receipt::rejected("Fresh start requires a local agent-owned Claude chat");
+            }
+            let Some(runtime) = &self.controller.runtime else {
+                return Receipt::rejected("Claude is unavailable");
+            };
+            return match runtime.send(command) {
+                Ok(()) => Receipt::channel_accepted(),
+                Err(error) => Receipt::rejected(error),
+            };
+        }
         let sending = matches!(&intent, ChatIntent::Send { .. });
         let (receipt, update) = self.controller.dispatch_from(intent, source);
         if sending && receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
@@ -1376,6 +1412,7 @@ impl ChatPane {
             failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
+            pending_fresh_start: None,
             saved_history_retry: None,
             saved_local_open: None,
             deferred_history: None,
@@ -1557,11 +1594,23 @@ impl ChatPane {
         next: &gitterm_core::workspace_config::WorkspaceConfig,
         id: crate::WorkspaceId,
     ) {
+        use gitterm_core::guidelines;
         self.rebind_live_workspace(previous, next);
-        if let Some(runtime) = &self.controller.runtime {
-            let context = gitterm_core::guidelines::config_document_places(next)
+        if let Some(live) = &mut self.live_tab {
+            live.tab.remember_previous_chat_docs(previous);
+        }
+        if self.controller.config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+            && let Some(runtime) = &self.controller.runtime
+        {
+            let context = self
+                .live_tab
                 .as_ref()
-                .map(gitterm_core::guidelines::documents_note);
+                .and_then(|live| guidelines::moved_chat_documents_context(next, &live.tab))
+                .or_else(|| {
+                    guidelines::config_document_places(next)
+                        .as_ref()
+                        .map(guidelines::documents_note)
+                });
             if let Err(error) = runtime
                 .send(gitterm_core::chat::types::HarnessCommand::SetWorkspaceContext(context))
             {
@@ -1976,6 +2025,29 @@ impl ChatPane {
             }
             return;
         }
+        if let RuntimeEvent::Harness(HarnessEvent::FreshStartState(status)) = event {
+            if self.is_agent_local() {
+                if let Some(id) = status.replacement_session.as_ref()
+                    && self.saved.session_id.as_ref() != Some(id)
+                {
+                    if let Err(error) = self.confirm_provider_id(id, cx) {
+                        self.show_notice(format!("Restore fresh start: {error:#}"), cx);
+                    } else {
+                        self.saved.session_id = Some(id.clone());
+                        self.controller.adapter.bind_session(Some(id.clone()));
+                        self.reload_remote_history(false, cx);
+                    }
+                }
+
+                if self.external_runs_visible {
+                    self.view
+                        .update(cx, |view, cx| view.set_fresh_start(status, cx));
+                } else {
+                    self.pending_fresh_start = Some(status);
+                }
+            }
+            return;
+        }
         if let RuntimeEvent::Harness(HarnessEvent::CheckoutContext(context)) = event {
             if self.checkout_context.as_ref() != Some(&context) {
                 self.checkout_context = Some(context);
@@ -2056,10 +2128,13 @@ impl ChatPane {
             ) {
                 self.awaiting_resume = false;
             }
-            if let RuntimeEvent::Harness(HarnessEvent::TurnStarted {
-                session_id: Some(id),
-                ..
-            }) = &event
+            if let RuntimeEvent::Harness(
+                HarnessEvent::TurnStarted {
+                    session_id: Some(id),
+                    ..
+                }
+                | HarnessEvent::FreshStartDivider { session_id: id, .. },
+            ) = &event
                 && let Err(error) = self.confirm_provider_id(id, cx)
             {
                 self.shutdown_runtime(cx);
@@ -2069,7 +2144,9 @@ impl ChatPane {
         }
         if matches!(
             &event,
-            RuntimeEvent::Harness(HarnessEvent::ConversationReset { .. })
+            RuntimeEvent::Harness(
+                HarnessEvent::ConversationReset { .. } | HarnessEvent::FreshStartDivider { .. }
+            )
         ) {
             self.revoke_app_caller(cx);
         }
@@ -2726,6 +2803,10 @@ impl Drop for RuntimeShutdown {
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.set_chat_visible(true, cx);
+        if let Some(status) = self.pending_fresh_start.take() {
+            self.view
+                .update(cx, |view, cx| view.set_fresh_start(status, cx));
+        }
         if self.is_live_acp() && self.history_loading && self.controller.runtime.is_none() {
             let pane = cx.entity().downgrade();
             cx.defer(move |cx| {

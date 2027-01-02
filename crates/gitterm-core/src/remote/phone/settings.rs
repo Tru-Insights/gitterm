@@ -17,7 +17,14 @@ use super::phones::PhoneInfo;
 pub const START_CAPABILITY: &str = "chat_start_v1";
 pub const SETTINGS_CAPABILITY: &str = "chat_settings_v1";
 pub use crate::remote::metadata::PHONE_CAPABILITIES as CAPABILITIES_HEADER;
-pub const CAPABILITIES: &[&str] = &[START_CAPABILITY, SETTINGS_CAPABILITY];
+pub const READY_CAPABILITY: &str = "chat_ready_v1";
+pub const PAGES_CAPABILITY: &str = "chat_pages_v1";
+pub const CAPABILITIES: &[&str] = &[
+    START_CAPABILITY,
+    SETTINGS_CAPABILITY,
+    READY_CAPABILITY,
+    PAGES_CAPABILITY,
+];
 
 pub fn require_start(phone: &PhoneInfo) -> Result<(), &'static str> {
     phone.scope.may_send_commands()?;
@@ -188,14 +195,29 @@ fn launch_catalog(settings: &ClaudeLaunchSettings) -> Catalog {
     )
 }
 
+/// New chats start in Auto, but a phone may use it only when the host allows.
+/// A mode nobody chose then falls back to asking; a chosen one is still refused.
+fn phone_launch(
+    defaults: &ChatDefaults,
+    overrides: &ClaudeLaunchOverrides,
+    allow_auto: bool,
+) -> ClaudeLaunchSettings {
+    let mut settings = resolve_claude_launch(defaults, overrides);
+    if overrides.permission_mode.is_none() && settings.permission_mode == "auto" && !allow_auto {
+        settings.permission_mode = "default".into();
+    }
+    settings
+}
+
 pub fn resolve_start(
     defaults: &ChatDefaults,
     selection: &StartSelection,
+    allow_auto: bool,
 ) -> Result<ClaudeLaunchSettings, &'static str> {
-    let inherited = resolve_claude_launch(defaults, &Default::default());
+    let inherited = phone_launch(defaults, &Default::default(), allow_auto);
     let (resolved, check_model, check_effort) = match selection {
         StartSelection::Inherit(overrides) => (
-            resolve_claude_launch(defaults, overrides),
+            phone_launch(defaults, overrides, allow_auto),
             overrides.model.is_some(),
             overrides.effort.is_some(),
         ),
@@ -217,7 +239,7 @@ pub fn resolve_start(
 }
 
 pub fn launch_options(defaults: &ChatDefaults, phone: &PhoneInfo, allow_auto: bool) -> Value {
-    let defaults = resolve_claude_launch(defaults, &Default::default());
+    let defaults = phone_launch(defaults, &Default::default(), allow_auto);
     let admission = require_start(phone);
     let mut models = Vec::new();
     let mut efforts = BTreeMap::new();

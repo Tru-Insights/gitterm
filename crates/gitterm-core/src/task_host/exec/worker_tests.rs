@@ -467,6 +467,57 @@ async fn early_exit_before_spawn_returns_is_saved_and_consumed() {
 }
 
 #[tokio::test]
+async fn queued_worker_label_follows_the_scheduler_hold() {
+    let (root, mut executor, mut settings) = fixture();
+    let first = launch(&mut executor, root.path(), &settings, "first").await;
+    settings.agent_presets[0].command = "codex".into();
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    let ctx = context(root.path(), &settings, &env);
+    assert!(matches!(
+        executor
+            .launch_worker(&request("second"), &ctx)
+            .await
+            .unwrap(),
+        Started::Queued(1)
+    ));
+    assert_eq!(executor.host.launch_queue()[0].limit_label, None);
+
+    let now = chrono::Utc::now().timestamp();
+    executor.update_worker_plan_limits(crate::limits::PlanLimitsEvent::CodexRead(Some(Box::new(
+        crate::plan_limits::PlanLimits {
+            provider: Provider::Codex,
+            observed_at: now,
+            local: Some(true),
+            windows: vec![crate::plan_limits::LimitWindow {
+                label: "5h".into(),
+                used_percent: Some(100.0),
+                resets_at: None,
+            }],
+            alerts: vec![],
+            plan_type: None,
+            credits: None,
+        },
+    ))));
+    executor.workers.worker_reported_live(&first, false);
+    executor.promote_worker_queue(&ctx).await.unwrap();
+    assert_eq!(
+        executor.host.launch_queue()[0].limit_label.as_deref(),
+        Some("queued: Codex limit")
+    );
+    assert!(matches!(
+        executor
+            .launch_worker(&request("third"), &ctx)
+            .await
+            .unwrap(),
+        Started::Queued(2)
+    ));
+    assert_eq!(
+        executor.host.launch_queue()[1].limit_label.as_deref(),
+        Some("queued: Codex limit")
+    );
+}
+
+#[tokio::test]
 async fn queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits() {
     let (root, mut executor, settings) = fixture();
     let first = launch(&mut executor, root.path(), &settings, "first").await;
@@ -1359,6 +1410,7 @@ async fn queue_promotion_preserves_the_recorded_preset_index_with_duplicate_name
         .host
         .launch_queue_mut()
         .push(crate::task_host::QueuedTaskLaunch {
+            limit_label: None,
             task_id: "first".into(),
             preset_idx: Some(1),
             origin: TaskLaunchOrigin::Agent,
@@ -2388,6 +2440,7 @@ async fn check_queued_worker_redirect(same_repository: bool) {
         .host
         .launch_queue_mut()
         .push(crate::task_host::QueuedTaskLaunch {
+            limit_label: None,
             task_id: "first".into(),
             preset_idx: Some(0),
             origin: TaskLaunchOrigin::Agent,

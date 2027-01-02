@@ -574,6 +574,25 @@ impl WorkerRecoveryReason {
     }
 }
 
+pub(crate) fn folder_recovery_refusal(
+    title: &str,
+    reason: Option<&WorkerRecoveryReason>,
+) -> String {
+    let mut message = format!(
+        "GitTerm could not confirm that an earlier worker in this folder has stopped, so it will not start another one there. Task: {title}."
+    );
+    if let Some(reason) = reason {
+        message.push_str(" Reason: ");
+        message.push_str(&reason.summary());
+        message.push('.');
+    }
+    message.push_str(" Wait for GitTerm to confirm the worker has stopped.");
+    if reason.is_none_or(|reason| reason.owner_release_allowed()) {
+        message.push_str(" If the task details offer Release folder, use it after verifying the folder is safe to reuse.");
+    }
+    message
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerFolderRelease {
     pub fence: WorkerRecoveryFence,
@@ -1531,5 +1550,21 @@ pub struct CleanupInspection {
 impl CleanupInspection {
     pub fn safe_to_remove(&self) -> bool {
         self.risks.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod recovery_message_tests {
+    use super::{folder_recovery_refusal, WorkerRecoveryReason};
+
+    #[test]
+    fn folder_recovery_refusal_names_task_and_release_action() {
+        assert_eq!(
+            folder_recovery_refusal("Update parser", Some(&WorkerRecoveryReason::InspectionUnavailable)),
+            "GitTerm could not confirm that an earlier worker in this folder has stopped, so it will not start another one there. Task: Update parser. Reason: The owning agent could not verify process exit. Wait for GitTerm to confirm the worker has stopped. If the task details offer Release folder, use it after verifying the folder is safe to reuse."
+        );
+        let live =
+            folder_recovery_refusal("Update parser", Some(&WorkerRecoveryReason::LiveWorker));
+        assert!(live.contains("may still be live") && !live.contains("Release folder"));
     }
 }

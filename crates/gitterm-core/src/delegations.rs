@@ -1294,6 +1294,24 @@ pub fn runs_to_start(
     policy: &crate::plan_limits::PolicyEvaluation,
     running_workers: usize,
 ) -> Vec<String> {
+    runs_to_start_with_holds(
+        delegations,
+        running,
+        max_concurrent,
+        policy,
+        running_workers,
+        |_| {},
+    )
+}
+
+pub(crate) fn runs_to_start_with_holds(
+    delegations: &[Delegation],
+    running: &HashSet<String>,
+    max_concurrent: usize,
+    policy: &crate::plan_limits::PolicyEvaluation,
+    running_workers: usize,
+    mut held: impl FnMut(&str),
+) -> Vec<String> {
     let free = max_concurrent.max(1).saturating_sub(running.len());
     let mut selected = Vec::new();
     for delegation in delegations.iter().filter(|delegation| {
@@ -1310,6 +1328,8 @@ pub fn runs_to_start(
             delegation.options.user_model_choice,
         ) {
             selected.push(delegation.delegation_id.clone());
+        } else {
+            held(&delegation.delegation_id);
         }
     }
     selected
@@ -3846,6 +3866,48 @@ mod tests {
                 (7, "d-late".to_string()),
             ]
         );
+    }
+
+    /// ACP histories carry no times, so only the request can place a card.
+    #[test]
+    fn history_anchors_know_how_each_provider_names_a_request() {
+        let codex = r#"{"error":null,"result":{"_meta":null,"content":[{"type":"text","text":"{\"delegation_id\":\"d-1\"}"}]}}"#;
+        let plain = r#"{"delegation_id":"d-1"}"#;
+        for (name, output) in [
+            ("mcp__gitterm_tasks__delegate_task", plain),
+            ("gitterm_tasks: delegate_task", codex),
+            ("mcp_gitterm-tasks_delegate_task", plain),
+            ("gitterm_tasks_delegate_task", plain),
+        ] {
+            let mut entries = vec![
+                tool_call("", "t1", name),
+                tool_result("", "t1", output),
+                timed("", HarnessEvent::TextDelta("started".into())),
+            ];
+            entries.iter_mut().for_each(|entry| entry.at = None);
+            let placed = vec![(2, "d-1".to_string())];
+            let roster = [("d-1".to_string(), "2026-10-09T10:00:00Z".to_string())];
+            assert_eq!(
+                history_anchor_positions(&entries, &roster),
+                placed,
+                "{name}"
+            );
+            // The history can arrive before the agent's roster.
+            assert_eq!(history_anchor_positions(&entries, &[]), placed, "{name}");
+        }
+        for name in ["other: delegate_task", "gitterm_tasks: delegation_get"] {
+            let entries = [
+                tool_call("2026-10-09T10:00:00Z", "t1", name),
+                tool_result("2026-10-09T10:00:01Z", "t1", codex),
+            ];
+            assert!(history_anchor_positions(&entries, &[]).is_empty(), "{name}");
+        }
+        let failed = codex.replace("null,\"result\"", "{\"message\":\"no\"},\"result\"");
+        let entries = [
+            tool_call("2026-10-09T10:00:00Z", "t1", "gitterm_tasks: delegate_task"),
+            tool_result("2026-10-09T10:00:01Z", "t1", &failed),
+        ];
+        assert!(history_anchor_positions(&entries, &[]).is_empty());
     }
 
     #[test]

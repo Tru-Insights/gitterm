@@ -30,6 +30,148 @@ fn permission_row() -> Row {
     })
 }
 
+fn permission_visual_fixture<'a>(
+    command: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<CardView>, &'a mut gpui::VisualTestContext) {
+    cx.update(gpui_component::init);
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let mut source = row(RuntimeRequestKind::Permission {
+            tool_name: "Bash".into(),
+            input: json!({"command":command, "description":"Run the requested command"}),
+            suggestions: vec![
+                json!({"type":"addRules", "destination":"localSettings", "rules":[{"toolName":"Bash", "ruleContent":command}]}),
+            ],
+            decision_reason: Some("This command needs permission".into()),
+        });
+        source.request.as_mut().unwrap().resolved = false;
+        let callback: IntentCallback = Rc::new(|_, _| {
+            let mut receipt = Receipt::rejected("synthetic");
+            receipt.state = crate::adapter::ReceiptState::ChannelAccepted;
+            receipt
+        });
+        let card = cx.new(|cx| CardView::new(source, Some(callback), false, window, cx));
+        card.update(cx, |card, _| card.pending_count = 3);
+        gpui_component::Root::new(card, window, cx)
+    });
+    let card = root.read_with(cx, |root, _| {
+        root.view().clone().downcast::<CardView>().unwrap()
+    });
+    cx.simulate_resize(gpui::size(px(760.), px(600.)));
+    permission_draw(cx);
+    (card, cx)
+}
+
+fn permission_draw(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn permission_actions_are_compact_ordered_and_wrap_at_narrow_width(cx: &mut TestAppContext) {
+    let long = (0..80)
+        .map(|line| format!("printf 'synthetic line {line} with a long argument';"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (_, cx) = permission_visual_fixture(&long, cx);
+    let head = cx.debug_bounds("permission-head").unwrap();
+    let count = cx.debug_bounds("permission-count").unwrap();
+    assert!(count.top() >= head.top());
+    assert!(count.bottom() <= head.bottom());
+    let command = cx.debug_bounds("permission-command").unwrap();
+    assert!(
+        command.size.height <= px(200.),
+        "command bounds: {:?}",
+        command.size
+    );
+    assert!(
+        cx.debug_bounds("permission-command-text")
+            .unwrap()
+            .size
+            .height
+            > command.size.height,
+        "the complete multi-line command remains inside the scroll area"
+    );
+    let actions = cx.debug_bounds("permission-actions").unwrap();
+    let allow = cx.debug_bounds("permission-allow").unwrap();
+    let remember = cx.debug_bounds("permission-always-0").unwrap();
+    let reason = cx.debug_bounds("deny-reason").unwrap();
+    let deny = cx.debug_bounds("permission-deny").unwrap();
+    assert!((allow.top() - remember.top()).abs() < px(1.));
+    assert!((remember.top() - reason.top()).abs() < px(1.));
+    assert!((reason.top() - deny.top()).abs() < px(1.));
+    assert!(allow.right() <= remember.left());
+    assert!(remember.right() <= reason.left());
+    assert!(reason.right() <= deny.left());
+    assert!(allow.size.width < actions.size.width);
+    assert!(remember.size.width < actions.size.width);
+    assert!(deny.size.width < actions.size.width);
+
+    cx.simulate_resize(gpui::size(px(340.), px(600.)));
+    permission_draw(cx);
+    let actions = cx.debug_bounds("permission-actions").unwrap();
+    let allow = cx.debug_bounds("permission-allow").unwrap();
+    let remember = cx.debug_bounds("permission-always-0").unwrap();
+    let reason = cx.debug_bounds("deny-reason").unwrap();
+    let deny = cx.debug_bounds("permission-deny").unwrap();
+    for button in [allow, remember, deny] {
+        assert!(button.left() >= actions.left());
+        assert!(button.right() <= actions.right());
+        assert!(button.size.width < actions.size.width);
+    }
+    assert!(allow.top() <= remember.top());
+    assert!(remember.bottom() <= reason.top());
+    assert!((reason.top() - deny.top()).abs() < px(1.));
+    assert!(reason.right() <= actions.right());
+    assert!(deny.right() <= actions.right());
+}
+
+#[gpui::test]
+fn permission_sending_keeps_context_and_replaces_only_actions(cx: &mut TestAppContext) {
+    let (card, cx) = permission_visual_fixture("printf synthetic", cx);
+    card.update(cx, |card, cx| {
+        card.permission(PermissionDecision::Allow, cx)
+    });
+    permission_draw(cx);
+    assert!(cx.debug_bounds("permission-head").is_some());
+    assert!(cx.debug_bounds("permission-count").is_some());
+    assert!(cx.debug_bounds("permission-command").is_some());
+    assert!(cx.debug_bounds("permission-sending").is_some());
+    assert!(cx.debug_bounds("permission-actions").is_some());
+    assert!(cx.debug_bounds("permission-receipt").is_none());
+}
+
+#[gpui::test]
+fn permission_answer_that_fails_is_shown_and_only_a_rejected_one_can_be_retried(
+    cx: &mut TestAppContext,
+) {
+    let (card, cx) = permission_visual_fixture("printf synthetic", cx);
+    for (state, retry) in [
+        (
+            crate::adapter::ReceiptState::Rejected("not written".into()),
+            true,
+        ),
+        (
+            crate::adapter::ReceiptState::Uncertain("partial write".into()),
+            false,
+        ),
+    ] {
+        card.update(cx, |card, cx| {
+            card.permission(PermissionDecision::Allow, cx);
+            let mut receipt = card.receipt.clone().unwrap();
+            receipt.state = state;
+            card.update_receipt(&receipt, cx);
+        });
+        permission_draw(cx);
+        assert!(cx.debug_bounds("permission-receipt").is_some());
+        assert!(cx.debug_bounds("permission-sending").is_none());
+        assert_eq!(cx.debug_bounds("permission-allow").is_some(), retry);
+    }
+}
+
 #[gpui::test]
 fn permission_decisions_lock_locally_and_preserve_offered_rule(cx: &mut TestAppContext) {
     cx.update(gpui_component::init);

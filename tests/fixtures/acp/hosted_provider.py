@@ -32,6 +32,9 @@ for line in sys.stdin:
         with (cwd / "methods").open("a") as log:
             log.write(f"{method}\n")
     params = frame.get("params", {})
+    if method in {"session/load", "session/new"} and (cwd / "record-system-prompt").exists():
+        with (cwd / "system-prompts").open("a") as log:
+            log.write(json.dumps(params["systemPrompt"]["content"][0]["text"]) + "\n")
     result = {}
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {

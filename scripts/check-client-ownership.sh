@@ -7,6 +7,8 @@ repo=$PWD
 guard=$repo/gpui/ownership-guard
 work=$(mktemp -d "${TMPDIR:-/tmp}/gitterm-client-ownership.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+# The checks below read Cargo's output. CI asks Cargo for colour.
+export CARGO_TERM_COLOR=never
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-5}
 [[ "$CARGO_BUILD_JOBS" =~ ^[1-5]$ ]] || { echo 'CARGO_BUILD_JOBS must be 1–5' >&2; exit 1; }
 

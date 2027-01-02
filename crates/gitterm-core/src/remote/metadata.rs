@@ -8,6 +8,7 @@ pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
 pub const PHONE_CAPABILITIES: &str = "x-gitterm-phone-capabilities";
 pub const CHAT_EXTERNAL_RUNS_HEADER: &str = "x-gitterm-chat-external-runs";
+pub const CHAT_FRESH_START_HEADER: &str = "x-gitterm-chat-fresh-start";
 pub const STAGE7_CAPABILITY: &str = "gitterm-stage7";
 pub const STAGE8_CAPABILITY: &str = "gitterm-stage8";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
@@ -43,6 +44,7 @@ pub const STRIP: &[&str] = &[
     STAGE4_CAPABILITY,
     STORES_HEADER,
     BROWSER_PUSH_HEADER,
+    CHAT_FRESH_START_HEADER,
     CONNECTION,
     HOST,
 ];

@@ -76,6 +76,64 @@ replay. Live socket events remain
 Standing events on attach have `redelivered:true`; reconnects retain the existing
 sequence and gap behavior. Neither history nor redelivery triggers a push.
 
+## Claude history pages
+
+Native clients offer `chat_pages_v1` in the socket hello and in the
+`X-GitTerm-Phone-Capabilities` header on history requests. For a Claude socket
+the agent confirms it in `opened.capabilities` and sends the newest history
+page. A saved Claude chat starts with the newest page from
+`GET /api/history?session=<id>` with that header.
+
+Paged answers add `start` and `before` to the existing history shape. `start`
+is the zero-based position of the page's first event in the complete
+transcript. `before` is always present. A string is the opaque continuation
+for the immediately preceding page, and `null` means the transcript starts
+here. The phone passes the string back as `GET /api/history?session=<id>&before=<cursor>`
+with the same header. It rejects a continuation response missing `before`.
+Pages contain whole top-level turns, with targets of 1 MB and 400 events.
+An oversized turn is returned whole. Prompts queued into a running turn and
+worker deliveries within it stay in that turn's page.
+
+The cursor binds the session and the event at the boundary. If the history
+changes at that boundary, the agent responds with HTTP 409 and
+`{"error":"history_changed"}`. The phone keeps the displayed transcript
+while it reloads the newest page. Loading earlier adds to the displayed
+transcript and leaves the live socket's sequence cursor and pending input in
+place. A socket resume from that cursor keeps the pages already displayed.
+
+Without negotiation, Claude history uses the existing full-history shape.
+Codex and other ACP chats keep their full buffered history and do not send
+paging fields.
+
+## Socket attachment and liveness
+
+Native clients offer `chat_ready_v1` in the socket hello's `capabilities` array.
+An agent that supports it includes it in `opened.capabilities`, with `runtime`, a
+number naming the chat's process run (sequence numbers restart with the process).
+It then sends `{"type":"ready"}` after any history and standing events and
+before any sequence replay or live events. A fresh attach requests
+`after_seq: null`. An `opened` frame with `gap: true` also requires fresh
+history. If history cannot be read on a negotiated socket, the agent sends
+`{"type":"error","message":"Could not load chat history"}` and closes.
+
+A legacy hello receives the existing frame sequence. With a legacy agent, the
+phone completes a fresh attachment at history and a cursor resume at
+`opened`. It still applies a standing request it has yet to receive, even
+when the request's sequence is at or before its cursor.
+
+While opening, a large history frame that is still arriving is not a silent
+connection. A reload that comes back empty for the same session is an error
+and keeps the messages on screen. The phone publishes fresh history only after the applicable opening boundary.
+A fresh open that drops before that boundary starts again, with a visible
+error after three attempts. A chat already on screen does not count attempts
+that never reached the agent, so being offline does not end it. After opening, 70 seconds without
+any WebSocket frame triggers a cursor resume. WebSocket pings count as
+activity. A foreground connection check sends a WebSocket ping and reconnects
+unless the matching pong arrives within three seconds. The phone retains the
+current transcript and pending input during reconnect and publishes the
+connection state when the attachment succeeds. Both the inbound WebSocket
+frame and message limits are 64 MiB.
+
 ## Native actions
 
 Both routes require an act or full pairing and accept JSON with the same validation and

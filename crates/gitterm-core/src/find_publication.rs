@@ -5,7 +5,7 @@ use crate::{
     remote::config::WorkspaceLocationConfig, workspace_config::WorkspaceConfig,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,7 @@ pub enum Scope {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Links {
     pub workspace_uid: Option<String>,
+    pub owner_workspace_uid: Option<String>,
     pub session_uid: Option<String>,
     pub task_ids: Vec<String>,
 }
@@ -32,12 +33,23 @@ pub struct Links {
 pub struct Row {
     pub id: String,
     pub links: Links,
+    pub task_chat: bool,
     scopes: Vec<Scope>,
 }
 
 impl Row {
     pub fn in_scope(&self, scope: &Scope) -> bool {
         *scope == Scope::Host || self.scopes.contains(scope)
+    }
+
+    pub fn visible_to_workspace(&self, scope: &Scope) -> bool {
+        let Scope::Workspace(uid) = scope else {
+            return false;
+        };
+        self.links
+            .owner_workspace_uid
+            .as_ref()
+            .map_or_else(|| self.in_scope(scope), |owner| owner == uid)
     }
 }
 
@@ -62,6 +74,7 @@ pub struct Snapshot {
     pub reset: bool,
     pub transcript_home: PathBuf,
     partitions: HashMap<Scope, Vec<usize>>,
+    ambiguous_workspace_uids: HashSet<String>,
     by_id: HashMap<String, Vec<usize>>,
     by_session: HashMap<String, usize>,
 }
@@ -71,6 +84,10 @@ impl Snapshot {
         self.partitions.get(scope).map_or(&[], Vec::as_slice)
     }
 
+    pub fn workspace_is_ambiguous(&self, uid: &str) -> bool {
+        self.ambiguous_workspace_uids.contains(uid)
+    }
+
     pub fn by_id(&self, id: &str) -> Option<&ChatIndexEntry> {
         self.position_by_id(id)
             .map(|position| &self.entries[position])
@@ -78,6 +95,16 @@ impl Snapshot {
 
     pub fn position_by_id(&self, id: &str) -> Option<usize> {
         self.by_id.get(id).map(|positions| positions[0])
+    }
+
+    pub fn positions_by_id(&self, id: &str) -> &[usize] {
+        self.by_id.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn row_by_session(&self, uid: &str) -> Option<&Row> {
+        self.by_session
+            .get(uid)
+            .map(|&position| &self.rows[position])
     }
 
     pub fn by_session(&self, uid: &str) -> Option<&ChatIndexEntry> {
@@ -145,6 +172,7 @@ impl Publication {
         let reset = self.reset_requested.swap(false, Ordering::AcqRel);
         let unchanged = !reset
             && previous.seq != 0
+            && previous.ambiguous_workspace_uids == next.ambiguous_workspace_uids
             && previous.rows == next.rows
             && previous.entries[..previous.rows.len()] == next.entries[..next.rows.len()];
         let entries = next.entries.clone();
@@ -273,6 +301,9 @@ fn partition(
     let mut tabs = HashMap::new();
     let mut folders: HashMap<PathBuf, Vec<&str>> = HashMap::new();
     let mut tasks: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    let mut task_chats = BTreeSet::new();
+    let mut workspace_uids = HashSet::new();
+    let mut next = Snapshot::default();
     for w in workspaces {
         if w.remote_session.is_some()
             || !matches!(
@@ -285,6 +316,9 @@ fn partition(
         let Some(uid) = w.workspace_uid.as_deref() else {
             continue;
         };
+        if !workspace_uids.insert(uid) {
+            next.ambiguous_workspace_uids.insert(uid.to_owned());
+        }
         for id in &w.chats {
             owners.entry(id.as_str()).or_insert(uid);
         }
@@ -293,6 +327,7 @@ fn partition(
                 tabs.entry(id).or_insert((uid, tab.session_uid.as_deref()));
                 if let Some(task) = tab.task_id.as_deref() {
                     tasks.entry(id).or_default().insert(task);
+                    task_chats.insert(id);
                 }
             }
         }
@@ -302,6 +337,9 @@ fn partition(
         }
     }
     for link in links {
+        if link.child.kind != crate::chat_facts::ChildKind::Subagent {
+            task_chats.insert(link.child.session_id.as_str());
+        }
         if let Some(task) = link.child.task_id.as_deref() {
             tasks
                 .entry(link.child.session_id.as_str())
@@ -330,7 +368,6 @@ fn partition(
         }
     }
     let indexed_count = index.entries.len();
-    let mut next = Snapshot::default();
     next.partitions
         .insert(Scope::Host, (0..indexed_count).collect());
     for (position, entry) in entries[..indexed_count].iter().enumerate() {
@@ -352,22 +389,19 @@ fn partition(
                 workspace_ids.extend(uids.iter().copied());
             }
         }
+        let session_tasks = session_tasks.get(&(entry.backend, id));
         let task_ids: BTreeSet<_> = tasks
             .get(id)
             .into_iter()
             .flatten()
-            .chain(
-                session_tasks
-                    .get(&(entry.backend, id))
-                    .into_iter()
-                    .flatten(),
-            )
+            .chain(session_tasks.into_iter().flatten())
             .copied()
             .collect();
         let links = Links {
             workspace_uid: owner
                 .or_else(|| workspace_ids.first().copied())
                 .map(str::to_owned),
+            owner_workspace_uid: owner.map(str::to_owned),
             session_uid: tab.and_then(|(_, session)| session).map(str::to_owned),
             task_ids: task_ids.into_iter().map(str::to_owned).collect(),
         };
@@ -388,7 +422,12 @@ fn partition(
         if let Some(uid) = &links.session_uid {
             next.by_session.entry(uid.clone()).or_insert(position);
         }
-        next.rows.push(Row { id, links, scopes });
+        next.rows.push(Row {
+            id,
+            links,
+            task_chat: session_tasks.is_some() || task_chats.contains(entry.id.as_str()),
+            scopes,
+        });
     }
     next.entries = entries;
     next
@@ -506,5 +545,37 @@ mod tests {
         assert_eq!(first.seq, 1);
         assert!(first.reset);
         assert!(first.changes.is_empty());
+    }
+
+    #[test]
+    fn find_publishes_workspace_id_ambiguity_even_without_chat_rows() {
+        let publication = Publication::default();
+        let index = IndexSnapshot::default();
+        let workspace = |name| {
+            serde_json::from_value::<WorkspaceConfig>(serde_json::json!({
+                "name": name, "abbrev": "FX", "color": "blue", "dir": "/fixture/workspace",
+                "workspace_uid": "duplicate", "tabs": [],
+            }))
+            .unwrap()
+        };
+        let a = workspace("First");
+        let b = workspace("Second");
+        let publish = |workspaces: &[WorkspaceConfig]| {
+            publication.publish(
+                index.entries.clone(),
+                &index,
+                Path::new("/fixture"),
+                workspaces,
+                &[],
+                &[],
+            );
+        };
+        publish(&[a.clone(), b]);
+        let duplicate = publication.snapshot();
+        assert!(duplicate.workspace_is_ambiguous("duplicate"));
+        publish(&[a]);
+        let unique = publication.snapshot();
+        assert!(!unique.workspace_is_ambiguous("duplicate"));
+        assert!(unique.seq > duplicate.seq);
     }
 }

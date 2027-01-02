@@ -1827,6 +1827,7 @@ fn tru274_local_work_omits_tasks_and_workers_but_keeps_roster() {
         &roster.tasks,
         &roster.workers,
         &Default::default(),
+        &Default::default(),
         |_| gitterm_core::delegations::WorkerTab::Closed,
     );
     assert!(!expected_roster.rows.is_empty());
@@ -1859,6 +1860,7 @@ fn tru274_local_work_omits_tasks_and_workers_but_keeps_roster() {
         crate::chat::RosterProjection::new(
             &after.tasks,
             &after.workers,
+            &Default::default(),
             &Default::default(),
             |_| { gitterm_core::delegations::WorkerTab::Closed }
         ),
@@ -3363,6 +3365,7 @@ impl IcedFixture {
         let projection = crate::chat::RosterProjection::new(
             &roster.tasks,
             &roster.workers,
+            &Default::default(),
             &Default::default(),
             |w| roster.worker_tab(&w.delegation_id, None),
         );

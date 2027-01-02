@@ -477,6 +477,10 @@ impl TaskHost {
         use TaskControlOperation as Op;
         Some(match operation {
             Op::PlanLimits => HostEffect::PlanLimits { reply },
+            Op::ChatList(_) | Op::ChatRead(_) => {
+                reply.send(Err("Chat tools require the Mac agent task MCP".into()));
+                return None;
+            }
             Op::HtmlRender(request) => HostEffect::HtmlRender {
                 reply,
                 caller,
@@ -590,6 +594,8 @@ impl TaskHost {
             }
             Op::MergePlanSet(_) => Some(vec![caller_checkout?.to_path_buf()]),
             Op::PlanLimits
+            | Op::ChatList(_)
+            | Op::ChatRead(_)
             | Op::HtmlRender(_)
             | Op::List(_)
             | Op::Get(_)

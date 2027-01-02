@@ -313,27 +313,110 @@ pub fn document_places(
 pub fn config_document_places<C>(
     cfg: &crate::workspace_config::WorkspaceConfig<C>,
 ) -> Option<DocumentPlaces> {
+    config_places(cfg, !cfg.chats.is_empty(), Path::new(&cfg.dir))
+}
+
+fn config_places<C>(
+    cfg: &crate::workspace_config::WorkspaceConfig<C>,
+    has_docs: bool,
+    home: &Path,
+) -> Option<DocumentPlaces> {
     let local = matches!(
         cfg.location,
         None | Some(crate::remote::config::WorkspaceLocationConfig::Local { .. })
     ) && cfg.remote_session.is_none();
     document_places(
-        !cfg.chats.is_empty(),
+        has_docs,
         local,
-        Path::new(&cfg.dir),
+        home,
         cfg.decisions_repo.as_deref().map(Path::new),
         &cfg.name,
         &cfg.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
     )
 }
 
+pub fn saved_chat_documents_note<C>(
+    cfg: &crate::workspace_config::WorkspaceConfig<C>,
+    tab: &crate::workspace_config::WorkspaceTabConfig,
+) -> Option<String> {
+    saved_chat_documents_with(cfg, tab, file_status)
+}
+
+/// The SessionStart handler checks existence when it renders this context.
+pub fn moved_chat_documents_context<C>(
+    cfg: &crate::workspace_config::WorkspaceConfig<C>,
+    tab: &crate::workspace_config::WorkspaceTabConfig,
+) -> Option<String> {
+    saved_chat_documents_with(cfg, tab, |_| "status checked at SessionStart")
+}
+
+fn saved_chat_documents_with<C>(
+    cfg: &crate::workspace_config::WorkspaceConfig<C>,
+    tab: &crate::workspace_config::WorkspaceTabConfig,
+    status: fn(&Path) -> &'static str,
+) -> Option<String> {
+    let uid = tab.chat_notes_uid()?;
+    let places = config_places(cfg, true, Path::new(cfg.home_dir()))?;
+    let previous = tab
+        .extra
+        .get(crate::workspace_config::WorkspaceTabConfig::PREVIOUS_CHAT_DOCS)
+        .and_then(serde_json::Value::as_str);
+    Some(chat_documents_with(
+        &places,
+        uid,
+        previous.map(Path::new),
+        status,
+    ))
+}
+
 /// The text appended for `places`, naming both locations as paths.
 pub fn documents_note(places: &DocumentPlaces) -> String {
+    documents_note_with(places, None, file_status)
+}
+
+/// A saved host UID is either a UUID or a legacy GPUI pane identity. Both
+/// forms are safe as a single filename on every supported platform.
+pub fn chat_notes_path(docs_dir: &Path, session_uid: &str) -> Option<PathBuf> {
+    crate::workspace_config::valid_chat_notes_uid(session_uid)
+        .then(|| docs_dir.join("chats").join(format!("{session_uid}.md")))
+}
+
+pub fn chat_documents_note(
+    places: &DocumentPlaces,
+    session_uid: &str,
+    previous_docs: Option<&Path>,
+) -> String {
+    chat_documents_with(places, session_uid, previous_docs, file_status)
+}
+
+fn chat_documents_with(
+    places: &DocumentPlaces,
+    session_uid: &str,
+    previous_docs: Option<&Path>,
+    status: fn(&Path) -> &'static str,
+) -> String {
+    let Some(path) = chat_notes_path(&places.docs_dir, session_uid) else {
+        return documents_note(places);
+    };
+    let previous = previous_docs
+        .and_then(|docs| chat_notes_path(docs, session_uid))
+        .filter(|previous| previous != &path);
+    documents_note_with(places, Some((&path, previous.as_deref())), status)
+}
+
+fn documents_note_with(
+    places: &DocumentPlaces,
+    chat: Option<(&Path, Option<&Path>)>,
+    status: fn(&Path) -> &'static str,
+) -> String {
+    let docs_description = if chat.is_some() {
+        "When the folder above it is a git repo with a remote, GitTerm commits and pushes it there, so keep secrets out of it."
+    } else {
+        "It is outside the project repos. When the folder above it is a git repo with a remote, GitTerm commits and pushes it there, so keep secrets out of it."
+    };
     let mut note = format!(
         "# Documents for this work (added by GitTerm)\n\n\
-         - Working notes for this work (status, plans, scratch) go in \
-         `{}`. It is outside the project repos. When the folder above it is a git repo with a remote, \
-         GitTerm commits and pushes it there, so keep secrets out of it.\n",
+         - Working notes for this work (status, plans, scratch) go in `{}`. {docs_description}\n",
         places.docs_dir.display()
     );
     note.push_str(&format!(
@@ -367,11 +450,27 @@ pub fn documents_note(places: &DocumentPlaces) -> String {
          Slack as tables: use a table for items that share several attributes.\n",
     );
     // Last, so the SessionStart hook can re-read it (`workspace_context`).
-    note.push_str(&checkpoint_note(&places.docs_dir.join("checkpoint.md")));
+    let checkpoint = places.docs_dir.join("checkpoint.md");
+    match chat {
+        Some((path, previous)) => {
+            note.push_str(&chat_checkpoint_note(&checkpoint, path, previous, status))
+        }
+        None => note.push_str(&checkpoint_note(&checkpoint)),
+    }
     note
 }
 
-const CHECKPOINT_LINE: &str = "- Workspace checkpoint: `";
+pub(crate) const CHECKPOINT_LINE: &str = "- Workspace checkpoint: `";
+const CHAT_NOTES_LINE: &str = "- This chat's notes: `";
+const PREVIOUS_CHAT_NOTES_LINE: &str = "- Previous notes for this chat: `";
+
+fn file_status(path: &Path) -> &'static str {
+    if path.is_file() {
+        "exists"
+    } else {
+        "not written yet"
+    }
+}
 
 /// The workspace's own checkpoint (TRU-237): repos are shared between
 /// workspaces, so a repo's `.agents/checkpoint.md` cannot say whose work it
@@ -384,20 +483,72 @@ fn checkpoint_note(resume: &Path) -> String {
          Read it at the start of the chat and after a clear or compaction; resume only this \
          workspace's work; if unsure which work to continue, ask.\n",
         resume.display(),
-        if resume.is_file() {
-            "exists"
-        } else {
-            "not written yet"
-        }
+        file_status(resume)
     );
     note
 }
+
+fn chat_checkpoint_note(
+    checkpoint: &Path,
+    notes: &Path,
+    previous: Option<&Path>,
+    status: fn(&Path) -> &'static str,
+) -> String {
+    let mut note = format!(
+        "{CHECKPOINT_LINE}{}` ({}). Keep this page short and use it only for standing decisions, the queue, and open PRs shared across chats.\n\
+         {CHAT_NOTES_LINE}{}` ({}). `/checkpoint` writes this chat's notes. `/resume` reads them, then the workspace checkpoint. Read both at the start of the chat and after a clear or compaction.\n\
+         Rewrite the notes each time without appending. Keep them under 8 KB. Never put passwords or keys in them.\n\
+         Start with four lines in this order: `title:`, `status: open` or `status: done`, `next:`, `updated:`. Then use these sections: Asked for, Decisions and limits, Done, Running, Next step, Where to look. Record exactly what each approval covered.\n\
+         To see other chats' unfinished work, read the first four lines of each file in `docs/chats/`. Edit another chat's notes only if the user hands that work over.\n",
+        checkpoint.display(),
+        status(checkpoint),
+        notes.display(),
+        status(notes),
+    );
+    if let Some(previous) = previous {
+        note.push_str(&format!(
+            "{PREVIOUS_CHAT_NOTES_LINE}{}` ({}). Read it if present and carry relevant work into this chat's current notes.\n",
+            previous.display(),
+            status(previous)
+        ));
+    }
+    note
+}
+
+fn context_path<'a>(instructions: &'a str, prefix: &str) -> Option<&'a Path> {
+    instructions.lines().find_map(|line| {
+        let (path, _) = line.strip_prefix(prefix)?.split_once('`')?;
+        Some(Path::new(path))
+    })
+}
+
+pub(crate) fn chat_context_paths(instructions: &str) -> Option<(&Path, Option<&Path>)> {
+    let (_, _, rest) = workspace_section(instructions)?;
+    let note = rest.split("\n\n").next()?;
+    Some((
+        context_path(note, CHAT_NOTES_LINE)?,
+        context_path(note, PREVIOUS_CHAT_NOTES_LINE),
+    ))
+}
+
+const DOCUMENTS_HEADING: &str = "# Documents for this work (added by GitTerm)\n";
 
 /// The workspace section of appended instructions, also supplied by Claude's
 /// SessionStart callback after a clear or compaction. The checkpoint status
 /// is read from disk on each call, not taken from the text.
 pub fn workspace_context(instructions: &str) -> Option<String> {
-    let (section, resume) = workspace_section(instructions)?;
+    let (section, resume, _) = workspace_section(instructions)?;
+    if let Some((notes, previous)) = chat_context_paths(instructions) {
+        return Some(
+            format!(
+                "{}{}",
+                section,
+                chat_checkpoint_note(resume, notes, previous, file_status)
+            )
+            .trim_end()
+            .to_string(),
+        );
+    }
     let mut context = format!("{}{}", section, checkpoint_note(resume));
     if resume.is_file() {
         context.push_str(&format!(
@@ -410,11 +561,11 @@ pub fn workspace_context(instructions: &str) -> Option<String> {
 
 /// Identifies the workspace independently of its checkpoint's current contents.
 pub fn workspace_checkpoint(instructions: &str) -> Option<&Path> {
-    workspace_section(instructions).map(|(_, path)| path)
+    workspace_section(instructions).map(|(_, path, _)| path)
 }
 
-fn workspace_section(instructions: &str) -> Option<(&str, &Path)> {
-    let start = instructions.find("# Documents for this work (added by GitTerm)\n")?;
+fn workspace_section(instructions: &str) -> Option<(&str, &Path, &str)> {
+    let start = instructions.find(DOCUMENTS_HEADING)?;
     let section = &instructions[start..];
     // The checkpoint line ends the note's fixed part; parse its path and
     // rebuild the status and re-read instruction from disk.
@@ -422,7 +573,24 @@ fn workspace_section(instructions: &str) -> Option<(&str, &Path)> {
     let path_start = at + CHECKPOINT_LINE.len();
     let path_end = path_start + section[path_start..].find('`')?;
     let resume = Path::new(&section[path_start..path_end]);
-    Some((&section[..at], resume))
+    Some((&section[..at], resume, &section[at..]))
+}
+
+#[cfg(feature = "agent-host")]
+pub(crate) fn set_workspace_documents(instructions: &mut String, note: &str) {
+    if let Some(start) = instructions.find(DOCUMENTS_HEADING) {
+        let after_heading = start + DOCUMENTS_HEADING.len();
+        let end = instructions[after_heading..]
+            .find("\n# ")
+            .map_or(instructions.len(), |at| after_heading + at);
+        instructions.replace_range(start..end, note);
+    } else {
+        instructions.truncate(instructions.trim_end().len());
+        if !instructions.is_empty() {
+            instructions.push_str("\n\n");
+        }
+        instructions.push_str(note);
+    }
 }
 
 /// How agents in GitTerm start Codex (TRU-212): through GitTerm's task
@@ -452,9 +620,24 @@ pub fn launch_instructions(
     task_tools: bool,
     launch_dir: &Path,
 ) -> Option<Guidelines> {
+    launch_with_documents(
+        guidelines,
+        places.map(documents_note),
+        task_tools,
+        launch_dir,
+    )
+}
+
+#[cfg(any(feature = "agent-host", test))]
+pub fn launch_with_documents(
+    guidelines: Option<Guidelines>,
+    documents: Option<String>,
+    task_tools: bool,
+    launch_dir: &Path,
+) -> Option<Guidelines> {
     let mut notes = Vec::new();
-    if let Some(places) = places {
-        notes.push(documents_note(places));
+    if let Some(documents) = documents {
+        notes.push(documents);
     }
     if task_tools {
         notes.push(CODEX_TOOLS_NOTE.to_string());
@@ -1095,6 +1278,120 @@ mod tests {
             },
         );
         assert_eq!(config_document_places(&cfg), None);
+    }
+
+    #[test]
+    fn saved_chat_documents_follow_the_tab_and_refresh_file_status() {
+        use crate::workspace_config::{ChatWorkspaceEdit, WorkspaceTarget, WorkspacesFile};
+        use serde_json::json;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let first = fixture.path().join("first");
+        let second = fixture.path().join("second");
+        let uid = "10000000-0000-4000-8000-000000000001";
+        let other_uid = "gpui-42-1";
+        let mut catalog: WorkspacesFile = serde_json::from_value(json!({"active_workspace": 0, "workspaces": [
+            {"name": "First", "abbrev": "F", "dir": first, "color": "blue", "chats": ["provider"], "tabs": [
+                {"dir": first, "tab_kind": "agent", "session_uid": uid, "chat_session_id": "provider", "agent_config": {"backend": "claude", "model": "default"}},
+                {"dir": first, "tab_kind": "agent", "session_uid": other_uid, "chat_session_id": "other", "agent_config": {"backend": "claude", "model": "default"}}
+            ]},
+            {"name": "Second", "abbrev": "S", "dir": second, "color": "green", "tabs": []}
+        ]})).unwrap();
+        let first_docs = first.join("docs");
+        let second_docs = second.join("docs");
+        let first_notes = chat_notes_path(&first_docs, uid).unwrap();
+        let second_notes = chat_notes_path(&second_docs, uid).unwrap();
+        let first_row = &catalog.workspaces[0];
+        let current = |row: &crate::workspace_config::WorkspaceConfig| {
+            let tab = row
+                .tabs
+                .iter()
+                .find(|tab| tab.session_uid.as_deref() == Some(uid))
+                .unwrap();
+            saved_chat_documents_note(row, tab).unwrap()
+        };
+        let startup = current(first_row);
+        assert_eq!(
+            chat_context_paths(&startup),
+            Some((first_notes.as_path(), None))
+        );
+        assert!(startup.contains(&format!(
+            "{CHAT_NOTES_LINE}{}` (not written yet)",
+            first_notes.display()
+        )));
+        assert!(saved_chat_documents_note(first_row, &first_row.tabs[1])
+            .unwrap()
+            .contains(&format!("/chats/{other_uid}.md`")));
+        let mut worker = first_row.tabs[1].clone();
+        worker.task_session_id = Some("worker-session".into());
+        assert_eq!(saved_chat_documents_note(first_row, &worker), None);
+        let mut terminal = first_row.tabs[1].clone();
+        terminal.agent_config = None;
+        assert_eq!(saved_chat_documents_note(first_row, &terminal), None);
+        let mut unsaved = first_row.tabs[1].clone();
+        unsaved.session_uid = None;
+        assert_eq!(saved_chat_documents_note(first_row, &unsaved), None);
+        assert!(!first_docs.exists());
+        std::fs::create_dir_all(first_notes.parent().unwrap()).unwrap();
+        std::fs::write(&first_notes, "first workspace notes").unwrap();
+        let refreshed = workspace_context(&startup).unwrap();
+        assert!(refreshed.contains(&format!(
+            "{CHAT_NOTES_LINE}{}` (exists)",
+            first_notes.display()
+        )));
+        assert!(!refreshed.contains("first workspace notes"));
+
+        for (target, current_notes, previous_notes) in [
+            (1, &second_notes, &first_notes),
+            (0, &first_notes, &second_notes),
+        ] {
+            catalog
+                .chat_workspace(ChatWorkspaceEdit::Add {
+                    root: "provider".into(),
+                    chat: "provider".into(),
+                    target: WorkspaceTarget::of(&catalog.workspaces[target]),
+                })
+                .unwrap();
+            // The move and its provenance survive serialization, independently
+            // of the provider ID or whether a process is attached.
+            catalog = serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+            let instructions = current(&catalog.workspaces[target]);
+            assert_eq!(
+                chat_context_paths(&instructions),
+                Some((current_notes.as_path(), Some(previous_notes.as_path())))
+            );
+            assert_eq!(
+                chat_context_paths(&workspace_context(&instructions).unwrap()),
+                chat_context_paths(&instructions)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&first_notes).unwrap(),
+                "first workspace notes"
+            );
+            assert!(!second_docs.exists());
+        }
+    }
+
+    #[test]
+    fn unsafe_or_missing_chat_uid_preserves_the_existing_documents_note() {
+        let places =
+            document_places(true, true, Path::new("/work/example"), None, "Example", &[]).unwrap();
+        let prior = documents_note(&places);
+        for uid in [
+            "",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "C:stream",
+            "name`\n",
+            "CON",
+            "provider-id",
+            "urn:uuid:10000000-0000-4000-8000-000000000001",
+        ] {
+            assert_eq!(chat_notes_path(&places.docs_dir, uid), None, "{uid:?}");
+            assert_eq!(chat_documents_note(&places, uid, None), prior, "{uid:?}");
+        }
     }
 
     #[test]

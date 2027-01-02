@@ -520,6 +520,7 @@ impl State {
                 owner.pop();
             }
             HarnessEvent::ConversationReset { .. }
+            | HarnessEvent::FreshStartDivider { .. }
             | HarnessEvent::TurnCompleted { .. }
             | HarnessEvent::ProcessExited { .. } => {
                 self.request_instances
@@ -1204,6 +1205,10 @@ impl State {
                     effects.settings_changed =
                         self.acknowledge(SettingChange::Effort(effort.clone()), applied.clone());
                 }
+                HarnessEvent::FreshStartDivider { session_id, .. } => {
+                    self.reduce(Intent::BindSession(Some(session_id.clone())));
+                    effects.session_id = Some(session_id.clone());
+                }
                 HarnessEvent::TurnStarted { session_id, .. } => {
                     self.state = AgentSessionState::Streaming;
                     if let Some(id) = session_id {
@@ -1370,7 +1375,7 @@ pub fn submit_queues(
     backend.is_native() && process_running && matches!(state, AgentSessionState::Streaming)
 }
 
-fn merge_fragment(last: &mut HarnessEvent, next: &HarnessEvent) -> bool {
+pub fn merge_fragment(last: &mut HarnessEvent, next: &HarnessEvent) -> bool {
     use HarnessEvent as H;
     match (last, next) {
         (H::TextDelta(a), H::TextDelta(b)) | (H::ThinkingDelta(a), H::ThinkingDelta(b)) => {

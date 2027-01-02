@@ -820,3 +820,44 @@ fn unbroken_draft_wraps_clear_of_bottom_aligned_buttons_at_chat_font_limits(
         }
     }
 }
+
+#[gpui::test]
+fn fresh_start_shows_the_footer_and_keeps_history_above_the_divider(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(
+        vec![Record {
+            at_ms: None,
+            entry: Entry::UserPrompt("Earlier prompt".into()),
+        }],
+        cx,
+    );
+    draw(cx);
+    assert!(cx.debug_bounds("fresh-start").is_none());
+    chat.update(cx, |view, cx| {
+        view.set_fresh_start(
+            gitterm_core::chat::types::FreshStartView {
+                available: true,
+                input_tokens: Some(120_000),
+                ..Default::default()
+            },
+            cx,
+        );
+        view.append_event(
+            HarnessEvent::FreshStartDivider {
+                at: 1_700_000_000,
+                notes: "/fixture/docs/chats/example.md".into(),
+                session_id: "replacement".into(),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    let button = cx.debug_bounds("fresh-start").expect("Fresh start button");
+    let input = cx.debug_bounds("composer-input").unwrap();
+    assert!(button.top() >= input.bottom());
+    assert!(cx.debug_bounds("fresh-start-divider").is_some());
+    chat.read_with(cx, |view, _| {
+        assert_eq!(view.fresh_start.as_ref().unwrap().size(), "medium");
+        assert_eq!(view.model.rows[0].body, "Earlier prompt");
+        assert!(view.model.rows[1].title.starts_with("Fresh start at "));
+    });
+}
