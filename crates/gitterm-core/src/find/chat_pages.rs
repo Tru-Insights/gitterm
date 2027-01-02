@@ -30,6 +30,20 @@ pub struct Page {
     pub oversized_line_skipped: bool,
 }
 
+impl Message {
+    pub fn from_text(is_user: bool, mut text: String, timestamp: Option<String>) -> Self {
+        let text_truncated = text.len() > TEXT_BYTES;
+        text.truncate(text.floor_char_boundary(TEXT_BYTES.min(text.len())));
+        Self {
+            role: if is_user { "user" } else { "assistant" },
+            timestamp: timestamp
+                .filter(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).is_ok()),
+            text,
+            text_truncated,
+        }
+    }
+}
+
 fn open_transcript(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -55,7 +69,17 @@ pub fn read_page(
     cursor: Option<u64>,
     size: usize,
 ) -> io::Result<Page> {
-    let mut file = open_transcript(path)?;
+    read_jsonl_page(&mut open_transcript(path)?, cursor, size, |line| {
+        message(line, backend)
+    })
+}
+
+pub fn read_jsonl_page(
+    file: &mut File,
+    cursor: Option<u64>,
+    size: usize,
+    decode: impl Fn(&[u8]) -> Option<Message>,
+) -> io::Result<Page> {
     let len = file.metadata()?.len();
     if cursor.is_some_and(|offset| offset == 0 || offset > len) {
         return Err(io::Error::new(
@@ -63,21 +87,15 @@ pub fn read_page(
             "invalid or stale chat cursor",
         ));
     }
-    page(
-        &mut file,
-        backend,
-        cursor.unwrap_or(len),
-        cursor.is_none(),
-        size,
-    )
+    page(file, cursor.unwrap_or(len), cursor.is_none(), size, decode)
 }
 
 fn page(
     file: &mut (impl Read + Seek),
-    backend: ChatBackend,
     end: u64,
     from_eof: bool,
     size: usize,
+    decode: impl Fn(&[u8]) -> Option<Message>,
 ) -> io::Result<Page> {
     let start = end.saturating_sub(SCAN_BYTES as u64);
     // Read one leading byte so a newline aligned exactly at the window is
@@ -124,7 +142,7 @@ fn page(
             .rposition(|&byte| byte == b'\n')
             .map_or(left, |i| left + i + 1);
         right = line_start;
-        if let Some(message) = message(&bytes[line_start..line_end], backend) {
+        if let Some(message) = decode(&bytes[line_start..line_end]) {
             out.messages.push(message);
             if out.messages.len() == size {
                 let remaining = read_from + right as u64;
@@ -138,7 +156,7 @@ fn page(
 }
 
 fn message(line: &[u8], backend: ChatBackend) -> Option<Message> {
-    let (is_user, mut text, timestamp) = match backend {
+    let (is_user, text, timestamp) = match backend {
         ChatBackend::Claude => {
             let line: LineMeta = serde_json::from_slice(line).ok()?;
             if !line.is_real_message() {
@@ -161,14 +179,7 @@ fn message(line: &[u8], backend: ChatBackend) -> Option<Message> {
         }
         ChatBackend::Pi => return None,
     };
-    let text_truncated = text.len() > TEXT_BYTES;
-    text.truncate(text.floor_char_boundary(TEXT_BYTES.min(text.len())));
-    Some(Message {
-        role: if is_user { "user" } else { "assistant" },
-        timestamp: timestamp.filter(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).is_ok()),
-        text,
-        text_truncated,
-    })
+    Some(Message::from_text(is_user, text, timestamp))
 }
 
 /// Recover a recent model from at most two small windows. A rollout may
@@ -219,6 +230,15 @@ mod tests {
     use super::*;
     use std::io::{Cursor, Write};
 
+    fn page(
+        file: &mut (impl Read + Seek),
+        backend: ChatBackend,
+        end: u64,
+        from_eof: bool,
+        size: usize,
+    ) -> io::Result<Page> {
+        super::page(file, end, from_eof, size, |line| message(line, backend))
+    }
     const CLAUDE_USER: &str = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"Fixture question"}}"#;
     const CLAUDE_ASSISTANT: &str = r#"{"type":"assistant","timestamp":"2026-01-01T00:01:00Z","message":{"model":"fixture-claude","content":[{"type":"text","text":"Fixture answer"},{"type":"tool_use","input":{"text":"Tool input"}}]}}"#;
 

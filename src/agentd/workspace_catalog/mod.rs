@@ -70,12 +70,34 @@ pub struct Snapshot {
     #[serde(skip, default = "unpublished_phone_rows")]
     pub(crate) phone_rows: PhoneRows,
     #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) listed_chat_owners: Arc<std::collections::HashMap<String, Arc<str>>>,
+    #[cfg(target_os = "macos")]
     #[serde(skip, default = "unpublished_task_workspaces")]
     pub(crate) task_workspaces: TaskWorkspaces,
 }
 
 #[cfg(target_os = "macos")]
 impl Snapshot {
+    pub(super) fn listed_chat_owner(&self, id: &str) -> Option<&str> {
+        self.listed_chat_owners.get(id).map(AsRef::as_ref)
+    }
+
+    fn index_listed_chat_owners(&mut self) {
+        let mut owners = std::collections::HashMap::new();
+        if let Ok(rows) = &self.phone_rows {
+            for row in rows.iter() {
+                if let Some(uid) = &row.workspace_uid {
+                    let uid = Arc::<str>::from(uid.as_str());
+                    for chat in &row.chats {
+                        owners.entry(chat.clone()).or_insert_with(|| uid.clone());
+                    }
+                }
+            }
+        }
+        self.listed_chat_owners = Arc::new(owners);
+    }
+
     pub(crate) fn workspace_row(&self, uid: &str) -> Option<&Value> {
         let position = self.row_positions.get(uid).copied().flatten()?;
         self.document.get("workspaces")?.as_array()?.get(position)
@@ -334,6 +356,8 @@ impl Catalog {
                 row_positions: Arc::default(),
                 #[cfg(target_os = "macos")]
                 phone_rows: unpublished_phone_rows(),
+                #[cfg(target_os = "macos")]
+                listed_chat_owners: Arc::default(),
                 #[cfg(target_os = "macos")]
                 task_workspaces: unpublished_task_workspaces(),
             },
@@ -1295,6 +1319,26 @@ impl WriterState {
                             snapshot.index_workspace_rows();
                         }
                         snapshot.phone_rows = admission::owned_rows(&snapshot).map(Arc::from);
+                        // Index the same immutable catalog revision that supplies
+                        // ACP tabs and checkout grants. Request cost stays independent
+                        // of the size of saved conversation lists.
+                        if let Some((prior, _)) = reuse.filter(|(prior, change)| {
+                            prior.phone_rows.is_ok()
+                                && snapshot.phone_rows.is_ok()
+                                && change.rows.iter().all(|changed| {
+                                    prior
+                                        .workspace_row(&changed.workspace_uid)
+                                        .is_some_and(|old| {
+                                            ["chats", "location", "remote_session"]
+                                                .iter()
+                                                .all(|key| old.get(*key) == changed.row.get(*key))
+                                        })
+                                })
+                        }) {
+                            snapshot.listed_chat_owners = prior.listed_chat_owners.clone();
+                        } else {
+                            snapshot.index_listed_chat_owners();
+                        }
                         snapshot.task_workspaces =
                             admission::task_workspaces(&snapshot).map(Arc::new);
                         Arc::new(snapshot)

@@ -31,6 +31,7 @@ fn snapshot(revision: u64) -> Snapshot {
         document: document.as_object().unwrap().clone(),
         row_positions: Arc::default(),
         phone_rows: Err(CatalogError::Inactive),
+        listed_chat_owners: Arc::default(),
         task_workspaces: Err(CatalogError::Inactive),
     };
     snapshot.index_workspace_rows();
